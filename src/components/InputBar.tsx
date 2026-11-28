@@ -8,10 +8,10 @@ import SkillsDropdown from "./SkillsDropdown";
 import WorkspaceDropdown from "./WorkspaceDropdown";
 import type { MessageUsage, SkillEntry, AgentEngineId, EngineModelConfigs, EngineStatus, ModelEntry, WorkspaceState } from "../types";
 import { notInstalledEngineIds } from "../types";
+import { contextWindowFor } from "../lib/contextWindow";
 import { useAcpAgents } from "../hooks/useAcpAgents";
 import EngineInstallHint from "./EngineInstallHint";
 import { engineLabel, formatTokenCount } from "../lib/i18nFormat";
-import { contextWindowFor } from "../lib/contextWindow";
 import { getExtension, IMAGE_EXTENSIONS } from "../preview";
 
 interface InputBarProps {
@@ -75,14 +75,8 @@ interface InputBarProps {
   onToggleKb: () => void;
   /** Localized label of the customizable stop-generation shortcut. */
   stopShortcutLabel?: string;
-  /** Active conversation id (probes live-session state for the context menu). */
-  conversationId?: string;
   /** Latest assistant usage — carries the context-occupancy snapshot. */
   usage?: MessageUsage;
-  /** True while a /compact turn is in flight on the active conversation. */
-  compacting?: boolean;
-  /** Run /compact on the conversation's live CLI session (claude/codebuddy). */
-  onCompactContext?: () => void;
   /** Kill the session and rebind to a fresh one (next message starts clean). */
   onNewSession?: () => void;
 }
@@ -179,14 +173,11 @@ export default function InputBar({
   kbEnabled,
   onToggleKb,
   stopShortcutLabel,
-  conversationId,
   usage,
-  compacting,
-  onCompactContext,
   onNewSession,
 }: InputBarProps) {
   const { t, currentLanguage } = useTranslation();
-  const { engines: allEngines, acpAgents } = useAcpAgents();
+  const { engines: allEngines } = useAcpAgents();
   // --- Agent install hint (contextual, non-blocking) ----------------------
   // Enabled agents whose CLI is missing are listed as "(未安装)" so the user
   // can see them; picking one does not switch the conversation but shows the
@@ -218,7 +209,6 @@ export default function InputBar({
   const [customModelInput, setCustomModelInput] = useState("");
   const [modelSearch, setModelSearch] = useState("");
   const [contextOpen, setContextOpen] = useState(false);
-  const [sessionAlive, setSessionAlive] = useState(false);
   const [availableModels, setAvailableModels] = useState<ModelEntry[]>([]);
   const [dragActive, setDragActive] = useState(false);
   /** Absolute file paths staged as attachments. On send these become @mentions
@@ -511,17 +501,6 @@ export default function InputBar({
       document.removeEventListener("pointerdown", onDown);
     };
   }, [contextOpen]);
-
-  // Probe live-session state when the context popover opens — it decides
-  // whether /compact can run right now.
-  useEffect(() => {
-    if (!contextOpen || !conversationId) return;
-    let cancelled = false;
-    invoke<boolean>("has_live_session", { conversationId })
-      .then((alive) => { if (!cancelled) setSessionAlive(alive); })
-      .catch(() => { if (!cancelled) setSessionAlive(false); });
-    return () => { cancelled = true; };
-  }, [contextOpen, conversationId]);
 
   // Ensure the model dropdown always opens scrolled to the top (avoid focusing
   // the custom input at the bottom auto-scrolling the list), with the search
@@ -1023,21 +1002,13 @@ export default function InputBar({
             const ctxTokens = usage?.contextTokens;
             if (!ctxTokens) return null;
             // ACP agents report their real window via usage_update (parsed
-            // into usage.contextWindow); native engines fall back to the
+            // into usage.contextWindow); the builtin engine falls back to the
             // static table.
             const win = usage?.contextWindow ?? contextWindowFor(engine, model ?? configuredDefaultModelId());
             if (!win) return null;
             const pct = Math.round((ctxTokens / win) * 100);
             const tone =
               pct >= 80 ? "text-red-400" : pct >= 65 ? "text-amber-400" : "text-[var(--text-secondary)] opacity-60";
-            // ACP has no client-initiated compaction request in the spec
-            // (agents report compaction_update on their own) — hide the
-            // button for acp/* ids AND for native ids aliased through the
-            // ACP registry (their live sessions are ACP sessions too).
-            const acpAliased = engine !== undefined && acpAgents.some((a) => a.key === engine);
-            const compactSupported =
-              (engine === "claude" || engine === "codebuddy") && !acpAliased;
-            const compactBlocked = !onCompactContext || !compactSupported || !sessionAlive;
             return (
               <div ref={contextWrapperRef} className="relative">
                 <button
@@ -1078,19 +1049,7 @@ export default function InputBar({
                     <div className="border-t border-[var(--border-color)] py-1">
                       <button
                         type="button"
-                        disabled={compactBlocked || compacting || isGenerating}
-                        title={sessionAlive ? undefined : t('inputBar.contextNoSession')}
-                        onClick={() => {
-                          setContextOpen(false);
-                          onCompactContext?.();
-                        }}
-                        className="w-full text-left px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] disabled:opacity-40 disabled:hover:bg-transparent"
-                      >
-                        {compacting ? t('inputBar.contextCompacting') : t('inputBar.contextCompact')}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!onNewSession || isGenerating || compacting}
+                        disabled={!onNewSession || isGenerating}
                         onClick={() => {
                           setContextOpen(false);
                           onNewSession?.();

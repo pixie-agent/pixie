@@ -10,6 +10,7 @@ import type {
   WorkspaceState,
   AgentEngineId,
 } from "../types";
+import { canonicalEngineId } from "../types";
 import { useAcpAgents } from "../hooks/useAcpAgents";
 import { useDragRegion } from "../hooks/useDragRegion";
 import { useTranslation } from "../hooks/useTranslation";
@@ -201,7 +202,8 @@ function taskToDraft(t: LoopTask, defaultWorkspace: string): Draft {
     id: t.id,
     name: t.name,
     workspace: t.workspace || defaultWorkspace,
-    engine: t.engine,
+    // Older tasks may carry a removed native engine id — map it onto its ACP agent.
+    engine: canonicalEngineId(t.engine) as AgentEngineId,
     initial_prompt: t.initial_prompt,
     result_template: ensurePreviousResultPlaceholder(t.result_template),
     exitConditions,

@@ -13,16 +13,13 @@ import type {
   ResponseDone,
   ResponseSession,
   ResponseError,
-  ResponseRetry,
   ResponseTool,
   ResponseUsage,
-  ResponseCompact,
   ResponseCompactStatus,
   ResponsePlan,
   ResponseNotice,
   ResponseSubagent,
   ResponseSubagentActivity,
-  ResponseThinking,
   ResponseThinkingText,
   ResponsePermissionRequest,
   MessageUsage,
@@ -37,7 +34,7 @@ import type {
   LoopTask,
   LoopIterationRecord,
 } from "../types";
-import { AGENT_ENGINES } from "../types";
+import { AGENT_ENGINES, canonicalEngineId, isAcpEngineId } from "../types";
 import { ACP_AGENTS_CHANGED_EVENT } from "./useAcpAgents";
 import { getConfig, getHistory, setHistory, updateConfig } from "../lib/storage";
 
@@ -52,11 +49,28 @@ function basename(p: string): string {
  *  backoff entirely — they're cheap (~1.5s, no ping) and self-heal after login. */
 const PROBE_FAILURE_BACKOFF_MS = 60 * 60 * 1000;
 
+/** Engine id for a loop task / iteration: a removed native id maps onto its
+ *  ACP agent, anything unknown falls back to builtin. */
+function normalizeLoopEngine(raw: string): AgentEngineId {
+  const canonical = canonicalEngineId(raw);
+  return canonical === "builtin" || isAcpEngineId(canonical) ? canonical : "builtin";
+}
+
 function normalizeConversation(conv: Conversation): Conversation {
-  // Preserve object identity when the engine is already present — the
-  // incremental history writer uses reference equality to detect dirty
-  // conversations, so a no-op normalize must not allocate a new object.
-  return conv.engine ? conv : { ...conv, engine: "builtin" };
+  // Preserve object identity when nothing changes — the incremental history
+  // writer uses reference equality to detect dirty conversations, so a no-op
+  // normalize must not allocate a new object. Removed native engine ids
+  // (claude/cursor/codebuddy/codex) map onto their ACP agents; a missing or
+  // unknown engine falls back to builtin.
+  if (!conv.engine) return { ...conv, engine: "builtin" };
+  const canonical = canonicalEngineId(conv.engine);
+  if (canonical === conv.engine && (canonical === "builtin" || isAcpEngineId(canonical))) {
+    return conv;
+  }
+  return {
+    ...conv,
+    engine: canonical === "builtin" || isAcpEngineId(canonical) ? canonical : "builtin",
+  };
 }
 
 export interface ConversationEntry {
@@ -196,7 +210,6 @@ function rebuildConversationIndex(
 interface StreamBatch {
   textParts: { content: string; eventType: string }[];
   tools: ResponseTool[];
-  thinkingTokens?: number;
   thinkingText?: string;
   usage?: ResponseUsage;
   plan?: PlanEntry[];
@@ -338,9 +351,6 @@ function applyStreamBatch(
       updated = { ...updated, tools };
     }
 
-    if (batch.thinkingTokens !== undefined) {
-      updated = { ...updated, thinkingTokens: batch.thinkingTokens };
-    }
 
     if (batch.thinkingText) {
       const prevText = updated.thinking ?? "";
@@ -525,9 +535,6 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [newConversationWorkspaceId, setNewConversationWorkspaceId] = useState<string | null>(null);
   const [generatingIds, setGeneratingIds] = useState<Set<string>>(new Set());
-  /** Conversations with a /compact turn in flight (no generating marker is
-   *  registered for it, so this gets its own set). */
-  const [compactingIds, setCompactingIds] = useState<Set<string>>(new Set());
   const [engineStatuses, setEngineStatuses] = useState<EngineStatus[] | null>(null);
   /** Engine id the "no agent CLI installed yet" reminder points at (decided
    *  by the backend from the same grid; null once any agent CLI is installed). */
@@ -558,8 +565,6 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   const sortedWorkspacesRef = useRef<WorkspaceState[]>([]);
   /** Latest generating set for callbacks that must not close over stale state. */
   const generatingIdsRef = useRef<Set<string>>(generatingIds);
-  /** Latest compacting set for listener guards / callbacks (staleness-proof). */
-  const compactingIdsRef = useRef<Set<string>>(compactingIds);
   /** One-shot fresh-session sends: resetSession records the conv here so the
    *  very next sendMessage forces a fresh spawn even if it reads stale state
    *  (the drain path calls sendMessage synchronously before refs re-sync). */
@@ -661,10 +666,6 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   useEffect(() => {
     generatingIdsRef.current = generatingIds;
   }, [generatingIds]);
-
-  useEffect(() => {
-    compactingIdsRef.current = compactingIds;
-  }, [compactingIds]);
 
   useEffect(() => {
     messageQueuesRef.current = messageQueues;
@@ -857,7 +858,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
               title: i18n.t("loops.conversationTitle", { name: task.name, iteration: it.iteration }),
               createdAt: created,
               updatedAt: updated,
-              engine: task.engine,
+              engine: normalizeLoopEngine(String(task.engine)),
               loopTaskId: task.id,
               loopTaskName: task.name,
               messages: [
@@ -1046,9 +1047,6 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     async function setup() {
       const u1 = await listen<ResponseChunk>("agent-response", (event) => {
         const { conversation_id, content, event_type } = event.payload;
-        // Compaction turn: stream silently — the summary is for the CLI's own
-        // history, not for the previous reply's bubble.
-        if (compactingIdsRef.current.has(conversation_id)) return;
         queueStreamUpdate(conversation_id, (batch) => {
           batch.textParts.push({ content, eventType: event_type });
         });
@@ -1167,37 +1165,6 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         clearQueue(err.conversation_id);
       });
 
-      // The backend is transparently retrying a persistent turn that crashed
-      // mid-stream. Discard the partial content/tools/thinking already
-      // accumulated for this turn so the retried (fresh) response streams
-      // cleanly — otherwise the crashed attempt's leftover text would be
-      // prepended to the new response, producing garbled/duplicated output.
-      const u3b = await listen<ResponseRetry>("agent-retry", (event) => {
-        const { conversation_id } = event.payload;
-        // Drop any coalesced-but-not-yet-applied deltas from the failed attempt.
-        streamBatchesRef.current.delete(conversation_id);
-        // Reset the assistant message back to a clean streaming state.
-        setAllConversations((prev) =>
-          patchConversation(prev, conversation_id, (conv) => {
-            const msgs = [...conv.messages];
-            const last = msgs[msgs.length - 1];
-            if (last && last.role === "assistant") {
-              msgs[msgs.length - 1] = {
-                ...last,
-                content: "",
-                tools: [],
-                thinking: undefined,
-                thinkingTokens: undefined,
-                usage: undefined,
-                errorText: undefined,
-                status: "streaming",
-              };
-            }
-            return { ...conv, messages: msgs };
-          }, convIndexRef),
-        );
-      });
-
       const u4 = await listen<ResponseTool>("agent-tool", (event) => {
         const tool = event.payload;
         queueStreamUpdate(tool.conversation_id, (batch) => {
@@ -1205,17 +1172,8 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         });
       });
 
-      const u5 = await listen<ResponseThinking>("agent-thinking", (event) => {
-        const { conversation_id, tokens } = event.payload;
-        queueStreamUpdate(conversation_id, (batch) => {
-          batch.thinkingTokens = tokens;
-        });
-      });
-
       const u6 = await listen<ResponseUsage>("agent-usage", (event) => {
         const u = event.payload;
-        // The compact turn's usage is pre-compact occupancy — never apply it.
-        if (compactingIdsRef.current.has(u.conversation_id)) return;
         queueStreamUpdate(u.conversation_id, (batch) => {
           batch.usage = u;
         });
@@ -1223,7 +1181,6 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
 
       const u7 = await listen<ResponseThinkingText>("agent-thinking-text", (event) => {
         const { conversation_id, content } = event.payload;
-        if (compactingIdsRef.current.has(conversation_id)) return;
         queueStreamUpdate(conversation_id, (batch) => {
           batch.thinkingText = batch.thinkingText
             ? `${batch.thinkingText}\n\n${content}`
@@ -1276,7 +1233,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
           title: i18n.t("loops.conversationTitle", { name: p.task_name, iteration: p.iteration }),
           createdAt: now,
           updatedAt: now,
-          engine: p.engine as AgentEngineId,
+          engine: normalizeLoopEngine(p.engine),
           loopTaskId: p.task_id,
           loopTaskName: p.task_name,
           messages: [
@@ -1304,26 +1261,11 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         );
       });
 
-      // The CLI compacted the conversation (manual /compact or auto): mark the
-      // boundary for the chat divider and drop the stale occupancy snapshot —
-      // it stays unknown until the next turn's usage arrives.
-      const u11 = await listen<ResponseCompact>("agent-compact", (event) => {
-        const { conversation_id } = event.payload;
-        setAllConversations((prev) =>
-          patchConversation(prev, conversation_id, (conv) => ({
-            ...conv,
-            compactedAt: Date.now(),
-            messages: conv.messages.map((m, i) =>
-              i === conv.messages.length - 1 && m.usage
-                ? { ...m, usage: { ...m.usage, contextTokens: undefined } }
-                : m,
-            ),
-          }), convIndexRef),
-        );
-      });
-
-      // ACP compaction lifecycle: in_progress shows a "compacting…" state,
-      // completion stores the retained summary for the divider detail.
+      // ACP compaction lifecycle (`compaction_update`): in_progress shows a
+      // "compacting…" state; completion marks the boundary for the chat
+      // divider (so it renders before the first message at/after it), stores
+      // the retained summary, and drops the stale occupancy snapshot — it
+      // stays unknown until the next turn's usage arrives.
       const u12 = await listen<ResponseCompactStatus>("agent-compact-status", (event) => {
         const { conversation_id, status, summary } = event.payload;
         setAllConversations((prev) =>
@@ -1331,13 +1273,22 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
             if (status === "in_progress") {
               return { ...conv, compacting: true };
             }
-            const next: Conversation = {
+            if (status !== "completed") {
+              const failed: Conversation = { ...conv, compacting: false };
+              if (status === "failed") failed.compactSummary = undefined;
+              return failed;
+            }
+            return {
               ...conv,
               compacting: false,
-              ...(status === "completed" && summary ? { compactSummary: summary } : {}),
+              compactedAt: Date.now(),
+              ...(summary ? { compactSummary: summary } : {}),
+              messages: conv.messages.map((m, idx) =>
+                idx === conv.messages.length - 1 && m.usage
+                  ? { ...m, usage: { ...m.usage, contextTokens: undefined } }
+                  : m,
+              ),
             };
-            if (status === "failed") next.compactSummary = undefined;
-            return next;
           }, convIndexRef),
         );
       });
@@ -1381,8 +1332,8 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         });
       });
 
-      if (!mounted) { u1(); u2(); u3(); u3b(); u4(); u5(); u6(); u7(); u8(); u9(); u10(); u11(); u12(); u13(); u14(); u15(); u16(); return; }
-      unlistenRefs.current = [u1, u2, u3, u3b, u4, u5, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u16];
+      if (!mounted) { u1(); u2(); u3(); u4(); u6(); u7(); u8(); u9(); u10(); u12(); u13(); u14(); u15(); u16(); return; }
+      unlistenRefs.current = [u1, u2, u3, u4, u6, u7, u8, u9, u10, u12, u13, u14, u15, u16];
     }
 
     setup();
@@ -1900,34 +1851,13 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     );
   }, [activeId, clearQueue]);
 
-  /** Run /compact on the conversation's live CLI session (claude/codebuddy).
-   *  The compaction turn streams silently; agent-compact marks the boundary
-   *  and the next turn's usage refreshes the context indicator. */
-  const compactSession = useCallback(async (convId?: string) => {
-    const targetId = convId ?? activeId;
-    if (!targetId) return;
-    if (generatingIdsRef.current.has(targetId) || compactingIdsRef.current.has(targetId)) return;
-    setCompactingIds((prev) => new Set(prev).add(targetId));
-    try {
-      await invoke("compact_session", { conversationId: targetId });
-    } catch (e) {
-      setError(typeof e === "string" ? e : String(e));
-    } finally {
-      setCompactingIds((prev) => {
-        const next = new Set(prev);
-        next.delete(targetId);
-        return next;
-      });
-    }
-  }, [activeId]);
-
   /** Kill the live session and rebind to a fresh CLI session: the next message
    *  starts with empty context while the chat display/history stays intact.
-   *  Works for every engine (cursor/codex re-establish their binding on spawn). */
+   *  Works for every ACP agent and the builtin engine. */
   const resetSession = useCallback(async (convId?: string) => {
     const targetId = convId ?? activeId;
     if (!targetId) return;
-    if (generatingIdsRef.current.has(targetId) || compactingIdsRef.current.has(targetId)) return;
+    if (generatingIdsRef.current.has(targetId)) return;
     try {
       const newId = await invoke<string | null>("reset_session", { conversationId: targetId });
       freshSessionSendsRef.current.add(targetId);
@@ -1966,7 +1896,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       const convId = convIdOverride ?? activeIdRef.current;
       if (!convId) return;
       if (isLoopConversation(convId)) return; // loops: keep the old hard block
-      if (!generatingIdsRef.current.has(convId) && !compactingIdsRef.current.has(convId)) {
+      if (!generatingIdsRef.current.has(convId)) {
         void sendMessage(content, convIdOverride ? convId : undefined, images);
         return;
       }
@@ -2294,9 +2224,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     retryFailedMessage,
     stopGeneration,
     respondPermission,
-    compactSession,
     resetSession,
-    compactingIds,
     refreshEngineStatuses,
     probeEngineStatus,
     engineLogin,

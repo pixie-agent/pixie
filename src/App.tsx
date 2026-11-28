@@ -199,9 +199,7 @@ function AppShell() {
     retryFailedMessage,
     stopGeneration,
     respondPermission,
-    compactSession,
     resetSession,
-    compactingIds,
     probeEngineStatus,
     installEngine,
     engineLogin,
@@ -1005,10 +1003,7 @@ ${entries}
               engineModelConfigs={engineModelConfigs}
               kbEnabled={kbEnabled}
               onToggleKb={() => setKbEnabled((v) => !v)}
-              conversationId={activeConversation?.id}
               usage={lastAssistantUsage}
-              compacting={activeId ? compactingIds.has(activeId) : false}
-              onCompactContext={() => void compactSession(activeId ?? undefined)}
               onNewSession={() => void resetSession(activeId ?? undefined)}
             />
           </>

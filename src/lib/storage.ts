@@ -22,6 +22,7 @@ import type {
   EngineProbeFailures,
   WorkspaceState,
 } from "../types";
+import { canonicalEngineId, isAcpEngineId, legacyNativeEngineAcpKey } from "../types";
 import { DEFAULT_SHORTCUTS, normalizeShortcuts, type ShortcutsConfig } from "./shortcuts";
 
 export type AppTheme = "dark" | "light" | "cyber-teal" | "paper-mint";
@@ -219,15 +220,30 @@ interface ConfigWire {
   keyboard_shortcuts?: unknown;
 }
 
+/** True for an engine id this build runs: `builtin` or an ACP agent. Removed
+ *  native ids (claude/cursor/codebuddy/codex) are not valid — callers map them
+ *  to their ACP agent first (`canonicalEngineId`). */
 function isValidEngine(v: unknown): v is AgentEngineId {
-  return (
-    v === "claude" ||
-    v === "cursor" ||
-    v === "codebuddy" ||
-    v === "builtin" ||
-    v === "codex" ||
-    (typeof v === "string" && v.startsWith("acp/"))
-  );
+  return v === "builtin" || (typeof v === "string" && isAcpEngineId(v));
+}
+
+/** Engine id from persisted data, mapped to what this build runs. A removed
+ *  native id becomes its ACP agent id; unknown values fall back to `builtin`. */
+function persistedEngineId(raw: unknown): AgentEngineId {
+  if (typeof raw !== "string") return "builtin";
+  const canonical = canonicalEngineId(raw);
+  return isValidEngine(canonical) ? canonical : "builtin";
+}
+
+/** Map a conversation's engine off a removed native id (claude → acp/claude).
+ *  Returns the same object when nothing changes — the incremental history
+ *  writer uses reference equality to detect dirty conversations. A missing
+ *  engine is left as-is: useChat normalises that to `builtin`. */
+function withCanonicalConversationEngine(conv: Conversation): Conversation {
+  if (typeof conv.engine !== "string" || !legacyNativeEngineAcpKey(conv.engine)) {
+    return conv;
+  }
+  return { ...conv, engine: canonicalEngineId(conv.engine) as AgentEngineId };
 }
 
 function isValidTheme(v: unknown): v is AppTheme {
@@ -238,9 +254,11 @@ function isValidUiScale(v: unknown): v is UiScale {
   return typeof v === "number" && UI_SCALE_OPTIONS.some((option) => option === v);
 }
 
-/** Coerce a persisted `known_ready_engines` blob into a valid engine-id list. */
+/** Coerce a persisted `known_ready_engines` blob into a valid engine-id list,
+ *  mapping removed native ids onto their ACP agents. */
 function coerceEngineIds(raw: unknown): AgentEngineId[] {
-  return Array.isArray(raw) ? raw.filter(isValidEngine) : [];
+  if (!Array.isArray(raw)) return [];
+  return raw.map(persistedEngineId).filter((id) => isValidEngine(id));
 }
 
 const VALID_AUTH_STATES = new Set([
@@ -258,7 +276,9 @@ const VALID_AUTH_STATES = new Set([
 function coerceEngineProbeFailures(raw: unknown): EngineProbeFailures {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const out: EngineProbeFailures = {};
-  for (const [id, v] of Object.entries(raw as Record<string, unknown>)) {
+  for (const [rawId, v] of Object.entries(raw as Record<string, unknown>)) {
+    // Removed native ids map onto their ACP agent so the backoff survives.
+    const id = canonicalEngineId(rawId);
     if (!isValidEngine(id)) continue;
     if (!v || typeof v !== "object" || Array.isArray(v)) continue;
     const rec = v as { at?: unknown; state?: unknown };
@@ -308,7 +328,7 @@ function wireToConfig(w: ConfigWire | null): AppConfig {
     theme: isValidTheme(w.theme) ? w.theme : EMPTY_CONFIG.theme,
     uiScale: isValidUiScale(w.ui_scale) ? w.ui_scale : EMPTY_CONFIG.uiScale,
     systemPrompt: typeof w.system_prompt === "string" ? w.system_prompt : "",
-    defaultEngine: isValidEngine(w.default_engine) ? w.default_engine : "builtin",
+    defaultEngine: persistedEngineId(w.default_engine),
     engineModelConfigs: coerceEngineModelConfigs(w.engine_model_configs),
     workspaces: coerceWorkspaces(w.workspaces),
     activeWorkspaceId:
@@ -394,7 +414,7 @@ function migrateFromLocalStorage(): { config: AppConfig; history: HistoryEntry[]
       if (!conv || typeof conv !== "object" || !conv.id) continue;
       history.push({
         workspaceId: wsPath,
-        conversation: { ...conv, engine: conv.engine ?? "builtin" },
+        conversation: { ...conv, engine: persistedEngineId(conv.engine) },
       });
     }
   }
@@ -431,7 +451,7 @@ function migrateFromLocalStorage(): { config: AppConfig; history: HistoryEntry[]
     theme: isValidTheme(localStorage.getItem("pixie-theme")) ? localStorage.getItem("pixie-theme") as AppTheme : EMPTY_CONFIG.theme,
     uiScale: EMPTY_CONFIG.uiScale,
     systemPrompt: localStorage.getItem("pixie-system-prompt") ?? "",
-    defaultEngine: isValidEngine(storedEngine) ? storedEngine : "builtin",
+    defaultEngine: persistedEngineId(storedEngine),
     engineModelConfigs,
     workspaces,
     activeWorkspaceId: typeof data.activeWorkspaceId === "string" ? data.activeWorkspaceId : null,
@@ -486,7 +506,13 @@ export async function bootstrap(): Promise<void> {
     }
   } else {
     config = wireToConfig(loadedConfig);
-    history = loadedHistory.map((e) => ({ workspaceId: e.workspace_id, conversation: e.conversation }));
+    // Removed native engine ids map onto their ACP agents (claude → acp/claude)
+    // so old conversations keep opening; the rewrite is persisted on the next
+    // history save. Nothing is dropped.
+    history = loadedHistory.map((e) => ({
+      workspaceId: e.workspace_id,
+      conversation: withCanonicalConversationEngine(e.conversation),
+    }));
     // Files loaded cleanly — if a prior launch migrated, it's now safe to drop localStorage.
     if (localStorage.getItem("pixie-migrated") === "1") {
       clearLegacyKeys();

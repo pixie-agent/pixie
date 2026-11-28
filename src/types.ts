@@ -49,7 +49,6 @@ export interface Message {
   errorText?: string;
   tools?: ToolStep[];
   usage?: MessageUsage;
-  thinkingTokens?: number;
   thinking?: string;
   /** Pending permission requests from the agent (tool calls needing user approval). */
   pendingPermissions?: PendingPermission[];
@@ -143,7 +142,12 @@ export interface Conversation {
   compacting?: boolean;
 }
 
-export type AgentEngineId = "claude" | "cursor" | "codebuddy" | "builtin" | "codex" | `acp/${string}`;
+/** Engine ids are the in-process `builtin` engine plus `acp/<key>` for every
+ *  ACP (Agent Client Protocol) registry agent. The former native engines
+ *  (claude/cursor/codebuddy/codex) were removed: each now runs as the ACP agent
+ *  with the same key. Old ids still surface in persisted data and are mapped by
+ *  `canonicalEngineId` (frontend) / `normalize_engine_id` (backend). */
+export type AgentEngineId = "builtin" | `acp/${string}`;
 
 /** True for ACP (Agent Client Protocol) registry agents ("acp/<key>"). They are
  *  data-driven launch configs, not compiled engines, so every per-engine switch
@@ -152,8 +156,28 @@ export function isAcpEngineId(id: string): id is Extract<AgentEngineId, `acp/${s
   return id.startsWith("acp/");
 }
 
-/** Native engines only (excludes acp/*). */
-export const NATIVE_ENGINE_IDS = ["claude", "cursor", "codebuddy", "builtin", "codex"] as const;
+/** Registry key of the ACP agent that replaced a removed native engine id
+ *  (same key, so `claude` → `acp/claude`). Mirrors the backend's
+ *  `engine::legacy_engine_acp_key`. */
+export function legacyNativeEngineAcpKey(id: string): string | null {
+  switch (id) {
+    case "claude":
+    case "cursor":
+    case "codebuddy":
+    case "codex":
+      return id;
+    default:
+      return null;
+  }
+}
+
+/** Canonical engine id for anything persisted or received: a removed native
+ *  id becomes its ACP agent id, everything else is returned unchanged (the
+ *  caller validates). */
+export function canonicalEngineId(id: string): string {
+  const key = legacyNativeEngineAcpKey(id);
+  return key ? acpEngineId(key) : id;
+}
 
 /** A model entry returned by the backend's list_models command. */
 export interface ModelEntry {
@@ -161,12 +185,9 @@ export interface ModelEntry {
   label: string;
 }
 
+/** Engines compiled into the app (not registry-driven): only `builtin`. */
 export const AGENT_ENGINES: { id: AgentEngineId; label: string }[] = [
-  { id: "claude", label: "Claude Code" },
-  { id: "cursor", label: "Cursor Agent" },
-  { id: "codebuddy", label: "CodeBuddy" },
   { id: "builtin", label: "Builtin" },
-  { id: "codex", label: "OpenAI Codex" },
 ];
 
 /** An ACP registry entry — mirrors the Rust `AcpAgentConfig` (snake_case wire
@@ -202,19 +223,14 @@ export interface AcpCatalogEntry {
   recommended: boolean;
 }
 
-/** Build the full engine list: native engines + ACP registry entries.
- *  Registry keys that alias a native engine are skipped — since the
- *  unified-ACP switch the native id itself executes through ACP, so listing
- *  both would render the same agent twice in pickers. */
+/** Build the full engine list: the builtin engine + every enabled ACP
+ *  registry entry. Disabled agents stay out of engine pickers; the Settings
+ *  editor still lists them so the owner can re-enable. */
 export function allEngines(acpAgents: AcpAgentConfig[]): { id: AgentEngineId; label: string }[] {
-  const nativeIds = new Set(AGENT_ENGINES.map((e) => e.id));
   return [
     ...AGENT_ENGINES,
     ...acpAgents
-      // Disabled agents stay out of engine pickers; the Settings editor still
-      // lists them so the owner can re-enable.
       .filter((a) => a.enabled !== false)
-      .filter((a) => !nativeIds.has(a.key as AgentEngineId))
       .map((a) => ({ id: acpEngineId(a.key), label: a.label })),
   ];
 }
@@ -278,10 +294,10 @@ export interface EnginesStatus {
   installReminder: string | null;
 }
 
-/** True for engines that run through an agent CLI — the native aliases plus
- *  `acp/*`. `builtin` is in-process and never counts as an installed agent. */
+/** True for engines that run through an agent CLI (`acp/*`). `builtin` is
+ *  in-process and never counts as an installed agent. */
 export function isCliEngine(id: string): boolean {
-  return id !== "builtin";
+  return isAcpEngineId(id);
 }
 
 /** Cheap-check state of an engine's CLI, as the install/login hints render it. */
@@ -317,9 +333,6 @@ export function engineInstallState(
   }
 }
 
-/** @deprecated Use EngineStatus — kept for gradual migration */
-export type ClaudeStatus = Pick<EngineStatus, "available" | "version" | "path" | "error">;
-
 export interface ResponseChunk {
   conversation_id: string;
   content: string;
@@ -334,18 +347,6 @@ export interface ResponseDone {
 export interface ResponseSession {
   conversation_id: string;
   session_id: string;
-}
-
-/**
- * The backend is transparently retrying a persistent turn that crashed
- * mid-stream (via `--resume`). The frontend must discard the partial
- * content/tools/thinking already accumulated for the current assistant
- * message so the retried (fresh) response streams cleanly, without leftover
- * garbled/duplicated text from the failed attempt.
- */
-export interface ResponseRetry {
-  conversation_id: string;
-  attempt: number;
 }
 
 export interface ResponseTool {
@@ -372,13 +373,6 @@ export interface ResponseUsage {
   num_turns?: number;
   model?: string;
   stop_reason?: string;
-}
-
-/** Emitted when the CLI compacts the conversation (manual /compact or auto). */
-export interface ResponseCompact {
-  conversation_id: string;
-  trigger: "manual" | "auto" | string;
-  pre_tokens: number;
 }
 
 /** ACP ID-addressed compaction lifecycle (`compaction_update`): status
@@ -423,11 +417,6 @@ export interface ResponseSubagentActivity {
   tool?: ResponseTool;
 }
 
-export interface ResponseThinking {
-  conversation_id: string;
-  tokens: number;
-}
-
 export interface ResponseThinkingText {
   conversation_id: string;
   content: string;
@@ -462,11 +451,10 @@ export interface WorkspaceState {
 
 /** Env overrides for the builtin engine — the only engine that never spawns a
  *  child process, so it is the one entry left in the old per-engine config
- *  map. Every CLI engine (claude/codex/codebuddy/cursor) launches through the
- *  ACP registry, whose entries carry their own launch `env` (Settings → ACP
- *  agents → manual launch config). */
+ *  map. Every CLI agent launches through the ACP registry, whose entries carry
+ *  their own launch `env` (Settings → ACP agents → manual launch config). */
 export interface BuiltinModelConfig {
-  /** Shared with Claude engine — Anthropic API key */
+  /** Anthropic API key */
   ANTHROPIC_API_KEY?: string;
   /** Custom Anthropic API base URL */
   ANTHROPIC_BASE_URL?: string;
@@ -635,13 +623,14 @@ export type ScheduleSpec =
 export interface ScheduledTask {
   id: string;
   name: string;
-  /** Workspace folder path (= WorkspaceState.id/path). Used as the claude CWD. */
+  /** Workspace folder path (= WorkspaceState.id/path). Used as the agent CWD. */
   workspace: string;
   prompt: string;
   schedule: ScheduleSpec;
   enabled: boolean;
-  /** Engine to use for this task. Defaults to 'builtin'. */
-  engine: AgentEngineId;
+  /** Engine to use for this task. Defaults to 'builtin'. May hold a removed
+   *  native id in older data; mapped to the ACP agent on read. */
+  engine: AgentEngineId | string;
   /** ISO-8601 (UTC) of the next pending fire, or null when disabled. */
   next_run: string | null;
   /** ISO-8601 (UTC) of the last fire. */
@@ -682,7 +671,8 @@ export interface LoopTask {
   id: string;
   name: string;
   workspace: string;
-  engine: AgentEngineId;
+  /** May hold a removed native id in older data; mapped to the ACP agent on read. */
+  engine: AgentEngineId | string;
   /** Prompt for the first iteration. */
   initial_prompt: string;
   /** Template for subsequent iterations. `{{previous_result}}` is replaced

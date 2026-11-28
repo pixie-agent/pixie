@@ -7,7 +7,7 @@ import { useTranslation } from "../hooks/useTranslation";
 
 export interface AgentCliListProps {
   /** Engine grid from `check_engines_available` (null while loading). One row
-   *  per CLI agent (native aliases + ACP registry); `builtin` is skipped. */
+   *  per ACP registry agent; `builtin` is skipped. */
   statuses: EngineStatus[] | null;
   /** Engines known ready (probe or persisted memory) — a cached-ready agent
    *  is not asked to log in again. */

@@ -261,18 +261,14 @@ export default function Settings({
   const { t } = useTranslation();
   const handleDragRegion = useDragRegion();
   const { engines: allEngines, acpAgents, refresh: refreshAcp } = useAcpAgents();
-  const [expandedEngines, setExpandedEngines] = useState<Record<AgentEngineId, boolean>>({
-    claude: false,
-    cursor: false,
-    codebuddy: false,
+  const [expandedEngines, setExpandedEngines] = useState<Partial<Record<AgentEngineId, boolean>>>({
     builtin: false,
-    codex: false,
   });
   // Draft state for a not-yet-committed custom env var per engine (key typed
   // locally so partial keys don't create junk config entries).
   const [customDrafts, setCustomDrafts] = useState<
-    Record<AgentEngineId, { key: string; value: string } | null>
-  >({ claude: null, cursor: null, codebuddy: null, builtin: null, codex: null });
+    Partial<Record<AgentEngineId, { key: string; value: string } | null>>
+  >({ builtin: null });
   // Renaming an existing custom key: oldKey -> edited key, committed on blur.
   const [renameDrafts, setRenameDrafts] = useState<Record<string, string>>({});
   // Two-step delete confirmation: the row (engine + key) awaiting confirmation.

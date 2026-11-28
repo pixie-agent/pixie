@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { AGENT_ENGINES, allEngines, type AcpAgentConfig, type AgentEngineId } from "../types";
+import { allEngines, type AcpAgentConfig, type AgentEngineId } from "../types";
+import { setAcpAgentLabels } from "../lib/i18nFormat";
 
 /** App-wide "the ACP registry changed" signal. useChat listens for it to
  *  re-run check_engines_available, so a freshly enabled agent flows into
@@ -34,7 +35,7 @@ async function fetchAgents(): Promise<AcpAgentConfig[]> {
     return Array.isArray(agents) ? agents : [];
   } catch {
     // Backend unavailable (dev reload race): keep the previous cache —
-    // empty on first load, which renders native engines only.
+    // empty on first load, which leaves only the builtin engine.
     return cachedAgents ?? [];
   }
 }
@@ -74,8 +75,8 @@ export async function refreshAcpAgents(): Promise<AcpAgentConfig[]> {
 
 /**
  * Loads the backend ACP agent registry (one generic "meta-engine" entry per
- * protocol-compatible agent) and exposes the merged engine list — native
- * engines plus every registry agent. Registry entries are data, so new
+ * protocol-compatible agent) and exposes the merged engine list — the builtin
+ * engine plus every enabled registry agent. Registry entries are data, so new
  * engines appear without any frontend change (Zed's agent_servers model).
  *
  * State is shared module-wide: a registry edit in Settings propagates to all
@@ -87,6 +88,8 @@ export function useAcpAgents() {
   useEffect(() => {
     const listener = (agents: AcpAgentConfig[]) => setAcpAgents(agents);
     listeners.add(listener);
+    // Seed the shared label map so pickers/badges can name every agent.
+    if (cachedAgents) setAcpAgentLabels(cachedAgents);
     // First consumer to mount triggers the initial load; later ones reuse it.
     if (cachedAgents === null) void refreshAcpAgents();
     return () => {
@@ -96,8 +99,11 @@ export function useAcpAgents() {
 
   const refresh = useCallback(() => refreshAcpAgents(), []);
 
-  /** Native + ACP engines, ready for engine pickers. */
+  // Registry labels feed engineLabel() wherever an agent is named.
+  useEffect(() => setAcpAgentLabels(acpAgents), [acpAgents]);
+
+  /** Builtin + ACP engines, ready for engine pickers. */
   const engines: { id: AgentEngineId; label: string }[] = allEngines(acpAgents);
 
-  return { acpAgents, engines, nativeEngines: AGENT_ENGINES, refresh };
+  return { acpAgents, engines, refresh };
 }

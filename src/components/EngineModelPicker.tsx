@@ -149,8 +149,8 @@ export default function EngineModelPicker({
   })();
 
   const defaultModelLabel = (() => {
-    // Only builtin reads a default model from the env map; CLI engines
-    // (native ids execute through ACP) pick models via configOptions.
+    // Only builtin reads a default model from the env map; ACP agents
+    // pick models via configOptions.
     const configured =
       engine === "builtin" ? (engineModelConfigs as BuiltinModelConfig).ANTHROPIC_MODEL : undefined;
     const trimmed = typeof configured === "string" ? configured.trim() : "";
