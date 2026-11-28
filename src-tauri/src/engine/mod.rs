@@ -610,16 +610,22 @@ pub async fn login(id: &str) -> Result<()> {
 /// the cursor pipe (`curl ... | bash`) works. `acp::install_command_for` is
 /// the single source; agents with no known install method are a hard "no" so
 /// the UI never offers a button that cannot work.
+///
+/// Accepts `acp/<key>` ids and the legacy native ids (`claude`, …), like
+/// [`login`] does — a stored task or old conversation naming `claude` installs
+/// the same CLI as `acp/claude`.
 pub fn install_command(id: &str) -> Result<&'static str> {
     let key = match id {
         // Builtin engine is built-in, no install needed
         "builtin" => anyhow::bail!("built-in, no installation required"),
-        other => acp::acp_key_of(other).context("not an ACP agent id")?,
+        other => acp::acp_key_of(other)
+            .or_else(|| legacy_engine_acp_key(other))
+            .with_context(|| format!("{other} is not an agent with an installable CLI"))?,
     };
     acp::install_command_for(key).with_context(|| {
         format!(
             "No one-click install for {} — install it from the agent's own docs, then re-detect.",
-            engine_display_name(id)
+            acp::display_name_for(&acp::acp_engine_id(key))
         )
     })
 }
@@ -852,6 +858,19 @@ mod tests {
         // Nothing to install: the in-process engine and unknown ids.
         assert!(install_command("builtin").is_err());
         assert!(install_command("nonsense").is_err());
+    }
+
+    /// A stored task or old conversation may still name the legacy id; it
+    /// installs the same CLI as its ACP agent (same contract as `login`).
+    #[test]
+    fn install_command_resolves_legacy_native_ids() {
+        for legacy in ["claude", "codex", "codebuddy", "cursor"] {
+            assert_eq!(
+                install_command(legacy).unwrap(),
+                install_command(&acp::acp_engine_id(legacy)).unwrap(),
+                "{legacy} must install the same CLI as acp/{legacy}"
+            );
+        }
     }
 
     /// Every former native engine id resolves to the ACP agent that now runs
