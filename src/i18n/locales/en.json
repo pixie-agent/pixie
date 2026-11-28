@@ -264,6 +264,8 @@
     "acpCatalogNoMatch": "No agents match your search.",
     "acpBinaryOnly": "binary distribution",
     "acpEnabled": "Enabled",
+    "acpDisabled": "Disabled",
+    "acpToggleHint": "When off, the agent is hidden from engine pickers and never auto-enabled at startup.",
     "acpEnable": "Enable",
     "acpEnabling": "Enabling…",
     "acpManual": "Manual launch config (for binary agents or custom setups)",

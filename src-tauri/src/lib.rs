@@ -7441,12 +7441,51 @@ async fn list_acp_agents() -> Result<Vec<engine::acp::AcpAgentConfig>, String> {
 
 /// Fetch the official ACP registry (cdn.agentclientprotocol.com, hourly
 /// updated, CI-verified) so Settings can offer one-click enablement of
-/// npx/uvx-distributed agents instead of manual command entry.
+/// npx/uvx-distributed agents instead of manual command entry. Binary-
+/// distributed agents are also listed; their `command` is the leaf binary name
+/// and `launchable` is true when that binary is already on the PATH.
 #[tauri::command]
 async fn list_acp_catalog() -> Result<Vec<engine::acp::AcpCatalogEntry>, String> {
     engine::acp::fetch_catalog()
         .await
         .map_err(|e| format!("Failed to fetch ACP catalog: {e:#}"))
+}
+
+/// Startup auto-enable: fetch the ACP catalog (best-effort) and enable any
+/// installed binary agents that aren't already configured or explicitly
+/// disabled, persisting the merged registry. Returns the registry so the
+/// frontend can refresh engine lists immediately. A missing catalog (offline)
+/// is not an error — built-in agents are unaffected.
+#[tauri::command]
+async fn auto_enable_installed_acp_agents(
+    app: AppHandle,
+) -> Result<Vec<engine::acp::AcpAgentConfig>, String> {
+    let catalog = match engine::acp::fetch_catalog().await {
+        Ok(c) => c,
+        Err(e) => {
+            log::debug!("[acp] startup auto-enable skipped (catalog unavailable): {e:#}");
+            return Ok(engine::acp::registry_agents());
+        }
+    };
+    let additions = engine::acp::auto_enable_installed(&catalog).await;
+    if additions.is_empty() {
+        return Ok(engine::acp::registry_agents());
+    }
+    log::info!(
+        "[acp] startup auto-enable: enabling {} installed agent(s)",
+        additions.len()
+    );
+    let mut agents = load_app_config(app.clone())
+        .await?
+        .and_then(|c| c.acp_agents)
+        .and_then(|v| serde_json::from_value::<Vec<engine::acp::AcpAgentConfig>>(v).ok())
+        .unwrap_or_default();
+    for add in &additions {
+        if !agents.iter().any(|a| a.key == add.key) {
+            agents.push(add.clone());
+        }
+    }
+    save_acp_agents(agents, app).await
 }
 
 /// Enable a catalog agent: install it into the user registry as a launch
@@ -7478,6 +7517,7 @@ async fn enable_acp_catalog_agent(
         args: entry.args,
         env: env.unwrap_or_default(),
         probe_message: "ping".to_string(),
+        enabled: true,
     });
     save_acp_agents(agents, app).await
 }
@@ -10895,6 +10935,7 @@ pub fn run() {
             save_acp_agents,
             list_acp_catalog,
             enable_acp_catalog_agent,
+            auto_enable_installed_acp_agents,
             probe_engine,
             engine_login,
             install_engine,
@@ -10982,6 +11023,7 @@ mod tests {
             .into_iter()
             .collect(),
             probe_message: "ping".into(),
+            enabled: true,
         }];
         let out = migrate_engine_env_into_acp_registry(engine_configs, &mut agents);
         let claude_agent = agents.iter().find(|a| a.key == "claude").unwrap();

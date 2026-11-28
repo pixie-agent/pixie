@@ -178,6 +178,9 @@ export interface AcpAgentConfig {
   args: string[];
   env: Record<string, string>;
   probe_message: string;
+  /** Whether the agent is selectable. `false` is an explicit user disable
+   *  (from Settings) that startup auto-enable never overrides. */
+  enabled: boolean;
 }
 
 /** Engine id for an ACP registry entry. */
@@ -206,6 +209,9 @@ export function allEngines(acpAgents: AcpAgentConfig[]): { id: AgentEngineId; la
   return [
     ...AGENT_ENGINES,
     ...acpAgents
+      // Disabled agents stay out of engine pickers; the Settings editor still
+      // lists them so the owner can re-enable.
+      .filter((a) => a.enabled !== false)
       .filter((a) => !nativeIds.has(a.key as AgentEngineId))
       .map((a) => ({ id: acpEngineId(a.key), label: a.label })),
   ];

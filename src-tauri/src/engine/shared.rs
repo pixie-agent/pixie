@@ -1,7 +1,10 @@
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 pub const ENV_EXACT: &[&str] = &[
     "HOME",
@@ -108,80 +111,191 @@ pub fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-pub fn candidate_paths() -> Vec<PathBuf> {
-    let mut paths = vec![];
-
-    // OS-correct PATH splitting (`;` on Windows, `:` on Unix) via split_paths.
-    // The old `split(':')` mangled Windows PATH because drive letters (`D:\`)
-    // contain ':', so non-C-drive installs were never searched.
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            paths.push(dir);
-        }
-    }
-
+/// Directories a version manager / package manager drops shims into without
+/// necessarily touching the login shell's PATH — or that only exist in the
+/// login shell's PATH, which a GUI-launched app (macOS launchd sets
+/// `PATH=/usr/bin:/bin:/usr/sbin:/sbin`) never sees. Searching these makes a
+/// CLI installed under volta/fnm/asdf/mise/cargo/npm-global discoverable even
+/// when the host process PATH is the minimal launchd one.
+fn extra_managed_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
     if cfg!(windows) {
-        // npm global bin (where `claude.cmd` / `cursor-agent.cmd` land) + common
-        // user-local spots.
         if let Some(appdata) = std::env::var_os("APPDATA") {
-            paths.push(PathBuf::from(&appdata).join("npm"));
-        }
-        if let Some(home) = home_dir() {
-            paths.push(home.join(".local").join("bin"));
-            paths.push(home.join(".cursor").join("bin"));
+            dirs.push(PathBuf::from(&appdata).join("npm"));
         }
     } else {
-        for p in &[
+        for p in [
             "/usr/local/bin",
             "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
             "/usr/bin",
             "/snap/bin",
         ] {
-            paths.push(PathBuf::from(p));
-        }
-        if let Some(home) = home_dir() {
-            let nvm_dir = home.join(".nvm/versions/node");
-            if nvm_dir.exists() {
-                if let Ok(entries) = std::fs::read_dir(&nvm_dir) {
-                    for entry in entries.flatten() {
-                        paths.push(entry.path().join("bin"));
-                    }
-                }
-            }
-            paths.push(home.join(".local/bin"));
-            paths.push(home.join(".cursor/bin"));
+            dirs.push(PathBuf::from(p));
         }
     }
-
-    paths
+    dirs.push(home.join(".local/bin"));
+    dirs.push(home.join(".cursor/bin"));
+    dirs.push(home.join(".volta/bin"));
+    dirs.push(home.join(".cargo/bin"));
+    dirs.push(home.join(".asdf/shims"));
+    dirs.push(home.join(".local/share/mise/shims"));
+    dirs.push(home.join(".npm-global/bin"));
+    if !cfg!(windows) {
+        // Each nvm Node version ships its own `bin` dir (`npx`, global CLIs).
+        let nvm_dir = home.join(".nvm/versions/node");
+        if nvm_dir.exists() {
+            if let Ok(entries) = std::fs::read_dir(&nvm_dir) {
+                for entry in entries.flatten() {
+                    dirs.push(entry.path().join("bin"));
+                }
+            }
+        }
+    }
+    dirs
 }
 
-pub fn find_binary(names: &[&str], tool_label: &str) -> anyhow::Result<PathBuf> {
-    // On Windows, match PATHEXT: npm global bins are `claude.cmd` shims (or
-    // `claude.exe` for native installs), not bare `claude`. On Unix, no ext.
+fn push_unique(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, dir: PathBuf) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    if seen.insert(dir.clone()) {
+        dirs.push(dir);
+    }
+}
+
+/// Order-preserving, deduplicated candidate search directories: the process
+/// PATH first, then the login shell's PATH (where a GUI-launched app finds the
+/// user's own installs), then the managed-bin dirs above. Pure — takes PATH
+/// strings explicitly so tests can exercise the merge without mutating env.
+pub fn resolve_candidate_dirs(
+    process_path: Option<&str>,
+    shell_path: Option<&str>,
+    home: &Path,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    if let Some(p) = process_path {
+        for dir in std::env::split_paths(p) {
+            push_unique(&mut dirs, &mut seen, dir);
+        }
+    }
+    if let Some(p) = shell_path {
+        for dir in std::env::split_paths(p) {
+            push_unique(&mut dirs, &mut seen, dir);
+        }
+    }
+    for dir in extra_managed_bin_dirs(home) {
+        push_unique(&mut dirs, &mut seen, dir);
+    }
+    dirs
+}
+
+/// Search `dirs` for an existing file matching any of `names` (honoring
+/// Windows PATHEXT: npm global bins are `foo.cmd` shims, not bare `foo`).
+fn search_dirs(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
     let exts: &[&str] = if cfg!(windows) {
         &["", ".exe", ".cmd", ".bat"]
     } else {
         &[""]
     };
-    for dir in candidate_paths() {
+    for dir in dirs {
         for name in names {
             for ext in exts {
                 let candidate = dir.join(format!("{name}{ext}"));
                 if candidate.is_file() {
-                    return Ok(candidate);
+                    return Some(candidate);
                 }
             }
         }
     }
+    None
+}
+
+pub fn candidate_paths() -> Vec<PathBuf> {
+    let process_path = std::env::var("PATH").ok();
+    let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
+    resolve_candidate_dirs(process_path.as_deref(), None, &home)
+}
+
+pub fn find_binary(names: &[&str], tool_label: &str) -> anyhow::Result<PathBuf> {
+    match search_dirs(&candidate_paths(), names) {
+        Some(path) => Ok(path),
+        None => bail_not_found(names, tool_label, &candidate_paths()),
+    }
+}
+
+fn bail_not_found(names: &[&str], tool_label: &str, dirs: &[PathBuf]) -> anyhow::Result<PathBuf> {
     anyhow::bail!(
-        "{tool_label} not found. Searched in: {}",
-        candidate_paths()
-            .iter()
+        "{tool_label} not found (looked for {}). Searched in: {}",
+        names.join(", "),
+        dirs.iter()
             .map(|p| p.display().to_string())
             .collect::<Vec<_>>()
             .join(", ")
     )
+}
+
+/// Read the login shell's `PATH` value, briefly cached (TTL) — one detection
+/// pass over many agents spawns a single shell, but a manual refresh a little
+/// later re-reads the PATH and picks up tools installed since launch. The
+/// existing `get_shell_env` OnceLock cache is deliberately NOT reused here:
+/// it never refreshes, so a `PATH` change after first spawn would stick.
+pub async fn login_shell_path() -> String {
+    const TTL: Duration = Duration::from_secs(10);
+    static CACHE: OnceLock<StdMutex<Option<(Instant, String)>>> = OnceLock::new();
+    fn cache() -> &'static StdMutex<Option<(Instant, String)>> {
+        CACHE.get_or_init(|| StdMutex::new(None))
+    }
+    {
+        if let Ok(guard) = cache().lock() {
+            if let Some((at, p)) = &*guard {
+                if at.elapsed() < TTL {
+                    return p.clone();
+                }
+            }
+        }
+    }
+    let path = load_login_shell_path().await.unwrap_or_default();
+    if let Ok(mut guard) = cache().lock() {
+        *guard = Some((Instant::now(), path.clone()));
+    }
+    path
+}
+
+async fn load_login_shell_path() -> Option<String> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+    let output = tokio::process::Command::new(&shell)
+        .args(["-i", "-l", "-c", "printf %s \"$PATH\""])
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Async, login-shell-aware variant of [`find_binary`]. The fast
+/// `candidate_paths()` search (process PATH + managed dirs) runs first; on a
+/// miss, the login shell's PATH is folded in too. This is what lets a
+/// GUI-launched app find tools installed in the user's shell profile when the
+/// launchd PATH doesn't include them.
+pub async fn find_binary_with_shell(names: &[&str], tool_label: &str) -> anyhow::Result<PathBuf> {
+    if let Some(path) = search_dirs(&candidate_paths(), names) {
+        return Ok(path);
+    }
+    let shell_path = login_shell_path().await;
+    if !shell_path.is_empty() {
+        let process_path = std::env::var("PATH").ok();
+        let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let dirs = resolve_candidate_dirs(process_path.as_deref(), Some(&shell_path), &home);
+        if let Some(path) = search_dirs(&dirs, names) {
+            return Ok(path);
+        }
+        return bail_not_found(names, tool_label, &dirs);
+    }
+    bail_not_found(names, tool_label, &candidate_paths())
 }
 
 /// Build a `Command` for an engine binary. On Windows, `.cmd`/`.bat` shims (npm
@@ -435,5 +549,74 @@ pub fn extract_result_text(value: Option<&serde_json::Value>) -> Option<String> 
         }
         Some(other) => Some(truncate_text(&other.to_string(), MAX_TOOL_RESULT_CHARS)),
         None => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pixie-shared-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn resolve_dirs_merges_process_and_shell_path() {
+        let home = PathBuf::from("/Users/test");
+        let dirs = resolve_candidate_dirs(
+            Some("/usr/bin:/bin"),
+            Some("/Users/test/.volta/bin:/Users/test/.cargo/bin"),
+            &home,
+        );
+        assert!(dirs.contains(&PathBuf::from("/usr/bin")));
+        assert!(dirs.contains(&PathBuf::from("/Users/test/.volta/bin")));
+        assert!(dirs.contains(&PathBuf::from("/Users/test/.cargo/bin")));
+        // Managed dirs are appended even when absent from both PATHs.
+        assert!(dirs.contains(&home.join(".local/bin")));
+    }
+
+    #[test]
+    fn resolve_dirs_deduplicates_overlapping_entries() {
+        let home = PathBuf::from("/Users/test");
+        let dirs = resolve_candidate_dirs(
+            Some("/usr/local/bin:/opt/homebrew/bin"),
+            Some("/usr/local/bin:/Users/test/.local/bin"),
+            &home,
+        );
+        let count = dirs
+            .iter()
+            .filter(|d| d.as_os_str() == "/usr/local/bin")
+            .count();
+        assert_eq!(count, 1, "duplicate PATH entries must be collapsed");
+    }
+
+    #[test]
+    fn search_dirs_finds_binary_only_in_shell_path() {
+        let bin = tmp_dir("shell-only");
+        let marker = bin.join("gemini");
+        std::fs::write(&marker, "#!/bin/sh\n").expect("write fake binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o755));
+        }
+
+        let home = PathBuf::from("/Users/test");
+        // GUI process PATH does NOT include `bin`; the login shell PATH does.
+        let dirs =
+            resolve_candidate_dirs(Some("/usr/bin:/bin"), Some(&bin.to_string_lossy()), &home);
+        let found = search_dirs(&dirs, &["gemini"]).expect("binary must be found");
+        assert_eq!(found, marker);
+
+        let process_only = resolve_candidate_dirs(Some("/usr/bin:/bin"), None, &home);
+        assert!(
+            search_dirs(&process_only, &["gemini"]).is_none(),
+            "binary must not be found through the GUI process PATH alone"
+        );
+
+        let _ = std::fs::remove_dir_all(&bin);
     }
 }

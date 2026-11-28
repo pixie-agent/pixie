@@ -13,8 +13,23 @@ let cachedAgents: AcpAgentConfig[] | null = null;
 const listeners = new Set<(agents: AcpAgentConfig[]) => void>();
 let inFlight: Promise<AcpAgentConfig[]> | null = null;
 
+// Startup auto-enable runs once per process: detect installed binary ACP
+// agents and enable them before the registry is first read, so the initial
+// engine list already contains every detected tool. Later refreshes reuse the
+// result instead of re-fetching the (network) catalog.
+let autoEnablePromise: Promise<void> | null = null;
+function autoEnableOnce(): Promise<void> {
+  if (!autoEnablePromise) {
+    autoEnablePromise = invoke<AcpAgentConfig[]>("auto_enable_installed_acp_agents")
+      .then(() => undefined)
+      .catch(() => undefined); // offline/backend race: keep the built-in list
+  }
+  return autoEnablePromise;
+}
+
 async function fetchAgents(): Promise<AcpAgentConfig[]> {
   try {
+    await autoEnableOnce();
     const agents = await invoke<AcpAgentConfig[]>("list_acp_agents");
     return Array.isArray(agents) ? agents : [];
   } catch {
@@ -42,7 +57,13 @@ export async function refreshAcpAgents(): Promise<AcpAgentConfig[]> {
   const changed =
     cachedAgents === null ||
     prevKeys.size !== nextKeys.size ||
-    [...nextKeys].some((k) => !prevKeys.has(k));
+    [...nextKeys].some((k) => !prevKeys.has(k)) ||
+    // A Settings toggle flips enabled without changing the key set — treat that
+    // as a registry change too so statuses/pickers refresh (hidden vs shown).
+    agents.some((a) => {
+      const prev = (cachedAgents ?? []).find((p) => p.key === a.key);
+      return prev !== undefined && (prev.enabled !== false) !== (a.enabled !== false);
+    });
   cachedAgents = agents;
   for (const l of listeners) l(agents);
   if (changed) {

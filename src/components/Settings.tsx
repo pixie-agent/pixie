@@ -1004,6 +1004,24 @@ function AcpAgentRow({
           placeholder={t('settings.acpCommandPlaceholder')}
           className={`${inputCls} flex-1`}
         />
+        <label
+          className="shrink-0 flex items-center gap-1 cursor-pointer select-none"
+          title={t('settings.acpToggleHint')}
+        >
+          <input
+            type="checkbox"
+            checked={agent.enabled !== false}
+            onChange={(e) => onChange({ ...agent, enabled: e.target.checked })}
+            className="accent-[var(--accent)]"
+          />
+          <span
+            className={`text-[10px] whitespace-nowrap ${
+              agent.enabled !== false ? "text-[var(--accent)]" : "text-[var(--text-secondary)]"
+            }`}
+          >
+            {agent.enabled !== false ? t('settings.acpEnabled') : t('settings.acpDisabled')}
+          </span>
+        </label>
         {confirming ? (
           <div className="shrink-0 flex items-center gap-1">
             <button
@@ -1192,6 +1210,7 @@ function AcpAgentsEditor({ t }: { t: TFunc }) {
         args: [],
         env: {},
         probe_message: "ping",
+        enabled: true,
       },
     ]);
   };

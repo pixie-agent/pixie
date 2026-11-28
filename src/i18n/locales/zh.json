@@ -264,6 +264,8 @@
     "acpCatalogNoMatch": "没有匹配的代理。",
     "acpBinaryOnly": "二进制分发",
     "acpEnabled": "已启用",
+    "acpDisabled": "已禁用",
+    "acpToggleHint": "关闭后，该代理会从引擎选择器中隐藏，且不会在启动时自动启用。",
     "acpEnable": "启用",
     "acpEnabling": "启用中…",
     "acpManual": "手动启动配置（适用于二进制代理或自定义配置）",

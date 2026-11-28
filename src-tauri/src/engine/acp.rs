@@ -22,7 +22,7 @@
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -62,10 +62,20 @@ pub struct AcpAgentConfig {
     /// Probe message used by the readiness check (sent as the first prompt).
     #[serde(default = "default_probe_message")]
     pub probe_message: String,
+    /// Whether the agent is selectable in Pixie. Defaults to true; the owner
+    /// can flip it off in Settings, which is an explicit choice that startup
+    /// auto-enable never overrides (`false` is only ever written by the user —
+    /// availability, not this flag, tracks "is the binary installed").
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
 }
 
 fn default_probe_message() -> String {
     "ping".to_string()
+}
+
+fn default_enabled() -> bool {
+    true
 }
 
 /// Built-in registry entries. These wrap the well-known community adapters so
@@ -91,6 +101,7 @@ pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
             ],
             env: HashMap::new(),
             probe_message: "ping".into(),
+            enabled: true,
         },
         AcpAgentConfig {
             key: "codex".into(),
@@ -99,6 +110,7 @@ pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
             args: vec!["-y".into(), "@agentclientprotocol/codex-acp@latest".into()],
             env: HashMap::new(),
             probe_message: "ping".into(),
+            enabled: true,
         },
         AcpAgentConfig {
             key: "codebuddy".into(),
@@ -111,6 +123,7 @@ pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
             ],
             env: HashMap::new(),
             probe_message: "ping".into(),
+            enabled: true,
         },
         AcpAgentConfig {
             key: "cursor".into(),
@@ -119,6 +132,7 @@ pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
             args: vec!["acp".into()],
             env: HashMap::new(),
             probe_message: "ping".into(),
+            enabled: true,
         },
         // Standalone registry agent.
         AcpAgentConfig {
@@ -128,6 +142,7 @@ pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
             args: vec!["--experimental-acp".into()],
             env: HashMap::new(),
             probe_message: "ping".into(),
+            enabled: true,
         },
     ]
 }
@@ -357,7 +372,7 @@ impl AcpSession {
     /// [`ensure_session`](Self::ensure_session) on the first message, because
     /// `session/new` needs the workspace cwd, which `send_message` resolves.
     pub async fn spawn(config: AcpAgentConfig, cwd: Option<&str>) -> Result<Self> {
-        let binary = shared::find_binary(&[&config.command], &config.label)?;
+        let binary = shared::find_binary_with_shell(&[&config.command], &config.label).await?;
         let mut env = shared::collect_env(
             &config.key,
             env_prefixes_for(&config.key),
@@ -2101,7 +2116,8 @@ pub fn init_acp_session_map() -> AcpSessionMap {
 
 /// One agent entry fetched from the official registry. `npx` / `uvx` entries
 /// are directly launchable (the package manager resolves the binary); `binary`
-/// entries are surfaced as informational (users install them out of band).
+/// entries carry the leaf binary name and are marked launchable when that
+/// binary is already present on the login shell's PATH.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpCatalogEntry {
     /// Registry id (used as the engine key: "acp/<id>").
@@ -2113,10 +2129,13 @@ pub struct AcpCatalogEntry {
     pub version: String,
     #[serde(default)]
     pub icon: String,
-    /// Normalized launch: command program + args.
+    /// Normalized launch: command program + args. For binary entries this is
+    /// the leaf binary name (e.g. `opencode`), resolved to the absolute path
+    /// only at spawn time via the login-shell-aware binary discovery.
     pub command: String,
     pub args: Vec<String>,
-    /// true when Pixie can launch it directly (npx/uvx resolved from PATH).
+    /// true when Pixie can launch it directly (npx/uvx are always launchable;
+    /// binary entries are launchable when their binary is found on PATH).
     pub launchable: bool,
 }
 
@@ -2124,6 +2143,71 @@ pub struct AcpCatalogEntry {
 /// the same feed; agents there are CI-verified to return valid authMethods.
 pub const REGISTRY_CATALOG_URL: &str =
     "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
+
+/// Registry platform key for the host (e.g. `darwin-aarch64`), when known.
+fn current_catalog_platform() -> Option<&'static str> {
+    Some(match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "darwin-aarch64",
+        ("macos", "x86_64") => "darwin-x86_64",
+        ("linux", "aarch64") => "linux-aarch64",
+        ("linux", "x86_64") => "linux-x86_64",
+        ("windows", "x86_64") => "windows-x86_64",
+        ("windows", "aarch64") => "windows-arm64",
+        _ => return None,
+    })
+}
+
+/// Pick the binary `cmd` for the current platform out of a catalog
+/// `binary` distribution map. Prefers the exact platform key, then any key
+/// sharing the host OS prefix, then any key at all.
+fn catalog_binary_cmd(dist: &Value) -> Option<String> {
+    let binaries = dist.get("binary")?.as_object()?;
+    if let Some(key) = current_catalog_platform() {
+        if let Some(cmd) = binaries
+            .get(key)
+            .and_then(|v| v.get("cmd"))
+            .and_then(Value::as_str)
+        {
+            return Some(cmd.to_string());
+        }
+    }
+    let os_prefix = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    if let Some((_, spec)) = binaries.iter().find(|(k, _)| k.starts_with(os_prefix)) {
+        if let Some(cmd) = spec.get("cmd").and_then(Value::as_str) {
+            return Some(cmd.to_string());
+        }
+    }
+    binaries
+        .values()
+        .next()
+        .and_then(|v| v.get("cmd"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Bare binary name(s) to probe for a catalog `cmd` string. Registry `cmd`s
+/// point into archives (`./bin/devin`, `.\dist-package\cursor-agent`,
+/// `./coco-1.0.73+…/cortex`) or carry a platform extension (`amp-acp.exe`);
+/// strip those down to a leaf NAME that `find_binary*` can look up on PATH.
+fn catalog_binary_names(cmd: &str) -> Vec<String> {
+    let trimmed = cmd
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches(".\\");
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    let leaf = leaf
+        .strip_suffix(".exe")
+        .or_else(|| leaf.strip_suffix(".cmd"))
+        .unwrap_or(leaf);
+    if leaf.is_empty() {
+        Vec::new()
+    } else {
+        vec![leaf.to_string()]
+    }
+}
 
 /// Download and normalize the official registry into launch configs.
 /// Network-free failure returns an empty list (caller keeps the last one).
@@ -2154,6 +2238,11 @@ pub async fn fetch_catalog() -> Result<Vec<AcpCatalogEntry>> {
         if id.is_empty() {
             continue;
         }
+        let name = a
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| id.clone());
         let dist = a.get("distribution").cloned().unwrap_or(Value::Null);
         // npx: {"npx": {"package": "...@1.2.3", "args": [...]}}
         // uvx: {"uvx": {"package": "...", "args": [...]}}
@@ -2184,17 +2273,31 @@ pub async fn fetch_catalog() -> Result<Vec<AcpCatalogEntry>> {
                 };
                 args.insert(0, package);
                 (runner.to_string(), args, true)
+            } else if let Some(cmd) = catalog_binary_cmd(&dist) {
+                // Binary distributions CAN be launched and auto-detected when
+                // the binary is installed out of band: probe the login shell's
+                // PATH (a Finder-launched macOS app has a minimal launchd PATH)
+                // so an already-installed binary is a positive, not a false
+                // negative shown as "install yourself".
+                let names = catalog_binary_names(&cmd);
+                let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                let launchable = if name_refs.is_empty() {
+                    false
+                } else {
+                    shared::find_binary_with_shell(&name_refs, &name)
+                        .await
+                        .is_ok()
+                };
+                (
+                    names.first().cloned().unwrap_or_default(),
+                    Vec::new(),
+                    launchable,
+                )
             } else {
-                // binary distributions: Pixie doesn't manage downloads; show
-                // them greyed-out with a pointer to the agent's own install.
                 (String::new(), Vec::new(), false)
             };
         out.push(AcpCatalogEntry {
-            name: a
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| id.clone()),
+            name,
             id,
             description: a
                 .get("description")
@@ -2287,6 +2390,83 @@ pub fn display_name_for(engine_id: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Startup auto-enable — detect installed agents and enable them
+// ---------------------------------------------------------------------------
+
+/// npx/uvx-distributed catalog agents resolve their package on demand, so
+/// "installed" has no meaning for them — auto-enabling every one of them would
+/// flood the picker with agents the user never touched.
+fn is_package_runner(command: &str) -> bool {
+    command == "npx" || command == "uvx"
+}
+
+/// Fold auto-detected, installed binary catalog agents into the registry —
+/// without resurrecting an agent the owner explicitly disabled.
+///
+/// Pure decision function (unit-tested): the async wrapper does the network
+/// fetch + binary probing, and this just decides which entries to add.
+///
+/// - `catalog`: the current catalog. Only `launchable` binary entries with a
+///   non-empty `command` are candidates — npx/uvx agents are launchable on
+///   demand and are never auto-enabled.
+/// - `existing`: the current registry. A key already present keeps its stored
+///   `enabled` flag — an `enabled:false` entry is the owner's explicit choice
+///   and wins over auto-enable.
+/// - `installed`: catalog commands found on PATH by the caller.
+pub fn catalog_auto_enable_entries(
+    catalog: &[AcpCatalogEntry],
+    existing: &[AcpAgentConfig],
+    installed: &HashSet<String>,
+) -> Vec<AcpAgentConfig> {
+    let existing_keys: HashSet<&str> = existing.iter().map(|a| a.key.as_str()).collect();
+    let mut additions = Vec::new();
+    for e in catalog {
+        if e.command.is_empty() || !e.launchable || is_package_runner(&e.command) {
+            continue;
+        }
+        if existing_keys.contains(e.id.as_str()) {
+            continue; // already enabled OR explicitly disabled — never override
+        }
+        if !installed.contains(&e.command) {
+            continue;
+        }
+        additions.push(AcpAgentConfig {
+            key: e.id.clone(),
+            label: e.name.clone(),
+            command: e.command.clone(),
+            args: e.args.clone(),
+            env: HashMap::new(),
+            probe_message: "ping".into(),
+            enabled: true,
+        });
+    }
+    additions
+}
+
+/// Startup auto-enable: given an already-fetched catalog (best-effort; callers
+/// pass the last-known catalog or none), return the registry entries for
+/// installed, not-yet-configured binary agents the owner hasn't disabled. The
+/// caller merges these into the registry and persists them.
+pub async fn auto_enable_installed(catalog: &[AcpCatalogEntry]) -> Vec<AcpAgentConfig> {
+    let existing = registry_agents();
+    let mut installed: HashSet<String> = HashSet::new();
+    for e in catalog {
+        if e.command.is_empty() || !e.launchable || is_package_runner(&e.command) {
+            continue;
+        }
+        // Re-probe (cheap: the login-shell PATH lookup is TTL-cached in shared)
+        // so a binary installed between the catalog fetch and now still shows.
+        if shared::find_binary_with_shell(&[&e.command], &e.name)
+            .await
+            .is_ok()
+        {
+            installed.insert(e.command.clone());
+        }
+    }
+    catalog_auto_enable_entries(catalog, &existing, &installed)
+}
+
+// ---------------------------------------------------------------------------
 // Availability check + probe
 // ---------------------------------------------------------------------------
 
@@ -2295,7 +2475,17 @@ pub fn display_name_for(engine_id: &str) -> String {
 /// doesn't map cleanly onto ACP's handshake, so availability is binary-level
 /// and `auth_state` flips to Ready after the first successful session.
 pub async fn check_available(config: &AcpAgentConfig) -> super::EngineStatus {
-    match shared::find_binary(&[&config.command], &config.label) {
+    if !config.enabled {
+        return EngineStatus::basic(
+            &acp_engine_id(&config.key),
+            &config.label,
+            false,
+            None,
+            None,
+            Some("disabled in Settings (enable it to make it selectable)".into()),
+        );
+    }
+    match shared::find_binary_with_shell(&[&config.command], &config.label).await {
         Ok(path) => {
             let version = None; // ACP has no --version convention; skip.
             EngineStatus::basic(
@@ -2823,6 +3013,7 @@ mod tests {
                 args: vec![],
                 env: HashMap::new(),
                 probe_message: "ping".into(),
+                enabled: true,
             },
             AcpAgentConfig {
                 key: "myagent".into(),
@@ -2831,6 +3022,7 @@ mod tests {
                 args: vec!["--acp".into()],
                 env: HashMap::new(),
                 probe_message: "ping".into(),
+                enabled: true,
             },
         ]);
         let agents = registry_agents();
@@ -2874,6 +3066,111 @@ mod tests {
         assert_eq!(acp_engine_id("gemini"), "acp/gemini");
     }
 
+    fn agent(key: &str, command: &str, enabled: bool) -> AcpAgentConfig {
+        AcpAgentConfig {
+            key: key.into(),
+            label: key.into(),
+            command: command.into(),
+            args: vec![],
+            env: HashMap::new(),
+            probe_message: "ping".into(),
+            enabled,
+        }
+    }
+
+    fn catalog_entry(id: &str, command: &str, launchable: bool) -> AcpCatalogEntry {
+        AcpCatalogEntry {
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            version: String::new(),
+            icon: String::new(),
+            command: command.into(),
+            args: vec![],
+            launchable,
+        }
+    }
+
+    #[test]
+    fn auto_enable_adds_installed_catalog_agent() {
+        let catalog = vec![catalog_entry("opencode", "opencode", true)];
+        let existing: Vec<AcpAgentConfig> = vec![];
+        let installed: HashSet<String> = ["opencode".to_string()].into();
+        let additions = catalog_auto_enable_entries(&catalog, &existing, &installed);
+        assert_eq!(additions.len(), 1);
+        assert_eq!(additions[0].key, "opencode");
+        assert!(additions[0].enabled);
+    }
+
+    #[test]
+    fn auto_enable_skips_not_installed_and_not_launchable() {
+        let catalog = vec![
+            catalog_entry("opencode", "opencode", true),
+            catalog_entry("devin", "devin", false),
+            catalog_entry("goose", "goose", true),
+        ];
+        let existing: Vec<AcpAgentConfig> = vec![];
+        let installed: HashSet<String> = ["opencode".to_string()].into();
+        let additions = catalog_auto_enable_entries(&catalog, &existing, &installed);
+        let keys: Vec<&str> = additions.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(keys, vec!["opencode"]);
+    }
+
+    #[test]
+    fn auto_enable_skips_package_runners() {
+        // npx/uvx agents are launchable on demand; auto-enabling all of them
+        // would flood the picker. They must never be auto-enabled.
+        let catalog = vec![
+            catalog_entry("bob", "npx", true),
+            catalog_entry("dirac", "uvx", true),
+            catalog_entry("opencode", "opencode", true),
+        ];
+        let existing: Vec<AcpAgentConfig> = vec![];
+        let installed: HashSet<String> =
+            ["npx".to_string(), "uvx".to_string(), "opencode".to_string()].into();
+        let additions = catalog_auto_enable_entries(&catalog, &existing, &installed);
+        let keys: Vec<&str> = additions.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(keys, vec!["opencode"]);
+    }
+
+    #[test]
+    fn auto_enable_respects_explicit_disable() {
+        // The owner previously disabled `opencode`; it must NOT be re-enabled at
+        // startup even though the binary is on PATH.
+        let catalog = vec![catalog_entry("opencode", "opencode", true)];
+        let existing = vec![agent("opencode", "opencode", false)];
+        let installed: HashSet<String> = ["opencode".to_string()].into();
+        let additions = catalog_auto_enable_entries(&catalog, &existing, &installed);
+        assert!(
+            additions.is_empty(),
+            "disabled agent must not be resurrected"
+        );
+    }
+
+    #[test]
+    fn auto_enable_respects_enabled_existing_entry() {
+        // Already-configured (enabled) entries are never duplicated.
+        let catalog = vec![catalog_entry("opencode", "opencode", true)];
+        let existing = vec![agent("opencode", "opencode", true)];
+        let installed: HashSet<String> = ["opencode".to_string()].into();
+        assert!(catalog_auto_enable_entries(&catalog, &existing, &installed).is_empty());
+    }
+
+    #[test]
+    fn catalog_binary_names_strip_archive_dir_and_extension() {
+        assert_eq!(catalog_binary_names("./bin/devin"), vec!["devin"]);
+        assert_eq!(
+            catalog_binary_names(".\\dist-package\\cursor-agent"),
+            vec!["cursor-agent"]
+        );
+        assert_eq!(catalog_binary_names("amp-acp.exe"), vec!["amp-acp"]);
+        assert_eq!(
+            catalog_binary_names("./coco-1.0.73+180523.e6179a031de9-darwin-arm64/cortex"),
+            vec!["cortex"]
+        );
+        assert!(catalog_binary_names("").is_empty());
+    }
+
     // -------------------------------------------------------------------
     // Live end-to-end tests against a real ACP agent. These spawn the
     // actual `claude-agent-acp` wrapper (which shells out to a real
@@ -2902,6 +3199,7 @@ mod tests {
                 ],
                 env: HashMap::new(),
                 probe_message: "ping".into(),
+                enabled: true,
             }
         }
 

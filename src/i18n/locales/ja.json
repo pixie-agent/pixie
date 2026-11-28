@@ -264,6 +264,8 @@
     "acpCatalogNoMatch": "一致するエージェントがありません。",
     "acpBinaryOnly": "バイナリ配布",
     "acpEnabled": "有効",
+    "acpDisabled": "無効",
+    "acpToggleHint": "オフの場合、エージェントはエンジンピッカーから隠され、起動時の自動有効化も行われません。",
     "acpEnable": "有効にする",
     "acpEnabling": "有効化中…",
     "acpManual": "手動起動設定（バイナリエージェントやカスタム構成用）",
