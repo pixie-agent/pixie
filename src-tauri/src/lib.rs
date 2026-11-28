@@ -7460,10 +7460,23 @@ async fn list_acp_catalog() -> Result<Vec<engine::acp::AcpCatalogEntry>, String>
 async fn auto_enable_installed_acp_agents(
     app: AppHandle,
 ) -> Result<Vec<engine::acp::AcpAgentConfig>, String> {
-    let catalog = match engine::acp::fetch_catalog().await {
-        Ok(c) => c,
-        Err(e) => {
+    // Startup runs this before the first engine list is read, so bound the
+    // network fetch: offline/hung hosts fall back to the built-in registry
+    // quickly instead of stalling the UI's engine list behind `reqwest`'s
+    // (unbounded) connect timeout.
+    let catalog = match tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        engine::acp::fetch_catalog(),
+    )
+    .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
             log::debug!("[acp] startup auto-enable skipped (catalog unavailable): {e:#}");
+            return Ok(engine::acp::registry_agents());
+        }
+        Err(_) => {
+            log::debug!("[acp] startup auto-enable skipped (catalog fetch timed out)");
             return Ok(engine::acp::registry_agents());
         }
     };
