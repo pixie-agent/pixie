@@ -87,9 +87,11 @@ const LEGACY_KEYS = [
 // Coalesced, serialized writer (one in flight; newest wins)
 // ---------------------------------------------------------------------------
 
-function makeWriter(save: () => Promise<void>, delayMs: number): () => void {
+export function makeWriter(save: () => Promise<void>, delayMs: number): () => void {
   let dirty = false;
   let running = false;
+  // Consecutive failed flushes; drives the retry backoff.
+  let failures = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   async function flush(): Promise<void> {
@@ -100,17 +102,26 @@ function makeWriter(save: () => Promise<void>, delayMs: number): () => void {
       while (dirty) {
         dirty = false;
         await save();
+        failures = 0;
       }
     } catch (e) {
-      console.error("[storage] save failed", e);
+      // The write failed. Put the change back (the save re-reads live state, so
+      // the retry carries everything that is still unsaved) and retry with
+      // backoff: one failed write must never be dropped silently.
+      dirty = true;
+      failures += 1;
+      console.error("[storage] save failed; will retry", e);
     } finally {
       running = false;
       if (dirty) {
-        // A write arrived during the final await — re-arm instead of dropping it.
+        // A write arrived during the final await (or the flush failed) —
+        // re-arm instead of dropping it. A failing write backs off so a
+        // persistent error is not hammered.
+        const delay = failures > 0 ? Math.min(delayMs * 4 ** failures, 30_000) : delayMs;
         timer = setTimeout(() => {
           timer = null;
           void flush();
-        }, delayMs);
+        }, delay);
       }
     }
   }
@@ -184,6 +195,20 @@ function computeHistoryPatch(entries: HistoryEntry[]): HistoryPatchDiff {
   return { upserts, removeIds, nextBaseline };
 }
 
+/**
+ * Arguments for the `save_history_patch` Tauri command. Tauri keys command
+ * arguments by the Rust parameter names, and the command takes ONE parameter
+ * (`patch: HistoryPatch`) whose fields are plain serde (snake_case): so the
+ * shape is `{ patch: { upserts, remove_ids } }`. Sending `upserts`/`removeIds`
+ * at the top level is rejected ("missing required key `patch`") and nothing is
+ * written.
+ */
+export function historyPatchArgs(upserts: HistoryWire[], removeIds: string[]): {
+  patch: { upserts: HistoryWire[]; remove_ids: string[] };
+} {
+  return { patch: { upserts, remove_ids: removeIds } };
+}
+
 const markHistoryDirty = makeWriter(
   async () => {
     const { upserts, removeIds, nextBaseline } = computeHistoryPatch(history);
@@ -193,10 +218,9 @@ const markHistoryDirty = makeWriter(
       lastSavedHistory = nextBaseline;
       return;
     }
-    await invoke("save_history_patch", {
-      upserts,
-      removeIds,
-    });
+    await invoke("save_history_patch", historyPatchArgs(upserts, removeIds));
+    // Only a confirmed write advances the baseline: if the invoke rejects, the
+    // next flush diffs against the old baseline and resends these entries.
     lastSavedHistory = nextBaseline;
   },
   50,

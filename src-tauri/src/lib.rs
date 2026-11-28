@@ -6586,18 +6586,7 @@ struct HistoryPatch {
 
 #[tauri::command]
 async fn save_history_patch(patch: HistoryPatch, app: AppHandle) -> Result<(), String> {
-    let mut out = String::new();
-    for entry in &patch.upserts {
-        let line = serde_json::to_string(entry)
-            .map_err(|e| format!("Failed to serialize history entry: {e}"))?;
-        out.push_str(&line);
-        out.push('\n');
-    }
-    for id in &patch.remove_ids {
-        let id = serde_json::to_string(id)
-            .map_err(|e| format!("Failed to serialize history tombstone: {e}"))?;
-        out.push_str(&format!("{{\"delete\":{id}}}\n"));
-    }
+    let out = render_history_patch(&patch)?;
     if out.is_empty() {
         return Ok(());
     }
@@ -6611,6 +6600,139 @@ async fn save_history_patch(patch: HistoryPatch, app: AppHandle) -> Result<(), S
         .map_err(|e| format!("Failed to append to {}: {e}", path.display()))?;
     file.sync_all()
         .map_err(|e| format!("Failed to flush {}: {e}", path.display()))
+}
+
+/// The lines `save_history_patch` appends: one upsert line per changed
+/// conversation, then one `{"delete": "<id>"}` tombstone per removed id.
+/// Empty when there is nothing to write.
+fn render_history_patch(patch: &HistoryPatch) -> Result<String, String> {
+    let mut out = String::new();
+    for entry in &patch.upserts {
+        let line = serde_json::to_string(entry)
+            .map_err(|e| format!("Failed to serialize history entry: {e}"))?;
+        out.push_str(&line);
+        out.push('\n');
+    }
+    for id in &patch.remove_ids {
+        let id = serde_json::to_string(id)
+            .map_err(|e| format!("Failed to serialize history tombstone: {e}"))?;
+        out.push_str(&format!("{{\"delete\":{id}}}\n"));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod history_patch_tests {
+    use super::*;
+
+    /// What Tauri does for `async fn save_history_patch(patch: HistoryPatch, ..)`:
+    /// it takes `payload.get("patch")` and deserializes that value into
+    /// `HistoryPatch` (`CommandItem::parse` + the blanket `CommandArg` impl).
+    /// `CommandItem` wraps a live `InvokeMessage` (needs a webview), so the
+    /// lookup is reproduced here rather than run through Tauri itself.
+    fn extract_patch(payload: &serde_json::Value) -> Result<HistoryPatch, String> {
+        match payload.get("patch") {
+            Some(value) => serde_json::from_value(value.clone()).map_err(|e| e.to_string()),
+            None => Err("command save_history_patch missing required key patch".to_string()),
+        }
+    }
+
+    fn frontend_args() -> serde_json::Value {
+        // Exactly what storage.ts `historyPatchArgs` sends.
+        serde_json::json!({
+            "patch": {
+                "upserts": [
+                    { "workspace_id": "/tmp/ws", "conversation": { "id": "c1", "title": "Hi" } },
+                    { "workspace_id": "/tmp/ws2", "conversation": { "id": "c2" } }
+                ],
+                "remove_ids": ["c0"]
+            }
+        })
+    }
+
+    #[test]
+    fn accepts_the_argument_object_the_frontend_sends() {
+        let patch = extract_patch(&frontend_args()).expect("frontend payload must deserialize");
+        assert_eq!(patch.upserts.len(), 2);
+        assert_eq!(patch.upserts[0].workspace_id, "/tmp/ws");
+        assert_eq!(patch.upserts[0].conversation["id"], "c1");
+        assert_eq!(patch.upserts[1].conversation["id"], "c2");
+        // The struct field is snake_case on the wire.
+        assert_eq!(patch.remove_ids, vec!["c0".to_string()]);
+
+        // And the command body renders it as appended log lines.
+        assert_eq!(
+            render_history_patch(&patch).unwrap(),
+            concat!(
+                r#"{"workspace_id":"/tmp/ws","conversation":{"id":"c1","title":"Hi"}}"#,
+                "\n",
+                r#"{"workspace_id":"/tmp/ws2","conversation":{"id":"c2"}}"#,
+                "\n",
+                r#"{"delete":"c0"}"#,
+                "\n",
+            )
+        );
+    }
+
+    #[test]
+    fn empty_patch_round_trips_and_writes_nothing() {
+        for payload in [
+            serde_json::json!({ "patch": {} }),
+            serde_json::json!({ "patch": { "upserts": [], "remove_ids": [] } }),
+            serde_json::json!({ "patch": { "upserts": [] } }),
+        ] {
+            let patch = extract_patch(&payload).expect("empty patch must deserialize");
+            assert!(patch.upserts.is_empty());
+            assert!(patch.remove_ids.is_empty());
+            assert_eq!(render_history_patch(&patch).unwrap(), "");
+        }
+    }
+
+    #[test]
+    fn tombstones_only() {
+        let payload = serde_json::json!({ "patch": { "upserts": [], "remove_ids": ["a", "b"] } });
+        let patch = extract_patch(&payload).unwrap();
+        assert_eq!(
+            render_history_patch(&patch).unwrap(),
+            "{\"delete\":\"a\"}\n{\"delete\":\"b\"}\n"
+        );
+    }
+
+    /// The shape the frontend sent from 0d3168f to now: the fields at the top
+    /// level. Tauri looks up `patch` and does not find it — this is the
+    /// rejection that broke every incremental history save.
+    #[test]
+    fn flat_upserts_and_remove_ids_at_the_top_level_is_rejected() {
+        let old = serde_json::json!({
+            "upserts": [{ "workspace_id": "/tmp/ws", "conversation": { "id": "c1" } }],
+            "removeIds": ["c0"]
+        });
+        let err = extract_patch(&old).unwrap_err();
+        assert!(err.contains("missing required key patch"), "{err}");
+        // Same fields, camelCase inside the patch: not what the struct reads.
+        let camel = serde_json::json!({ "patch": { "upserts": [], "removeIds": ["c0"] } });
+        let patch = extract_patch(&camel).unwrap();
+        assert!(
+            patch.remove_ids.is_empty(),
+            "removeIds is not a known field"
+        );
+    }
+
+    /// An entry is `workspace_id` + the conversation object as-is.
+    #[test]
+    fn upsert_entry_shape_matches_the_full_snapshot_path() {
+        let entry: HistoryEntry = serde_json::from_value(serde_json::json!({
+            "workspace_id": "/ws",
+            "conversation": { "id": "c1", "messages": [], "engine": "acp/claude" }
+        }))
+        .unwrap();
+        assert_eq!(entry.workspace_id, "/ws");
+        assert_eq!(entry.conversation["engine"], "acp/claude");
+        assert!(serde_json::from_value::<HistoryEntry>(
+            serde_json::json!({ "workspaceId": "/ws", "conversation": {} })
+        )
+        .is_err());
+    }
 }
 
 #[tauri::command]
