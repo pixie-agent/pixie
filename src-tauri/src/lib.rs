@@ -174,6 +174,18 @@ pub struct EngineStatusResponse {
     pub probe_error: Option<String>,
     #[serde(default)]
     pub probe_raw_output: Option<String>,
+    /// One-click install command for the engine's CLI (absent when unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_command: Option<String>,
+    /// Command the user authenticates with after install.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_command: Option<String>,
+    /// Claude Code — the recommended agent, listed first.
+    #[serde(default)]
+    pub recommended: bool,
+    /// Switched off by the owner in Settings (not "not installed").
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 impl From<EngineStatus> for EngineStatusResponse {
@@ -188,8 +200,24 @@ impl From<EngineStatus> for EngineStatusResponse {
             auth_state: s.auth_state,
             probe_error: s.probe_error,
             probe_raw_output: s.probe_raw_output,
+            install_command: s.install_command,
+            login_command: s.login_command,
+            recommended: s.recommended,
+            disabled: s.disabled,
         }
     }
+}
+
+/// Reply of `check_engines_available`: the whole engine grid plus the one
+/// agent the "nothing installed yet" reminder should point at (`None` once
+/// any ACP-capable CLI is installed). The reminder is decided in the backend
+/// (`engine::acp::install_reminder_target`, unit-tested) so every surface
+/// that shows it agrees.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnginesStatusResponse {
+    pub engines: Vec<EngineStatusResponse>,
+    pub install_reminder: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -7421,12 +7449,16 @@ async fn save_history_patch(patch: HistoryPatch, app: AppHandle) -> Result<(), S
 }
 
 #[tauri::command]
-async fn check_engines_available() -> Result<Vec<EngineStatusResponse>, String> {
-    Ok(check_all_engines()
-        .await
-        .into_iter()
-        .map(EngineStatusResponse::from)
-        .collect())
+async fn check_engines_available() -> Result<EnginesStatusResponse, String> {
+    let statuses = check_all_engines().await;
+    let install_reminder = engine::acp::install_reminder_target(&statuses).map(|s| s.id.clone());
+    Ok(EnginesStatusResponse {
+        engines: statuses
+            .into_iter()
+            .map(EngineStatusResponse::from)
+            .collect(),
+        install_reminder,
+    })
 }
 
 #[tauri::command]

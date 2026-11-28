@@ -152,6 +152,23 @@ pub struct EngineStatus {
     /// `None` if no child probe ran (binary missing / never probed).
     #[serde(default)]
     pub probe_raw_output: Option<String>,
+    /// One-click install command for the engine's CLI, when Pixie has a
+    /// convention for it (npm global / vendor installer). Absent for agents
+    /// the user installs from their own docs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_command: Option<String>,
+    /// Command the user authenticates with after install (`engine_login`
+    /// runs it detached where it can).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_command: Option<String>,
+    /// Claude Code — the recommended agent: listed first and the one the
+    /// "nothing installed yet" reminder points to.
+    #[serde(default)]
+    pub recommended: bool,
+    /// The owner switched this agent off in Settings. Distinct from "not
+    /// installed": never triggers an install reminder.
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 impl EngineStatus {
@@ -176,6 +193,10 @@ impl EngineStatus {
             auth_state: AuthState::Unknown,
             probe_error: None,
             probe_raw_output: None,
+            install_command: None,
+            login_command: None,
+            recommended: false,
+            disabled: false,
         }
     }
 }
@@ -441,6 +462,10 @@ pub async fn check_all_engines() -> Vec<EngineStatus> {
         }
         out.push(check_engine(&acp::acp_engine_id(&agent.key)).await);
     }
+    // Claude Code first: the grid's order is what Settings renders. Decided by
+    // id so the ordering holds even for a status from a fallback path that
+    // carries no guidance fields.
+    acp::sort_recommended_first(&mut out, |s| acp::is_recommended_engine_id(&s.id));
     out
 }
 
@@ -852,25 +877,26 @@ async fn builtin_probe(id: &str) -> EngineStatus {
     status
 }
 
-/// Spawn the one-click login flow for an engine (opens a browser). Fire-and-
-/// forget — the caller re-probes after the user completes login in the browser.
+/// Spawn the engine's one-click login (opens a browser). Fire-and-forget —
+/// the caller re-probes after the user completes login in the browser.
+///
+/// An ACP agent that stands for a native CLI (`acp/claude-acp`, a catalog
+/// enable of Claude) logs in through the same path as its native alias; every
+/// other ACP agent authenticates in its own interactive TUI, which Pixie has
+/// no terminal-auth client for, so it is instructed rather than spawned.
 pub async fn login(id: &str) -> Result<()> {
-    match id {
+    let native = acp::acp_key_of(id)
+        .and_then(acp::native_cli_key)
+        .unwrap_or(id);
+    match native {
         "claude" => claude::spawn_login().await,
         "codebuddy" => codebuddy::spawn_login().await,
         "cursor" => cursor::spawn_login().await,
         "codex" => codex::spawn_login().await,
-        // ACP agents log in interactively (the probe surfaces `auth_required`
-        // and the agent's own TUI login runs in a user terminal). Pixie has no
-        // ACP terminal-auth client capability, so instruct rather than spawn.
-        other if acp::is_acp_engine_id(other) => anyhow::bail!(
-            "{} authenticates in its own CLI — run `{}` interactively in a terminal, then re-probe.",
-            engine_display_name(other),
-            acp::acp_key_of(other)
-                .and_then(acp::agent_by_key)
-                .map(|a| a.command)
-                .unwrap_or_default(),
-        ),
+        other if acp::is_acp_engine_id(other) => {
+            let key = acp::acp_key_of(other).unwrap_or("");
+            anyhow::bail!("{}", acp::login_hint(key, &engine_display_name(other)))
+        }
         other => anyhow::bail!("unknown engine: {other}"),
     }
 }
@@ -881,19 +907,24 @@ pub async fn login(id: &str) -> Result<()> {
 
 /// The shell command that installs an engine CLI globally. Run via `sh -c` so
 /// the cursor pipe (`curl ... | bash`) works. These mirror the commands shown
-/// in the setup UI.
+/// in the setup UI. ACP agents share the convention of the native CLI they
+/// stand for (`acp::install_command_for` is the single source); agents with
+/// no known install method are a hard "no" so the UI never offers a button
+/// that cannot work.
 pub fn install_command(id: &str) -> Result<&'static str> {
-    Ok(match id {
-        "claude" => "npm install -g @anthropic-ai/claude-code",
-        "codebuddy" => "npm install -g @tencent-ai/codebuddy-code",
-        "cursor" => "curl https://cursor.com/install -fsS | bash",
-        "codex" => "npm install -g @openai/codex",
+    let key = match id {
         // Builtin engine is built-in, no install needed
-        "builtin" => "(built-in, no installation required)",
-        // ACP agents come from the user's registry; their install command is
-        // whatever installed the `command` binary (npm/npx/brew) — not ours.
-        other if acp::is_acp_engine_id(other) => "(installed separately — see the agent's docs)",
-        other => anyhow::bail!("unknown engine: {other}"),
+        "builtin" => return Ok("(built-in, no installation required)"),
+        other if acp::is_acp_engine_id(other) => {
+            acp::acp_key_of(other).context("invalid ACP engine id")?
+        }
+        other => native_engine_acp_key(other).context("unknown engine")?,
+    };
+    acp::install_command_for(key).with_context(|| {
+        format!(
+            "No one-click install for {} — install it from the agent's own docs, then re-detect.",
+            engine_display_name(id)
+        )
     })
 }
 
@@ -948,6 +979,12 @@ pub async fn install(id: &str) -> Result<InstallOutcome> {
         "[install] {id}: success={success}, {} output bytes",
         combined.len()
     );
+    if success {
+        // The installer may have added a bin dir to the shell profile; drop
+        // the cached (pre-install) login-shell PATH so the re-detection that
+        // follows sees the new CLI instead of the 10 s-old negative.
+        shared::invalidate_login_shell_path();
+    }
     Ok(InstallOutcome {
         success,
         output: combined,
@@ -1276,5 +1313,27 @@ mod tests {
     #[test]
     fn summarize_keeps_plain_errors_verbatim() {
         assert_eq!(summarize_probe_error("plain failure"), "plain failure");
+    }
+
+    #[test]
+    fn install_command_covers_native_and_acp_ids_alike() {
+        assert_eq!(
+            install_command("claude").unwrap(),
+            "npm install -g @anthropic-ai/claude-code"
+        );
+        assert_eq!(
+            install_command("acp/claude-acp").unwrap(),
+            install_command("claude").unwrap(),
+            "the catalog id installs the same CLI as the alias"
+        );
+        assert_eq!(
+            install_command("acp/gemini").unwrap(),
+            "npm install -g @google/gemini-cli"
+        );
+        // No known install method: a hard error, never a placeholder string
+        // the UI could mistake for a runnable command.
+        let err = install_command("acp/opencode").unwrap_err().to_string();
+        assert!(err.contains("No one-click install"), "{err}");
+        assert!(install_command("nonsense").is_err());
     }
 }

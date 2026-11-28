@@ -2137,6 +2137,10 @@ pub struct AcpCatalogEntry {
     /// true when Pixie can launch it directly (npx/uvx are always launchable;
     /// binary entries are launchable when their binary is found on PATH).
     pub launchable: bool,
+    /// Claude Code — listed first in Settings and badged as the recommended
+    /// agent to install.
+    #[serde(default)]
+    pub recommended: bool,
 }
 
 /// URL of the official, hourly-updated registry index. JetBrains/Zed consume
@@ -2298,7 +2302,7 @@ pub async fn fetch_catalog() -> Result<Vec<AcpCatalogEntry>> {
             };
         out.push(AcpCatalogEntry {
             name,
-            id,
+            id: id.clone(),
             description: a
                 .get("description")
                 .and_then(Value::as_str)
@@ -2317,8 +2321,10 @@ pub async fn fetch_catalog() -> Result<Vec<AcpCatalogEntry>> {
             command,
             args,
             launchable,
+            recommended: is_recommended_key(&id),
         });
     }
+    sort_recommended_first(&mut out, |e| e.recommended);
     Ok(out)
 }
 
@@ -2361,9 +2367,12 @@ pub fn load_registry(user_entries: Vec<AcpAgentConfig>) {
     *reg = merged;
 }
 
-/// All configured agents (for check_all_engines / engine enumeration).
+/// All configured agents (for check_all_engines / engine enumeration), the
+/// recommended one (Claude Code) first.
 pub fn registry_agents() -> Vec<AcpAgentConfig> {
-    registry().lock().expect("acp registry poisoned").clone()
+    let mut agents = registry().lock().expect("acp registry poisoned").clone();
+    sort_recommended_first(&mut agents, |a| is_recommended_key(&a.key));
+    agents
 }
 
 /// Look up one agent by full engine id ("acp/gemini").
@@ -2467,45 +2476,216 @@ pub async fn auto_enable_installed(catalog: &[AcpCatalogEntry]) -> Vec<AcpAgentC
 }
 
 // ---------------------------------------------------------------------------
+// Install / login guidance — "is the CLI installed, and how do I get it?"
+//
+// Every ACP agent is driven by a CLI the user must have on the machine. The
+// functions here are pure and answer the three questions the UI asks: which
+// binaries count as "installed", what one-click install command gets them,
+// and which agent to recommend when nothing is installed yet.
+// ---------------------------------------------------------------------------
+
+/// The native engine id whose CLI an ACP registry key stands for. Covers the
+/// built-in aliases and the official catalog's ids for the same agents, so
+/// `acp/claude-acp` (enabled from the catalog) gets the same install/login
+/// guidance as the `claude` alias. `None` for every other agent.
+pub fn native_cli_key(key: &str) -> Option<&'static str> {
+    match key {
+        "claude" | "claude-acp" => Some("claude"),
+        "codex" | "codex-acp" => Some("codex"),
+        "codebuddy" | "codebuddy-code" => Some("codebuddy"),
+        "cursor" => Some("cursor"),
+        _ => None,
+    }
+}
+
+/// Binary names that resolve to a native engine's CLI — the same name lists
+/// the native engine modules use (`claude.rs` etc.), so "installed" means the
+/// same thing on both paths.
+pub fn native_cli_binary_names(engine_id: &str) -> &'static [&'static str] {
+    match engine_id {
+        "claude" => &["claude"],
+        "codex" => &["codex"],
+        "codebuddy" => &["codebuddy", "cbc"],
+        "cursor" => &["cursor-agent", "agent"],
+        _ => &[],
+    }
+}
+
+/// One-click install command for an agent's CLI, or `None` when Pixie has no
+/// convention for it (the agent's own docs then say how). Follows exactly
+/// what `engine::install_command` has always run for the native engines —
+/// npm global for the npm-distributed CLIs, the vendor's installer script
+/// for Cursor. Gemini has no prior convention in this repo; it is
+/// npm-distributed, so it takes the Claude Code convention (npm global).
+pub fn install_command_for(key: &str) -> Option<&'static str> {
+    match native_cli_key(key) {
+        Some("claude") => Some("npm install -g @anthropic-ai/claude-code"),
+        Some("codex") => Some("npm install -g @openai/codex"),
+        Some("codebuddy") => Some("npm install -g @tencent-ai/codebuddy-code"),
+        Some("cursor") => Some("curl https://cursor.com/install -fsS | bash"),
+        _ => match key {
+            "gemini" => Some("npm install -g @google/gemini-cli"),
+            _ => None,
+        },
+    }
+}
+
+/// The command the user runs to authenticate the CLI after install. For the
+/// native agents `engine::login` spawns it detached (it opens a browser);
+/// every other agent gets it as a hint to run in a terminal.
+pub fn login_command_for(key: &str) -> Option<&'static str> {
+    match native_cli_key(key) {
+        Some("claude") => Some("claude auth login"),
+        Some("codex") => Some("codex login"),
+        Some("codebuddy") => Some("codebuddy login"),
+        Some("cursor") => Some("cursor-agent login"),
+        _ => match key {
+            "gemini" => Some("gemini"),
+            _ => None,
+        },
+    }
+}
+
+/// Claude Code is the recommended agent: listed first, badged, and the one
+/// the "nothing installed yet" reminder points to.
+pub fn is_recommended_key(key: &str) -> bool {
+    native_cli_key(key) == Some("claude")
+}
+
+/// [`is_recommended_key`] for a full engine id — `acp/<key>` or a native
+/// alias (`claude`).
+pub fn is_recommended_engine_id(engine_id: &str) -> bool {
+    let key = match acp_key_of(engine_id) {
+        Some(key) => Some(key),
+        None => super::native_engine_acp_key(engine_id),
+    };
+    key.is_some_and(is_recommended_key)
+}
+
+/// Recommended entries first; everything else keeps its relative order
+/// (stable sort).
+pub fn sort_recommended_first<T>(items: &mut [T], is_recommended: impl Fn(&T) -> bool) {
+    items.sort_by_key(|item| !is_recommended(item));
+}
+
+/// Groups of binary names, every group of which must resolve before the agent
+/// can run: its launch `command` first (that's the path a status reports),
+/// plus — for adapter-launched native agents — the native CLI the adapter
+/// drives and the user logs in with (`claude` for the Claude Agent SDK
+/// adapter, `codex` for Codex ACP, …). Without that CLI the agent may still
+/// *launch* through `npx`, but it cannot be logged into from Pixie, so it is
+/// reported as not installed rather than as "installed, not ready".
+pub fn required_binary_groups(key: &str, command: &str) -> Vec<Vec<String>> {
+    let mut groups = vec![vec![command.to_string()]];
+    if let Some(cli) = native_cli_key(key) {
+        let names: Vec<String> = native_cli_binary_names(cli)
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        if !names.iter().any(|n| n == command) {
+            groups.push(names);
+        }
+    }
+    groups
+}
+
+/// Which agent the "nothing installed yet" reminder should point to, given
+/// the full engine grid.
+///
+/// `Some(status)` only while **no** ACP-capable agent (native alias or
+/// `acp/*`) is installed — once any CLI is there the reminder is noise.
+/// Among the not-installed, installable agents the recommended one (Claude
+/// Code) wins, then the first in list order. Disabled agents are never
+/// picked: their owner opted out in Settings.
+pub fn install_reminder_target(statuses: &[EngineStatus]) -> Option<&EngineStatus> {
+    let acp_capable =
+        |s: &EngineStatus| is_acp_engine_id(&s.id) || super::native_engine_acp_key(&s.id).is_some();
+    if statuses.iter().any(|s| acp_capable(s) && s.available) {
+        return None;
+    }
+    let mut candidates = statuses
+        .iter()
+        .filter(|s| acp_capable(s) && !s.available && !s.disabled && s.install_command.is_some());
+    // `find` consumes up to and past a non-match, so scan a clone for the
+    // recommended row and only then fall back to the first candidate.
+    candidates
+        .clone()
+        .find(|s| s.recommended)
+        .or_else(|| candidates.next())
+}
+
+/// Instruction shown when an agent's login cannot be driven from Pixie.
+pub fn login_hint(key: &str, display_name: &str) -> String {
+    let login = login_command_for(key).unwrap_or("its login command");
+    format!("{display_name} signs in interactively — run `{login}` in a terminal, then re-detect.")
+}
+
+// ---------------------------------------------------------------------------
 // Availability check + probe
 // ---------------------------------------------------------------------------
 
-/// Cheap check: binary exists and runs. Full readiness probing (a real ping
-/// turn) reuses the interactive path; the probe child approach used by CLIs
-/// doesn't map cleanly onto ACP's handshake, so availability is binary-level
-/// and `auth_state` flips to Ready after the first successful session.
-pub async fn check_available(config: &AcpAgentConfig) -> super::EngineStatus {
+/// Cheap check: the agent's CLI is installed. Every binary group from
+/// [`required_binary_groups`] must resolve through the login-shell-aware
+/// discovery, so a CLI installed in the user's shell profile counts and a
+/// freshly installed one (post-install cache invalidation) is seen at once.
+/// Full readiness probing (a real ping turn) reuses the interactive path; so
+/// availability is binary-level and `auth_state` flips to Ready after the
+/// first successful session.
+///
+/// Never cached negatively: each call re-probes, and the status also carries
+/// the install/login guidance the Settings and picker hints render.
+pub async fn check_available(config: &AcpAgentConfig) -> EngineStatus {
+    let id = acp_engine_id(&config.key);
+    let with_guidance = |mut status: EngineStatus| {
+        status.install_command = install_command_for(&config.key).map(str::to_string);
+        status.login_command = login_command_for(&config.key).map(str::to_string);
+        status.recommended = is_recommended_key(&config.key);
+        status
+    };
     if !config.enabled {
-        return EngineStatus::basic(
-            &acp_engine_id(&config.key),
+        let mut status = EngineStatus::basic(
+            &id,
             &config.label,
             false,
             None,
             None,
             Some("disabled in Settings (enable it to make it selectable)".into()),
         );
+        status.disabled = true;
+        return with_guidance(status);
     }
-    match shared::find_binary_with_shell(&[&config.command], &config.label).await {
-        Ok(path) => {
-            let version = None; // ACP has no --version convention; skip.
-            EngineStatus::basic(
-                &acp_engine_id(&config.key),
-                &config.label,
-                true,
-                version,
-                Some(path.to_string_lossy().to_string()),
-                None,
-            )
+    let mut launch_path = None;
+    for (i, names) in required_binary_groups(&config.key, &config.command)
+        .into_iter()
+        .enumerate()
+    {
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        match shared::find_binary_with_shell(&name_refs, &config.label).await {
+            Ok(path) => {
+                if i == 0 {
+                    launch_path = Some(path.to_string_lossy().to_string());
+                }
+            }
+            Err(e) => {
+                return with_guidance(EngineStatus::basic(
+                    &id,
+                    &config.label,
+                    false,
+                    None,
+                    None,
+                    Some(e.to_string()),
+                ));
+            }
         }
-        Err(e) => EngineStatus::basic(
-            &acp_engine_id(&config.key),
-            &config.label,
-            false,
-            None,
-            None,
-            Some(e.to_string()),
-        ),
     }
+    with_guidance(EngineStatus::basic(
+        &id,
+        &config.label,
+        true,
+        None, // ACP has no --version convention; skip.
+        launch_path,
+        None,
+    ))
 }
 
 /// Whole-probe deadline. Every await inside the probe is a pipe read with no
@@ -3088,7 +3268,16 @@ mod tests {
             command: command.into(),
             args: vec![],
             launchable,
+            recommended: is_recommended_key(id),
         }
+    }
+
+    /// A grid row with the cheap-check fields the reminder decision reads.
+    fn row(id: &str, available: bool, install: bool) -> super::EngineStatus {
+        let mut s = super::EngineStatus::basic(id, id, available, None, None, None);
+        s.install_command = install.then(|| format!("install {id}"));
+        s.recommended = is_recommended_engine_id(id);
+        s
     }
 
     #[test]
@@ -3154,6 +3343,149 @@ mod tests {
         let existing = vec![agent("opencode", "opencode", true)];
         let installed: HashSet<String> = ["opencode".to_string()].into();
         assert!(catalog_auto_enable_entries(&catalog, &existing, &installed).is_empty());
+    }
+
+    // -----------------------------------------------------------------
+    // Install / login guidance
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn required_binaries_include_the_native_cli_for_adapter_launches() {
+        // The Claude alias launches through `npx`, but the adapter drives the
+        // Claude Code CLI the user logs in with — both must be present.
+        assert_eq!(
+            required_binary_groups("claude", "npx"),
+            vec![vec!["npx".to_string()], vec!["claude".to_string()]]
+        );
+        assert_eq!(
+            required_binary_groups("claude-acp", "npx"),
+            vec![vec!["npx".to_string()], vec!["claude".to_string()]],
+            "the catalog id of the same agent gets the same requirement"
+        );
+        assert_eq!(
+            required_binary_groups("codebuddy", "npx"),
+            vec![
+                vec!["npx".to_string()],
+                vec!["codebuddy".to_string(), "cbc".to_string()]
+            ]
+        );
+        // A bare binary launch config is its own requirement, listed once.
+        assert_eq!(
+            required_binary_groups("cursor", "cursor-agent"),
+            vec![vec!["cursor-agent".to_string()]]
+        );
+        // Agents with no native CLI (gemini, user-added, catalog) only need
+        // their launch command — npx/uvx ones stay "installed" when the
+        // package runner is.
+        assert_eq!(
+            required_binary_groups("gemini", "gemini"),
+            vec![vec!["gemini".to_string()]]
+        );
+        assert_eq!(
+            required_binary_groups("bob", "npx"),
+            vec![vec!["npx".to_string()]]
+        );
+    }
+
+    #[test]
+    fn install_command_follows_the_native_convention() {
+        // Same command `install_engine` always ran for the native engine.
+        assert_eq!(
+            install_command_for("claude"),
+            Some("npm install -g @anthropic-ai/claude-code")
+        );
+        assert_eq!(
+            install_command_for("claude-acp"),
+            install_command_for("claude"),
+            "catalog id and alias install the same CLI"
+        );
+        assert_eq!(
+            install_command_for("cursor"),
+            Some("curl https://cursor.com/install -fsS | bash")
+        );
+        // No prior convention in the repo: npm-distributed, so it takes the
+        // Claude Code convention (npm global).
+        assert_eq!(
+            install_command_for("gemini"),
+            Some("npm install -g @google/gemini-cli")
+        );
+        assert_eq!(install_command_for("opencode"), None);
+        assert_eq!(install_command_for("bob"), None);
+    }
+
+    #[test]
+    fn recommended_is_claude_code_under_both_ids() {
+        assert!(is_recommended_engine_id("claude"));
+        assert!(is_recommended_engine_id("acp/claude-acp"));
+        assert!(!is_recommended_engine_id("codex"));
+        assert!(!is_recommended_engine_id("acp/gemini"));
+        assert!(!is_recommended_engine_id("builtin"));
+    }
+
+    #[test]
+    fn recommended_sorting_moves_claude_first_and_keeps_the_rest() {
+        let mut keys = vec!["gemini", "codex", "claude-acp", "opencode", "claude"];
+        sort_recommended_first(&mut keys, |k| is_recommended_key(k));
+        assert_eq!(
+            keys,
+            vec!["claude-acp", "claude", "gemini", "codex", "opencode"]
+        );
+        // Already first: a no-op.
+        let mut ordered = vec!["claude", "gemini"];
+        sort_recommended_first(&mut ordered, |k| is_recommended_key(k));
+        assert_eq!(ordered, vec!["claude", "gemini"]);
+    }
+
+    #[test]
+    fn reminder_points_to_claude_when_nothing_is_installed() {
+        let grid = vec![
+            row("builtin", true, false),
+            row("claude", false, true),
+            row("gemini", false, true),
+            row("codex", false, true),
+        ];
+        let target = install_reminder_target(&grid).expect("a reminder is due");
+        assert_eq!(
+            target.id, "claude",
+            "Claude Code is the recommended install"
+        );
+    }
+
+    #[test]
+    fn reminder_is_silent_once_any_acp_cli_is_installed() {
+        // Gemini is there: the user has an agent; no nudge. (Builtin alone
+        // does not count — it is not an ACP agent.)
+        let grid = vec![
+            row("builtin", true, false),
+            row("acp/gemini", true, false),
+            row("claude", false, true),
+        ];
+        assert!(install_reminder_target(&grid).is_none());
+    }
+
+    #[test]
+    fn reminder_skips_disabled_agents_and_falls_back_to_first_installable() {
+        // The owner switched Claude off: never nudge them back to it; point
+        // at the next installable agent instead.
+        let mut claude = row("claude", false, true);
+        claude.disabled = true;
+        let grid = vec![
+            row("builtin", true, false),
+            claude,
+            row("acp/custom", false, false),
+            row("acp/gemini", false, true),
+        ];
+        let target = install_reminder_target(&grid).expect("gemini is installable");
+        assert_eq!(target.id, "acp/gemini");
+    }
+
+    #[test]
+    fn reminder_has_nothing_to_say_without_an_installable_agent() {
+        // Only user-added agents without a known install method: nothing to
+        // offer, so no reminder (the row itself still explains the state).
+        let grid = vec![row("builtin", true, false), row("acp/custom", false, false)];
+        assert!(install_reminder_target(&grid).is_none());
+        assert!(install_reminder_target(&[]).is_none());
     }
 
     #[test]

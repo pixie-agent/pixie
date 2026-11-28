@@ -241,26 +241,68 @@ fn bail_not_found(names: &[&str], tool_label: &str, dirs: &[PathBuf]) -> anyhow:
 /// later re-reads the PATH and picks up tools installed since launch. The
 /// existing `get_shell_env` OnceLock cache is deliberately NOT reused here:
 /// it never refreshes, so a `PATH` change after first spawn would stick.
+///
+/// A one-click install calls [`invalidate_login_shell_path`] right after the
+/// installer exits, so the re-detection that follows never serves the
+/// pre-install (negative) PATH from this cache.
 pub async fn login_shell_path() -> String {
-    const TTL: Duration = Duration::from_secs(10);
-    static CACHE: OnceLock<StdMutex<Option<(Instant, String)>>> = OnceLock::new();
-    fn cache() -> &'static StdMutex<Option<(Instant, String)>> {
-        CACHE.get_or_init(|| StdMutex::new(None))
-    }
+    if let Some(cached) = login_shell_cache()
+        .lock()
+        .ok()
+        .and_then(|c| c.get(Instant::now()))
     {
-        if let Ok(guard) = cache().lock() {
-            if let Some((at, p)) = &*guard {
-                if at.elapsed() < TTL {
-                    return p.clone();
-                }
-            }
-        }
+        return cached;
     }
     let path = load_login_shell_path().await.unwrap_or_default();
-    if let Ok(mut guard) = cache().lock() {
-        *guard = Some((Instant::now(), path.clone()));
+    if let Ok(mut guard) = login_shell_cache().lock() {
+        guard.set(Instant::now(), path.clone());
     }
     path
+}
+
+/// Drop the cached login-shell PATH so the next lookup re-reads it. Called
+/// after an installer ran: the installer may have added a bin dir to the
+/// shell profile, and the 10 s TTL would otherwise keep reporting the
+/// freshly installed CLI as missing for the rest of that window.
+pub fn invalidate_login_shell_path() {
+    if let Ok(mut guard) = login_shell_cache().lock() {
+        guard.invalidate();
+    }
+}
+
+fn login_shell_cache() -> &'static StdMutex<TtlValue<String>> {
+    static CACHE: OnceLock<StdMutex<TtlValue<String>>> = OnceLock::new();
+    CACHE.get_or_init(|| StdMutex::new(TtlValue::new(Duration::from_secs(10))))
+}
+
+/// A single-slot TTL cache with an injectable clock, so the "fresh for
+/// `ttl`, then re-read; invalidated immediately after an install" behavior is
+/// unit-testable without sleeping.
+#[derive(Debug, Clone)]
+struct TtlValue<T> {
+    ttl: Duration,
+    slot: Option<(Instant, T)>,
+}
+
+impl<T: Clone> TtlValue<T> {
+    fn new(ttl: Duration) -> Self {
+        Self { ttl, slot: None }
+    }
+
+    fn get(&self, now: Instant) -> Option<T> {
+        match &self.slot {
+            Some((at, v)) if now.duration_since(*at) < self.ttl => Some(v.clone()),
+            _ => None,
+        }
+    }
+
+    fn set(&mut self, now: Instant, value: T) {
+        self.slot = Some((now, value));
+    }
+
+    fn invalidate(&mut self) {
+        self.slot = None;
+    }
 }
 
 async fn load_login_shell_path() -> Option<String> {
@@ -618,5 +660,42 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&bin);
+    }
+
+    #[test]
+    fn login_path_cache_expires_after_ttl() {
+        let mut cache = TtlValue::new(Duration::from_secs(10));
+        let t0 = Instant::now();
+        assert!(cache.get(t0).is_none(), "empty cache must miss");
+        cache.set(t0, "/old".to_string());
+        assert_eq!(
+            cache.get(t0 + Duration::from_secs(9)),
+            Some("/old".to_string())
+        );
+        assert_eq!(
+            cache.get(t0 + Duration::from_secs(11)),
+            None,
+            "stale entry must miss"
+        );
+    }
+
+    #[test]
+    fn login_path_cache_invalidation_beats_ttl() {
+        // The post-install path: a negative (pre-install) PATH was cached a
+        // moment ago and is still fresh, but the installer has run since.
+        let mut cache = TtlValue::new(Duration::from_secs(10));
+        let t0 = Instant::now();
+        cache.set(t0, "/no-cli-yet".to_string());
+        cache.invalidate();
+        assert!(
+            cache.get(t0 + Duration::from_secs(1)).is_none(),
+            "an invalidated entry must not be served even inside the TTL"
+        );
+        // A re-read right after stores the new value and serves it again.
+        cache.set(t0 + Duration::from_secs(1), "/with-cli".to_string());
+        assert_eq!(
+            cache.get(t0 + Duration::from_secs(2)),
+            Some("/with-cli".to_string())
+        );
     }
 }
