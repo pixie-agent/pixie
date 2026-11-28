@@ -5578,16 +5578,14 @@ async fn stop_generation(
 }
 
 /// Respond to a permission request from the agent.
-/// When the agent emits a `permission_request` event, the frontend shows
-/// a confirmation dialog. This command answers the agent's pending
-/// `session/request_permission` request over the live ACP session.
+/// When the agent sends `session/request_permission`, the frontend shows
+/// a confirmation card. This command answers that pending request on the
+/// live ACP session with the stored allow-ish / reject-ish option id — ACP
+/// answers carry only the chosen option, there is no free-text field.
 #[tauri::command]
 async fn respond_permission(
     conversation_id: String,
     allow: bool,
-    // Kept for IPC compatibility with older frontends; ACP permission
-    // answers carry only the chosen option, no free-text message.
-    _message: Option<String>,
     app: AppHandle,
 ) -> Result<(), String> {
     // ACP agents: answer the oldest pending session/request_permission with

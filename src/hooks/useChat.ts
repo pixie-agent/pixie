@@ -1947,7 +1947,6 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         await invoke("respond_permission", {
           conversationId: convId,
           allow,
-          message: allow ? undefined : "User denied",
         });
       } catch (e) {
         console.error("[respondPermission] failed:", e);
