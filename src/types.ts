@@ -221,6 +221,20 @@ export type AuthState =
   | "error"
   | "no_response";
 
+/** One recorded readiness-probe failure. Persisted so the auto-probe effect can
+ *  back off instead of re-running an expensive (billable, up-to-60s) probe on
+ *  every launch for an engine that keeps failing. */
+export interface EngineProbeFailure {
+  /** Epoch milliseconds of the failed probe. */
+  at: number;
+  /** The auth_state the failed probe concluded with. */
+  state: AuthState;
+}
+
+/** engine id → last probe failure. Frontend-owned schema; stored opaquely by the
+ *  backend so it round-trips untouched through config.json. */
+export type EngineProbeFailures = Record<string, EngineProbeFailure>;
+
 export interface EngineStatus {
   id: AgentEngineId;
   display_name: string;

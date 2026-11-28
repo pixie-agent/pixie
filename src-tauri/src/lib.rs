@@ -58,6 +58,10 @@ pub struct AppConfig {
     /// returning users, and removes an id when a later probe fails.
     #[serde(default)]
     pub known_ready_engines: Vec<String>,
+    /// Per-engine probe-failure backoff bookkeeping (engine id → `{ at, state }`).
+    /// Frontend-owned schema; stored opaquely so it round-trips untouched.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub engine_probe_failures: serde_json::Value,
     /// Path to the Obsidian vault directory. If unset, conversation summaries
     /// are skipped silently (no fallback to a hidden data-dir folder).
     #[serde(default)]

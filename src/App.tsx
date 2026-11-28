@@ -172,6 +172,8 @@ function AppShell() {
     generatingIds,
     engineStatuses,
     readyEngineIds,
+    knownReadyEngines,
+    isProbeBackedOff,
     defaultEngine,
     setDefaultEngine,
     defaultWorkspacePath,
@@ -285,12 +287,20 @@ function AppShell() {
     if (!engineStatuses) return;
     for (const s of engineStatuses) {
       if (!s.available) continue;
+      // Engines we already know are ready are skipped: re-probing on every
+      // launch costs a billable ping, and a transient failure would clear the
+      // persisted ready flag (`probeEngineStatus`) and drop the engine from the
+      // pickers until re-probed. `knownReadyEngines` is exactly that memory.
+      if (knownReadyEngines.includes(s.id)) continue;
+      // Recently-failed engines (non-auth) are left alone: re-probing a broken
+      // engine every launch just re-runs a billable, up-to-60s probe.
+      if (isProbeBackedOff(s.id)) continue;
       if ((s.auth_state ?? "unknown") !== "unknown") continue;
       if (probingEnginesRef.current.has(s.id)) continue;
       probingEnginesRef.current.add(s.id);
       void probeEngineStatus(s.id).finally(() => probingEnginesRef.current.delete(s.id));
     }
-  }, [engineStatuses, probeEngineStatus]);
+  }, [engineStatuses, probeEngineStatus, knownReadyEngines, isProbeBackedOff]);
 
   const isApplicationStudioSession =
     activeConversation?.mode === "application-studio" ||

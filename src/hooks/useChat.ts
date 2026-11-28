@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import i18n from "../i18n";
 import type {
+  AuthState,
   Conversation,
   Message,
   EngineStatus,
@@ -30,6 +31,7 @@ import type {
   ToolStep,
   WorkspaceState,
   EngineModelConfigs,
+  EngineProbeFailures,
   TaskRunRecord,
   LoopTask,
   LoopIterationRecord,
@@ -43,6 +45,11 @@ function basename(p: string): string {
   const parts = norm.split("/").filter(Boolean);
   return parts[parts.length - 1] ?? p;
 }
+
+/** How long a non-auth probe failure is remembered before the auto-probe effect
+ *  retries that engine. Auth failures (`not_authenticated`) are excluded from
+ *  backoff entirely — they're cheap (~1.5s, no ping) and self-heal after login. */
+const PROBE_FAILURE_BACKOFF_MS = 60 * 60 * 1000;
 
 function normalizeConversation(conv: Conversation): Conversation {
   // Preserve object identity when the engine is already present — the
@@ -525,6 +532,12 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
    *  returning user enter the app without re-running a billable ping on launch. */
   const [knownReadyEngines, setKnownReadyEngines] = useState<AgentEngineId[]>(() =>
     getConfig().knownReadyEngines,
+  );
+  /** engine id → last probe failure (persisted). Lets the auto-probe effect back
+   *  off instead of re-running an expensive probe every launch for an engine
+   *  that keeps failing. */
+  const [engineProbeFailures, setEngineProbeFailures] = useState<EngineProbeFailures>(
+    () => getConfig().engineProbeFailures,
   );
   const [defaultEngine, setDefaultEngine] = useState<AgentEngineId>(
     () => getConfig().defaultEngine,
@@ -2110,8 +2123,11 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   }, []);
 
   /** Run a readiness ping probe for one engine and merge the result into the
-   *  statuses. A `ready` outcome is persisted into `knownReadyEngines` so the
-   *  user skips the probe next launch; a non-ready outcome clears it. */
+   *  statuses. A `ready` outcome is persisted into `knownReadyEngines` (and any
+   *  prior failure record cleared) so the user skips the probe next launch; a
+   *  non-ready outcome clears `knownReadyEngines` and records a failure
+   *  timestamp so the auto-probe effect backs off instead of re-probing every
+   *  launch. */
   const probeEngineStatus = useCallback(async (engineId: AgentEngineId) => {
     try {
       // Race the backend probe against a frontend deadline. The backend has its
@@ -2141,6 +2157,21 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         }
         return prev;
       });
+      setEngineProbeFailures((prev) => {
+        if (status.auth_state === "ready") {
+          if (!(engineId in prev)) return prev;
+          const next = { ...prev };
+          delete next[engineId];
+          updateConfig({ engineProbeFailures: next });
+          return next;
+        }
+        const next = {
+          ...prev,
+          [engineId]: { at: Date.now(), state: status.auth_state ?? "error" },
+        };
+        updateConfig({ engineProbeFailures: next });
+        return next;
+      });
     } catch (e) {
       console.error("[probe_engine] failed", engineId, e);
       // Probe didn't resolve (dropped / deadline) — clear the spinner so the
@@ -2152,8 +2183,26 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
             : s,
         ),
       );
+      setEngineProbeFailures((prev) => {
+        const next = { ...prev, [engineId]: { at: Date.now(), state: "no_response" as AuthState } };
+        updateConfig({ engineProbeFailures: next });
+        return next;
+      });
     }
   }, []);
+
+  /** True when an engine recently failed a non-auth probe and the auto-probe
+   *  effect should leave it alone this launch (rather than re-run an expensive
+   *  probe). Auth failures are excluded: they're cheap and self-heal on login. */
+  const isProbeBackedOff = useCallback(
+    (engineId: AgentEngineId) => {
+      const fail = engineProbeFailures[engineId];
+      if (!fail) return false;
+      if (fail.state === "not_authenticated") return false;
+      return Date.now() - fail.at < PROBE_FAILURE_BACKOFF_MS;
+    },
+    [engineProbeFailures],
+  );
 
   /** One-click login: spawn the engine's login command (opens a browser). */
   const engineLogin = useCallback(async (engineId: AgentEngineId) => {
@@ -2240,6 +2289,8 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     installEngine,
     anyEngineReady,
     readyEngineIds,
+    knownReadyEngines,
+    isProbeBackedOff,
     clearError,
     addScheduledRun,
     addRunningTask,

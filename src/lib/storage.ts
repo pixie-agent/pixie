@@ -16,8 +16,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AgentEngineId,
+  AuthState,
   Conversation,
   EngineModelConfigs,
+  EngineProbeFailures,
   WorkspaceState,
 } from "../types";
 import { DEFAULT_SHORTCUTS, normalizeShortcuts, type ShortcutsConfig } from "./shortcuts";
@@ -37,6 +39,10 @@ export interface AppConfig {
   /** Engine ids that have passed a readiness probe before, so returning users
    *  skip a billable ping on launch. Cleared for an engine when a probe fails. */
   knownReadyEngines: AgentEngineId[];
+  /** engine id → last readiness-probe failure, so the auto-probe effect backs
+   *  off instead of re-running an expensive probe for a persistently failing
+   *  engine on every launch. Cleared for an engine when a probe succeeds. */
+  engineProbeFailures: EngineProbeFailures;
   /** Path to the Obsidian vault directory. If null, conversation summaries are skipped. */
   vaultPath: string | null;
   /** User-customizable keyboard shortcuts (action id → combo string).
@@ -58,6 +64,7 @@ const EMPTY_CONFIG: AppConfig = {
   workspaces: [],
   activeWorkspaceId: null,
   knownReadyEngines: ["builtin"],
+  engineProbeFailures: {},
   vaultPath: null,
   keyboardShortcuts: { ...DEFAULT_SHORTCUTS },
 };
@@ -207,6 +214,7 @@ interface ConfigWire {
   workspaces?: unknown;
   active_workspace_id?: string | null;
   known_ready_engines?: unknown;
+  engine_probe_failures?: unknown;
   vault_path?: string | null;
   keyboard_shortcuts?: unknown;
 }
@@ -233,6 +241,32 @@ function isValidUiScale(v: unknown): v is UiScale {
 /** Coerce a persisted `known_ready_engines` blob into a valid engine-id list. */
 function coerceEngineIds(raw: unknown): AgentEngineId[] {
   return Array.isArray(raw) ? raw.filter(isValidEngine) : [];
+}
+
+const VALID_AUTH_STATES = new Set([
+  "unknown",
+  "ready",
+  "not_authenticated",
+  "region_blocked",
+  "error",
+  "no_response",
+]);
+
+/** Coerce a persisted `engine_probe_failures` blob into a valid record, dropping
+ *  malformed entries (wrong shape, unknown engine id, unknown state) so a bad
+ *  value can never wedge the auto-probe backoff. */
+function coerceEngineProbeFailures(raw: unknown): EngineProbeFailures {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: EngineProbeFailures = {};
+  for (const [id, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isValidEngine(id)) continue;
+    if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+    const rec = v as { at?: unknown; state?: unknown };
+    if (typeof rec.at !== "number" || typeof rec.state !== "string") continue;
+    if (!VALID_AUTH_STATES.has(rec.state)) continue;
+    out[id] = { at: rec.at, state: rec.state as AuthState };
+  }
+  return out;
 }
 
 /** Env overrides now only exist for the builtin engine. Legacy configs stored
@@ -280,6 +314,7 @@ function wireToConfig(w: ConfigWire | null): AppConfig {
     activeWorkspaceId:
       typeof w.active_workspace_id === "string" ? w.active_workspace_id : null,
     knownReadyEngines: coerceEngineIds(w.known_ready_engines),
+    engineProbeFailures: coerceEngineProbeFailures(w.engine_probe_failures),
     vaultPath: typeof w.vault_path === "string" ? w.vault_path : null,
     keyboardShortcuts: normalizeShortcuts(w.keyboard_shortcuts),
   };
@@ -295,6 +330,7 @@ function configToWire(c: AppConfig): ConfigWire {
     workspaces: c.workspaces,
     active_workspace_id: c.activeWorkspaceId,
     known_ready_engines: c.knownReadyEngines,
+    engine_probe_failures: c.engineProbeFailures,
     vault_path: c.vaultPath,
     keyboard_shortcuts: c.keyboardShortcuts,
   };
@@ -400,6 +436,7 @@ function migrateFromLocalStorage(): { config: AppConfig; history: HistoryEntry[]
     workspaces,
     activeWorkspaceId: typeof data.activeWorkspaceId === "string" ? data.activeWorkspaceId : null,
     knownReadyEngines: [],
+    engineProbeFailures: {},
     vaultPath: null,
     keyboardShortcuts: { ...DEFAULT_SHORTCUTS },
   };
