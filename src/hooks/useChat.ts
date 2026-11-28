@@ -34,7 +34,13 @@ import type {
   LoopTask,
   LoopIterationRecord,
 } from "../types";
-import { AGENT_ENGINES, canonicalEngineId, isAcpEngineId } from "../types";
+import {
+  AGENT_ENGINES,
+  canonicalEngineId,
+  isAcpEngineId,
+  installedEngineIds as installedIdsOf,
+  pickDefaultEngine,
+} from "../types";
 import { ACP_AGENTS_CHANGED_EVENT } from "./useAcpAgents";
 import { getConfig, getHistory, setHistory, updateConfig } from "../lib/storage";
 
@@ -551,8 +557,18 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     () => getConfig().engineProbeFailures,
   );
 
-  /** Engine ids that are usable right now (installed + ready). Engine/model
-   *  selectors filter to this so a not-ready engine can't be picked. */
+  /** Engine ids selectable right now: installed (CLI found, not switched
+   *  off), plus the in-process builtin. This — not readiness — is what the
+   *  pickers list; readiness is shown as a note. */
+  const installedEngineIds = useMemo(() => installedIdsOf(engineStatuses), [engineStatuses]);
+  /** Agents with a readiness ping in flight (or queued behind one). State,
+   *  not a status field, so a dropped probe (dev HMR remount) cannot leave a
+   *  row on "checking" forever: the status falls back to "not checked". */
+  const [probingEngineIds, setProbingEngineIds] = useState<Set<string>>(new Set());
+
+  /** Engine ids that passed a readiness probe (now or in an earlier session:
+   *  `knownReadyEngines`). Hints use this so a cached-ready agent is not asked
+   *  to log in again; it is no longer a filter for the pickers. */
   const readyEngineIds = useMemo(
     () =>
       (engineStatuses ?? [])
@@ -989,7 +1005,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         );
     load();
     // The ACP registry is editable in Settings; when it changes, re-check so
-    // newly enabled agents flow into statuses → probe → readyEngineIds.
+    // newly enabled agents flow into statuses → installedEngineIds.
     window.addEventListener(ACP_AGENTS_CHANGED_EVENT, load);
     return () => window.removeEventListener(ACP_AGENTS_CHANGED_EVENT, load);
   }, []);
@@ -1087,6 +1103,29 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         });
         // Only clear the banner when the turn actually succeeded.
         setError(null);
+        // A completed turn is proof the agent is installed and logged in —
+        // remember it so no probe ever pings it again (until a turn fails).
+        {
+          const convId = done.conversation_id;
+          const wsId = findWorkspaceForConversation(allConversationsRef.current, convId, convIndexRef);
+          const conv = wsId ? allConversationsRef.current[wsId]?.find((c) => c.id === convId) : undefined;
+          const engine = conv ? canonicalEngineId(conv.engine) : "builtin";
+          if (isAcpEngineId(engine)) {
+            setKnownReadyEngines((prev) => {
+              if (prev.includes(engine)) return prev;
+              const next = [...prev, engine];
+              updateConfig({ knownReadyEngines: next });
+              return next;
+            });
+            setEngineProbeFailures((prev) => {
+              if (!(engine in prev)) return prev;
+              const next = { ...prev };
+              delete next[engine];
+              updateConfig({ engineProbeFailures: next });
+              return next;
+            });
+          }
+        }
         // Sync any engine/model change the user staged mid-turn.
         applyPendingOverrides(done.conversation_id);
         // Send the next queued message (if any) as its own turn. Via ref: the
@@ -1136,6 +1175,12 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
           if (err.reason === "not_installed" && err.agent) {
             return i18n.t("chat.errors.agentNotInstalled", { name: err.agent }) || raw;
           }
+          // The turn failed with a login-shaped error: say so and offer the
+          // login action. The grid is updated below so the picker note and the
+          // composer's hint row follow.
+          if (err.reason === "not_authenticated" && err.agent) {
+            return i18n.t("chat.errors.agentNeedsLogin", { name: err.agent }) || raw;
+          }
           // Startup failure: the CLI process exited before producing any
           // output (bad flags, session-id collision, version mismatch...).
           if (s.includes("failed to start") || s.includes("agent failed to start"))
@@ -1157,6 +1202,36 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         };
         const message = friendly(err.error);
         setError(message);
+        if (err.reason === "not_authenticated") {
+          // Mark the agent "needs login" in the grid (picker note + hint row
+          // with the Log in action) and forget an earlier "ready" memory.
+          const wsId = findWorkspaceForConversation(allConversationsRef.current, err.conversation_id, convIndexRef);
+          const conv = wsId ? allConversationsRef.current[wsId]?.find((c) => c.id === err.conversation_id) : undefined;
+          const engine = conv ? canonicalEngineId(conv.engine) : null;
+          if (engine && isAcpEngineId(engine)) {
+            setEngineStatuses((prev) =>
+              (prev ?? []).map((s) =>
+                s.id === engine
+                  ? { ...s, auth_state: "not_authenticated", probe_error: err.error }
+                  : s,
+              ),
+            );
+            setKnownReadyEngines((prev) => {
+              if (!prev.includes(engine)) return prev;
+              const next = prev.filter((e) => e !== engine);
+              updateConfig({ knownReadyEngines: next });
+              return next;
+            });
+            setEngineProbeFailures((prev) => {
+              const next = {
+                ...prev,
+                [engine]: { at: Date.now(), state: "not_authenticated" as AuthState },
+              };
+              updateConfig({ engineProbeFailures: next });
+              return next;
+            });
+          }
+        }
         setAllConversations((prev) =>
           patchConversation(prev, err.conversation_id, (conv) => {
             const msgs = [...conv.messages];
@@ -1660,12 +1735,12 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         if (!wsId) return;
         convId = generateId();
         // Same rule as the sidebar's "new" button: the preferred engine when it
-        // is usable right now, else the first ready one, so a first message
+        // is installed, else the first installed agent — so a first message
         // never opens on an agent whose CLI is gone.
         const conv: Conversation = {
           id: convId, title: generateTitle(content), messages: [],
           createdAt: Date.now(), updatedAt: Date.now(),
-          engine: readyEngineIds.includes(defaultEngine) ? defaultEngine : (readyEngineIds[0] ?? defaultEngine),
+          engine: pickDefaultEngine(defaultEngine, installedEngineIds),
         };
         // Sync index immediately so `activeConversation` resolves on the next render.
         convIndexRef.current.set(convId, wsId);
@@ -1795,7 +1870,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         clearQueue(convId!);
       }
     },
-    [activeId, resolveTargetWorkspace, clearQueue, defaultEngine, readyEngineIds],
+    [activeId, resolveTargetWorkspace, clearQueue, defaultEngine, installedEngineIds],
   );
 
   /** Retry after a failed turn: drops the failed assistant reply and the user
@@ -2084,68 +2159,86 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
    *  prior failure record cleared) so the user skips the probe next launch; a
    *  non-ready outcome clears `knownReadyEngines` and records a failure
    *  timestamp so the auto-probe effect backs off instead of re-probing every
-   *  launch. */
-  const probeEngineStatus = useCallback(async (engineId: AgentEngineId) => {
-    try {
-      // Race the backend probe against a frontend deadline. The backend has its
-      // own 60s timeout, but if the invoke is dropped (e.g. dev HMR remount)
-      // the await would never resolve and the spinner would spin forever.
-      const status = await Promise.race([
-        invoke<EngineStatus>("probe_engine", { engine: engineId }),
-        new Promise<EngineStatus>((_, reject) =>
-          setTimeout(() => reject(new Error("probe deadline")), 70_000),
-        ),
-      ]);
-      setEngineStatuses((prev) =>
-        (prev ?? []).map((s) => (s.id === engineId ? status : s)),
-      );
-      setKnownReadyEngines((prev) => {
-        const has = prev.includes(engineId);
-        if (status.auth_state === "ready") {
-          if (has) return prev;
-          const next = [...prev, engineId];
-          updateConfig({ knownReadyEngines: next });
-          return next;
-        }
-        if (has) {
-          const next = prev.filter((e) => e !== engineId);
-          updateConfig({ knownReadyEngines: next });
-          return next;
-        }
-        return prev;
-      });
-      setEngineProbeFailures((prev) => {
-        if (status.auth_state === "ready") {
-          if (!(engineId in prev)) return prev;
-          const next = { ...prev };
-          delete next[engineId];
+   *  launch.
+   *
+   *  Probes are serialized: each one spawns the agent's CLI and sends a real
+   *  prompt, so only one runs at a time and the rest wait their turn. */
+  const probeQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+
+  const probeEngineStatus = useCallback((engineId: AgentEngineId) => {
+    setProbingEngineIds((prev) => new Set(prev).add(engineId));
+    const run = probeQueueRef.current.then(async () => {
+      try {
+        // Race the backend probe against a frontend deadline. The backend has its
+        // own 50s timeout, but if the invoke is dropped (e.g. dev HMR remount)
+        // the await would never resolve and the spinner would spin forever.
+        const status = await Promise.race([
+          invoke<EngineStatus>("probe_engine", { engine: engineId }),
+          new Promise<EngineStatus>((_, reject) =>
+            setTimeout(() => reject(new Error("probe deadline")), 60_000),
+          ),
+        ]);
+        setEngineStatuses((prev) =>
+          (prev ?? []).map((s) => (s.id === engineId ? status : s)),
+        );
+        setKnownReadyEngines((prev) => {
+          const has = prev.includes(engineId);
+          if (status.auth_state === "ready") {
+            if (has) return prev;
+            const next = [...prev, engineId];
+            updateConfig({ knownReadyEngines: next });
+            return next;
+          }
+          if (has) {
+            const next = prev.filter((e) => e !== engineId);
+            updateConfig({ knownReadyEngines: next });
+            return next;
+          }
+          return prev;
+        });
+        setEngineProbeFailures((prev) => {
+          if (status.auth_state === "ready") {
+            if (!(engineId in prev)) return prev;
+            const next = { ...prev };
+            delete next[engineId];
+            updateConfig({ engineProbeFailures: next });
+            return next;
+          }
+          const next = {
+            ...prev,
+            [engineId]: { at: Date.now(), state: status.auth_state ?? "error" },
+          };
           updateConfig({ engineProbeFailures: next });
           return next;
-        }
-        const next = {
-          ...prev,
-          [engineId]: { at: Date.now(), state: status.auth_state ?? "error" },
-        };
-        updateConfig({ engineProbeFailures: next });
+        });
+      } catch (e) {
+        console.error("[probe_engine] failed", engineId, e);
+        // Probe didn't resolve (dropped / deadline) — settle the row so the
+        // user can retry, instead of spinning forever.
+        setEngineStatuses((prev) =>
+          (prev ?? []).map((s) =>
+            s.id === engineId
+              ? { ...s, auth_state: "no_response", probe_error: i18n.t("engineSetup.messages.probeNoResponse") }
+              : s,
+          ),
+        );
+        setEngineProbeFailures((prev) => {
+          const next = { ...prev, [engineId]: { at: Date.now(), state: "no_response" as AuthState } };
+          updateConfig({ engineProbeFailures: next });
+          return next;
+        });
+      }
+    }).finally(() => {
+      setProbingEngineIds((prev) => {
+        if (!prev.has(engineId)) return prev;
+        const next = new Set(prev);
+        next.delete(engineId);
         return next;
       });
-    } catch (e) {
-      console.error("[probe_engine] failed", engineId, e);
-      // Probe didn't resolve (dropped / deadline) — clear the spinner so the
-      // user can retry, instead of spinning forever.
-      setEngineStatuses((prev) =>
-        (prev ?? []).map((s) =>
-          s.id === engineId
-            ? { ...s, auth_state: "no_response", probe_error: i18n.t("engineSetup.messages.probeNoResponse") }
-            : s,
-        ),
-      );
-      setEngineProbeFailures((prev) => {
-        const next = { ...prev, [engineId]: { at: Date.now(), state: "no_response" as AuthState } };
-        updateConfig({ engineProbeFailures: next });
-        return next;
-      });
-    }
+    });
+    // Keep the queue alive regardless of how this probe ended.
+    probeQueueRef.current = run.catch(() => undefined);
+    return run.then(() => undefined);
   }, []);
 
   /** True when an engine recently failed a non-auth probe and the auto-probe
@@ -2194,8 +2287,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   const anyEngineAvailable = (engineStatuses ?? []).some((s) => s.available);
 
   /** At least one engine is logged in and working (or was last session — see
-   *  knownReadyEngines). The app gate uses this instead of mere availability so
-   *  an installed-but-not-logged-in user is kept on the setup screen. */
+   *  knownReadyEngines). Informational: nothing is gated on it. The splash
+   *  waits only for the cheap binary check (`engineStatuses !== null`) — the
+   *  question "can I start?" is answered by "installed", and readiness shows
+   *  up as a note while probes settle. */
   const anyEngineReady = (engineStatuses ?? []).some(
     (s) => s.available && (s.auth_state === "ready" || knownReadyEngines.includes(s.id)),
   );
@@ -2239,8 +2334,12 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     engineLogin,
     installEngine,
     anyEngineReady,
+    /** Selectable now (installed): what the pickers list. */
+    installedEngineIds,
+    /** Probed ready now or in an earlier session: what the hints trust. */
     readyEngineIds,
     knownReadyEngines,
+    probingEngineIds,
     isProbeBackedOff,
     clearError,
     addScheduledRun,

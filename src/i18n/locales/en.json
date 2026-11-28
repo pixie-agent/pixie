@@ -186,7 +186,8 @@
       "agentNetwork": "The agent lost its connection to the model service. Please check your network and resend your message to continue.",
       "agentCrashed": "The agent stopped unexpectedly. Your conversation history is preserved — resend your message to continue.",
       "agentStartup": "The agent failed to start. Your conversation history is preserved — please resend your message to try again.",
-      "agentNotInstalled": "{{name}} is not installed, so the agent could not start. Install it, then resend your message."
+      "agentNotInstalled": "{{name}} is not installed, so the agent could not start. Install it, then resend your message.",
+      "agentNeedsLogin": "{{name}} is not logged in, so the turn could not continue. Log in, then resend."
     },
     "retry": "Retry",
     "errorOccurred": "Something went wrong",
@@ -283,6 +284,12 @@
     "acpLogin": "Log in",
     "acpLoginPending": "Login started — finish it in the browser or terminal ({{command}}), then re-detect.",
     "acpRedetect": "Re-detect",
+    "acpUnchecked": "Not checked",
+    "acpDetect": "Check",
+    "acpDetectHint": "Sends one tiny test prompt to see whether this agent is installed and logged in.",
+    "acpSourceBuiltin": "Built-in",
+    "acpSourceCatalog": "Catalog",
+    "acpSourceCustom": "Custom",
     "acpNoAgents": "No agents yet — enable one from the catalog below.",
     "appliesOnly": "Applies only to {{name}} sessions.",
     "overrides_one": "{{count}} variable",
@@ -744,7 +751,8 @@
   "engines": {
     "builtin": "Built-in",
     "notReady": "not ready",
-    "notInstalled": "not installed"
+    "notInstalled": "not installed",
+    "needsLogin": "not logged in"
   },
   "companion": {
     "title": "Pixie Companion",

@@ -16,6 +16,8 @@ export interface EngineInstallHintProps {
   isReminder: boolean;
   onInstall: (engine: AgentEngineId) => Promise<{ success: boolean; output: string }>;
   onLogin: (engine: AgentEngineId) => Promise<string | null>;
+  /** Re-run the readiness probe — the "done" step after a login started here. */
+  onRedetect?: (engine: AgentEngineId) => Promise<void>;
   onOpenSettings: () => void;
   onDismiss: () => void;
 }
@@ -36,6 +38,7 @@ export default function EngineInstallHint({
   isReminder,
   onInstall,
   onLogin,
+  onRedetect,
   onOpenSettings,
   onDismiss,
 }: EngineInstallHintProps) {
@@ -43,6 +46,18 @@ export default function EngineInstallHint({
   const [installing, setInstalling] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loginStarted, setLoginStarted] = useState(false);
+  const [redetecting, setRedetecting] = useState(false);
+
+  const redetect = async () => {
+    if (!onRedetect) return;
+    setRedetecting(true);
+    try {
+      await onRedetect(engine);
+    } finally {
+      setRedetecting(false);
+      setLoginStarted(false);
+    }
+  };
   /** Backend instruction when the login could not be started. */
   const [loginHint, setLoginHint] = useState<string | null>(null);
 
@@ -103,6 +118,16 @@ export default function EngineInstallHint({
           className="px-2 py-0.5 rounded-md bg-[var(--accent)] text-white disabled:opacity-40"
         >
           {t("settings.acpLogin")}
+        </button>
+      )}
+      {loginStarted && onRedetect && (
+        <button
+          type="button"
+          disabled={redetecting}
+          onClick={() => void redetect()}
+          className="px-2 py-0.5 rounded-md border border-[var(--border-color)] hover:text-[var(--text-primary)] disabled:opacity-40"
+        >
+          {redetecting ? t("settings.acpChecking") : t("settings.acpRedetect")}
         </button>
       )}
       <button

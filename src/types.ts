@@ -202,7 +202,14 @@ export interface AcpAgentConfig {
   /** Whether the agent is selectable. `false` is an explicit user disable
    *  (from Settings) that startup auto-enable never overrides. */
   enabled: boolean;
+  /** Where the entry came from. Absent on entries persisted before the
+   *  field existed; the backend derives it for the status rows. */
+  source?: AcpAgentSource;
 }
+
+/** Origin of a registry entry — presentation only, every source launches
+ *  the same way. `builtin` entries are the agents Pixie ships. */
+export type AcpAgentSource = "builtin" | "catalog" | "custom";
 
 /** Engine id for an ACP registry entry. */
 export const acpEngineId = (key: string): `acp/${string}` => `acp/${key}`;
@@ -284,6 +291,9 @@ export interface EngineStatus {
   recommended?: boolean;
   /** Switched off by the owner in Settings (distinct from "not installed"). */
   disabled?: boolean;
+  /** `builtin` / `catalog` / `custom` — where the registry entry came from.
+   *  Absent for the in-process `builtin` engine. */
+  source?: AcpAgentSource;
 }
 
 /** Reply of `check_engines_available`: the engine grid plus the engine id the
@@ -305,16 +315,22 @@ export type EngineInstallState =
   | "disabled"
   | "not-installed"
   | "checking"
+  | "unchecked"
   | "ready"
   | "needs-login"
   | "error";
 
 /** Classify one engine status for the "is the CLI installed / logged in"
  *  hints. Pure: `knownReady` is the persisted ready memory (`readyEngineIds`
- *  membership) so a cached-ready engine isn't asked to log in again. */
+ *  membership) so a cached-ready engine isn't asked to log in again, and
+ *  `probing` says a readiness ping is in flight right now. An installed agent
+ *  that was never probed is `unchecked` — probes are lazy (at most the
+ *  current agent's, or on request), so "unknown" is a resting state, not a
+ *  promise that a result is coming; only `probing` renders as "checking". */
 export function engineInstallState(
   status: EngineStatus | undefined,
   knownReady: boolean,
+  probing = false,
 ): EngineInstallState {
   if (!status) return "checking";
   if (status.disabled) return "disabled";
@@ -325,12 +341,134 @@ export function engineInstallState(
     case "not_authenticated":
       return knownReady ? "ready" : "needs-login";
     case "unknown":
-      return knownReady ? "ready" : "checking";
+      return knownReady ? "ready" : probing ? "checking" : "unchecked";
     // region_blocked / error / no_response: re-login won't help; the row shows
     // the probe error.
     default:
       return knownReady ? "ready" : "error";
   }
+}
+
+/** Note the engine picker appends to an agent it lists. `null` = plain. */
+export type EnginePickNote = "not-installed" | "needs-login" | "disabled" | null;
+
+/** What to mark an installed-or-listed agent with in the picker. An installed
+ *  agent is always selectable — readiness is shown, never a gate. Pure. */
+export function enginePickNote(
+  status: EngineStatus | undefined,
+  knownReady: boolean,
+): EnginePickNote {
+  if (!status) return null;
+  if (status.disabled) return "disabled";
+  if (!status.available) return "not-installed";
+  if (status.auth_state === "not_authenticated" && !knownReady) return "needs-login";
+  return null;
+}
+
+export interface SelectableEngine {
+  id: AgentEngineId;
+  /** Registry label as-is ("pi ACP", "Claude Code"). */
+  label: string;
+  status: EngineStatus | undefined;
+  note: EnginePickNote;
+}
+
+/** The engines a conversation can run on right now, in picker order (the
+ *  registry order the backend sends): the in-process `builtin` engine, then
+ *  every enabled agent whose CLI is installed. Readiness is NOT a filter — an
+ *  installed agent is selectable before any probe has run. Pure.
+ *
+ *  Before the first status grid arrives (`statuses` null) only `builtin` is
+ *  known to exist. */
+export function selectableEngines(
+  allEngines: { id: AgentEngineId; label: string }[],
+  statuses: EngineStatus[] | null | undefined,
+  knownReady: readonly AgentEngineId[] = [],
+): SelectableEngine[] {
+  const byId = new Map<string, EngineStatus>((statuses ?? []).map((s) => [s.id, s]));
+  const out: SelectableEngine[] = [];
+  for (const e of allEngines) {
+    const status = byId.get(e.id);
+    const selectable = !isCliEngine(e.id) || (!!status && status.available && !status.disabled);
+    if (!selectable) continue;
+    out.push({
+      id: e.id,
+      label: e.label,
+      status,
+      note: enginePickNote(status, knownReady.includes(e.id)),
+    });
+  }
+  return out;
+}
+
+/** The engine picker's option list: every selectable engine (installed, in
+ *  picker order), then the enabled-but-not-installed agents — listed with a
+ *  "(not installed)" note so the install hint can be reached — and the
+ *  conversation's own engine when it is in neither group (e.g. switched off in
+ *  Settings meanwhile). `builtin` and disabled agents are otherwise never
+ *  listed as not installed. Pure. */
+export function enginePickerOptions(
+  allEngines: { id: AgentEngineId; label: string }[],
+  statuses: EngineStatus[] | null | undefined,
+  knownReady: readonly AgentEngineId[],
+  current: string | undefined,
+): SelectableEngine[] {
+  const out = selectableEngines(allEngines, statuses, knownReady);
+  const listed = new Set(out.map((e) => e.id));
+  const byId = new Map<string, EngineStatus>((statuses ?? []).map((s) => [s.id, s]));
+  for (const e of allEngines) {
+    if (listed.has(e.id)) continue;
+    const status = byId.get(e.id);
+    const note = enginePickNote(status, knownReady.includes(e.id));
+    const listable = note === "not-installed" || e.id === current;
+    if (listable) out.push({ id: e.id, label: e.label, status, note });
+    listed.add(e.id);
+  }
+  return out;
+}
+
+/** Engine ids selectable right now, from the status grid alone: the in-process
+ *  `builtin` engine, then every agent whose CLI is installed and that is not
+ *  switched off — in the grid's (registry) order. Pure. */
+export function installedEngineIds(
+  statuses: EngineStatus[] | null | undefined,
+): AgentEngineId[] {
+  return [
+    "builtin",
+    ...(statuses ?? [])
+      .filter((s) => isCliEngine(s.id) && s.available && !s.disabled)
+      .map((s) => s.id as AgentEngineId),
+  ];
+}
+
+/** Engine a brand-new conversation starts on: the stored preference when it
+ *  is selectable right now, else the first selectable agent in picker order,
+ *  else `builtin`. "Installed" is the test, not "probe passed". Pure. */
+export function pickDefaultEngine(
+  preferred: AgentEngineId,
+  selectable: readonly AgentEngineId[],
+): AgentEngineId {
+  if (selectable.includes(preferred)) return preferred;
+  return selectable.find((id) => isCliEngine(id)) ?? "builtin";
+}
+
+/** Probe policy. A readiness ping is a real prompt: it costs usage, takes
+ *  2–15 s on a healthy agent and holds a CLI process. So the app never probes
+ *  on its own except for ONE agent — the one the active conversation runs on —
+ *  and only while its readiness is genuinely unknown: an agent remembered as
+ *  ready from an earlier session is never re-pinged, and one that recently
+ *  failed for a non-login reason is left alone for the backoff period.
+ *  Everything else is probed on request (Settings → 检测) or proves itself the
+ *  first time a real turn completes. Pure. */
+export function shouldAutoProbe(
+  status: EngineStatus | undefined,
+  knownReady: boolean,
+  backedOff: boolean,
+): boolean {
+  if (!status || !isCliEngine(status.id)) return false;
+  if (!status.available || status.disabled) return false;
+  if (knownReady || backedOff) return false;
+  return (status.auth_state ?? "unknown") === "unknown";
 }
 
 export interface ResponseChunk {
@@ -427,10 +565,13 @@ export interface ResponseError {
   error: string;
   /** `"not_installed"` when the backend's own detection says the agent's CLI
    *  is missing and the turn could not start; `agent` then names it (the
-   *  registry label) so the message can be localized in the frontend. */
-  reason?: "not_installed";
+   *  registry label) so the message can be localized in the frontend.
+   *  `"not_authenticated"` when a turn failed with a login-shaped error. */
+  reason?: "not_installed" | "not_authenticated";
   agent?: string;
   install_command?: string;
+  /** With `not_authenticated`: the command `engine_login` runs. */
+  login_command?: string;
 }
 
 /** Permission request from the agent (it wants to run a tool and needs user approval). */
@@ -786,23 +927,4 @@ export interface KbSearchResult {
 export interface SearchIndexStats {
   doc_count: number;
   term_count: number;
-}
-
-/** Engines in the switcher's option list that are enabled but not installed:
- *  they are listed (so the user can see them) with a "(not installed)" suffix,
- *  and picking one opens the install hint instead of switching. `builtin` and
- *  disabled agents never count. */
-export function notInstalledEngineIds(
-  allEngines: { id: string }[],
-  statuses: EngineStatus[] | null | undefined,
-): Set<string> {
-  const out = new Set<string>();
-  if (!statuses) return out;
-  const byId = new Map<string, EngineStatus>(statuses.map((s) => [s.id, s]));
-  for (const e of allEngines) {
-    if (!isCliEngine(e.id)) continue;
-    const s = byId.get(e.id);
-    if (s && !s.available && !s.disabled) out.add(e.id);
-  }
-  return out;
 }

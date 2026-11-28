@@ -186,7 +186,8 @@
       "agentNetwork": "智能体与模型服务的连接已断开。请检查网络后重新发送消息以继续。",
       "agentCrashed": "智能体意外停止。对话历史已保留，请重新发送消息以继续。",
       "agentStartup": "智能体启动失败。对话历史已保留，请重新发送消息以重试。",
-      "agentNotInstalled": "{{name}} 未安装，无法启动。安装后重新发送消息即可。"
+      "agentNotInstalled": "{{name}} 未安装，无法启动。安装后重新发送消息即可。",
+      "agentNeedsLogin": "{{name}} 尚未登录，无法继续。登录后重新发送消息即可。"
     },
     "retry": "重试",
     "errorOccurred": "出错了",
@@ -283,6 +284,12 @@
     "acpLogin": "登录",
     "acpLoginPending": "已启动登录流程，请在浏览器或终端中完成（{{command}}），然后点击「重新检测」。",
     "acpRedetect": "重新检测",
+    "acpUnchecked": "未检测",
+    "acpDetect": "检测",
+    "acpDetectHint": "发送一条极短的测试消息，确认该代理已安装并已登录。",
+    "acpSourceBuiltin": "内置",
+    "acpSourceCatalog": "目录",
+    "acpSourceCustom": "自定义",
     "acpNoAgents": "还没有代理——请从下方的目录中启用一个。",
     "appliesOnly": "仅适用于 {{name}} 会话。",
     "overrides_one": "{{count}} 个变量",
@@ -744,7 +751,8 @@
   "engines": {
     "builtin": "内置",
     "notReady": "未就绪",
-    "notInstalled": "未安装"
+    "notInstalled": "未安装",
+    "needsLogin": "需要登录"
   },
   "companion": {
     "title": "小精灵",

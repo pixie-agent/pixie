@@ -12,6 +12,10 @@ export interface AgentCliListProps {
   /** Engines known ready (probe or persisted memory) — a cached-ready agent
    *  is not asked to log in again. */
   readyEngineIds: AgentEngineId[];
+  /** Agents with a readiness probe in flight: the only state that renders as
+   *  "checking". A not-yet-probed agent is "not checked" instead — probes are
+   *  lazy, so nothing is coming on its own. */
+  probingEngineIds: Set<string>;
   /** Current registry, for re-enabling a disabled agent in place. */
   agents: AcpAgentConfig[];
   onAgentsChanged: () => Promise<unknown>;
@@ -36,6 +40,13 @@ const actionCls =
 const ghostCls =
   "shrink-0 text-[11px] px-2.5 py-1 rounded-lg text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-[var(--border-color)]";
 
+/** Where the agent came from, in the UI language; `undefined` for a status
+ *  without one (older backend). */
+function sourceLabel(source: string | undefined, t: (key: string) => string): string | undefined {
+  const key = source && SOURCE_LABEL_KEYS[source];
+  return key ? t(key) : undefined;
+}
+
 /** Max installer output kept for the error box; the rest is noise. */
 const MAX_OUTPUT_CHARS = 2000;
 
@@ -47,16 +58,25 @@ function clip(text: string): string {
  * Settings → ACP Agents: one row per agent CLI with its live state —
  * installed / not installed / needs login / ready — and the action that
  * moves it forward: one-click install (reuses `install_engine`), login
- * (`engine_login`), or re-detect. The recommended agent (Claude Code) comes
- * first with a badge, so a user with nothing installed has an obvious path.
+ * (`engine_login`), detect (first probe) or re-detect. Rows follow the
+ * registry order — the owner's agents first, the bundled entries last — each
+ * tagged with where it came from; the recommended agent (Claude Code) keeps
+ * its badge so a user with nothing installed has an obvious path.
  *
  * State is read from the engine grid, never cached: an install refreshes the
  * grid (and the backend invalidates its login-shell PATH cache), so the row
  * flips as soon as the CLI is detected.
  */
+const SOURCE_LABEL_KEYS: Record<string, string> = {
+  builtin: "settings.acpSourceBuiltin",
+  catalog: "settings.acpSourceCatalog",
+  custom: "settings.acpSourceCustom",
+};
+
 export default function AgentCliList({
   statuses,
   readyEngineIds,
+  probingEngineIds,
   agents,
   onAgentsChanged,
   onInstall,
@@ -132,13 +152,19 @@ export default function AgentCliList({
         const id = s.id as AgentEngineId;
         const name = s.display_name || engineLabel(id, t);
         const ready = readyEngineIds.includes(id);
-        const state = engineInstallState(s, ready);
+        const probing = probingEngineIds.has(s.id);
+        const state = engineInstallState(s, ready, probing);
         const isInstalling = installing === s.id;
+        const busyHere = busy === s.id || probing;
         const canInstall = !!s.install_command && state === "not-installed";
         // Without a known login command the row can only re-detect.
         const canLogin = state === "needs-login" && !!s.login_command;
+        // "Check" starts the first probe for an installed, never-probed agent;
+        // a settled non-ready state offers a re-detect instead.
+        const canDetect = state === "unchecked";
         const showRedetect =
           state === "needs-login" || state === "error" || loginPending === s.id;
+        const source = sourceLabel(s.source, t);
 
         return (
           <div
@@ -157,8 +183,10 @@ export default function AgentCliList({
                 {s.recommended && (
                   <span className={chipCls("accent")}>{t("settings.acpRecommended")}</span>
                 )}
+                {source && <span className={chipCls("muted")}>{source}</span>}
                 {state === "ready" && <span className={chipCls("ok")}>{t("settings.acpReady")}</span>}
                 {state === "checking" && <span className={chipCls("muted")}>{t("settings.acpChecking")}</span>}
+                {state === "unchecked" && <span className={chipCls("muted")}>{t("settings.acpUnchecked")}</span>}
                 {state === "needs-login" && <span className={chipCls("warn")}>{t("settings.acpNeedsLogin")}</span>}
                 {state === "not-installed" && <span className={chipCls("warn")}>{t("engines.notInstalled")}</span>}
                 {state === "disabled" && <span className={chipCls("muted")}>{t("settings.acpDisabled")}</span>}
@@ -219,6 +247,20 @@ export default function AgentCliList({
                   {t("settings.acpEnable")}
                 </button>
               )}
+              {canDetect && (
+                <button
+                  type="button"
+                  disabled={probing}
+                  onClick={() => {
+                    setBusy(s.id);
+                    void onRedetect(id).finally(() => setBusy(null));
+                  }}
+                  className={ghostCls}
+                  title={t("settings.acpDetectHint")}
+                >
+                  {t("settings.acpDetect")}
+                </button>
+              )}
               {canInstall && (
                 <button
                   type="button"
@@ -232,7 +274,7 @@ export default function AgentCliList({
               {canLogin && (
                 <button
                   type="button"
-                  disabled={busy === s.id}
+                  disabled={busyHere}
                   onClick={() => void login(s)}
                   className={actionCls}
                 >
@@ -242,7 +284,7 @@ export default function AgentCliList({
               {showRedetect && (
                 <button
                   type="button"
-                  disabled={busy === s.id}
+                  disabled={busyHere}
                   onClick={() => {
                     setBusy(s.id);
                     setLoginPending(null);

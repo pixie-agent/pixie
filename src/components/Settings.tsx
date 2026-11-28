@@ -189,7 +189,11 @@ const THEME_OPTIONS: { id: AppTheme; labelKey: string }[] = [
 ];
 
 interface SettingsProps {
-  /** Engines that are installed + ready; the Preferred Engine picker is limited to these. */
+  /** Engine ids selectable right now (installed + builtin); the Preferred
+   *  Engine picker lists these. */
+  installedEngineIds: AgentEngineId[];
+  /** Engines probed ready now or remembered from an earlier session — what the
+   *  agent rows trust (a cached-ready agent is not asked to log in again). */
   readyEngineIds: AgentEngineId[];
   /** Engine grid (null while loading) — drives the per-agent install/login rows. */
   engineStatuses: EngineStatus[] | null;
@@ -198,8 +202,10 @@ interface SettingsProps {
   /** Spawn the engine's login flow (opens a browser; fire-and-forget).
    *  Resolves null when started, else a message to show the user. */
   engineLogin: (engine: AgentEngineId) => Promise<string | null>;
-  /** Re-run the readiness probe for one engine. */
+  /** Run the readiness probe for one engine (serialized: one at a time). */
   probeEngineStatus: (engine: AgentEngineId) => Promise<void>;
+  /** Agents with a probe in flight right now. */
+  probingEngineIds: Set<string>;
   defaultEngine: AgentEngineId;
   onDefaultEngineChange: (engine: AgentEngineId) => void;
   theme: AppTheme;
@@ -230,11 +236,13 @@ interface SettingsProps {
 }
 
 export default function Settings({
+  installedEngineIds,
   readyEngineIds,
   engineStatuses,
   installEngine,
   engineLogin,
   probeEngineStatus,
+  probingEngineIds,
   defaultEngine,
   onDefaultEngineChange,
   theme,
@@ -343,14 +351,14 @@ export default function Settings({
               className="w-full text-sm rounded-xl px-3 py-2 bg-[var(--bg-primary)] border border-[var(--border-color)] text-[var(--text-primary)]"
             >
               {allEngines
-                // Ready engines, plus the stored preference itself when it is
-                // not usable right now — otherwise the select would display a
-                // different engine than the one actually saved.
-                .filter((e) => readyEngineIds.includes(e.id) || e.id === defaultEngine)
+                // Installed engines, plus the stored preference itself when
+                // it is not installed right now — otherwise the select would
+                // display a different engine than the one actually saved.
+                .filter((e) => installedEngineIds.includes(e.id) || e.id === defaultEngine)
                 .map((e) => (
                   <option key={e.id} value={e.id}>
                     {engineLabel(e.id, t)}
-                    {readyEngineIds.includes(e.id) ? "" : ` (${t("engines.notReady")})`}
+                    {installedEngineIds.includes(e.id) ? "" : ` (${t("engines.notInstalled")})`}
                   </option>
                 ))}
             </select>
@@ -813,7 +821,8 @@ export default function Settings({
             <p className="text-xs text-[var(--text-secondary)] mb-3">
               {t('settings.acpAgentsHint')}
             </p>
-            {/* Installed state + one-click install/login, Claude Code first */}
+            {/* Installed state + one-click install/login: the owner's agents
+                first, the bundled entries last; Claude Code keeps its badge */}
             <div className="mb-4">
               <h4 className="text-xs font-medium text-[var(--text-primary)] mb-1.5">
                 {t('settings.acpCliTitle')}
@@ -824,6 +833,7 @@ export default function Settings({
               <AgentCliList
                 statuses={engineStatuses}
                 readyEngineIds={readyEngineIds}
+                probingEngineIds={probingEngineIds}
                 agents={acpAgents}
                 onAgentsChanged={refreshAcp}
                 onInstall={installEngine}

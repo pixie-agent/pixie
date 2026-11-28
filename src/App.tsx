@@ -37,6 +37,7 @@ import type {
   SkillEntry,
   TaskRunRecord,
 } from "./types";
+import { canonicalEngineId, pickDefaultEngine, shouldAutoProbe } from "./types";
 import type { ApplicationChatTarget } from "./components/ApplicationChat";
 import { bootstrap, getConfig, getHistory, updateConfig, UI_SCALE_OPTIONS, type AppTheme, type UiScale } from "./lib/storage";
 
@@ -172,8 +173,10 @@ function AppShell() {
     generatingIds,
     engineStatuses,
     installReminder,
+    installedEngineIds,
     readyEngineIds,
     knownReadyEngines,
+    probingEngineIds,
     isProbeBackedOff,
     defaultEngine,
     setDefaultEngine,
@@ -251,13 +254,13 @@ function AppShell() {
   }, [displayMainView]);
 
   /** Engine a brand-new conversation starts on: the preferred engine when it
-   *  is usable right now, else the first ready one (same rule as the sidebar's
-   *  "new" button). The stored preference may name an engine whose CLI is gone
-   *  — a removed native id mapped onto its ACP agent, or an agent since
-   *  disabled — and a fresh chat must not silently open on a dead engine. */
-  const newConversationEngine: AgentEngineId = readyEngineIds.includes(defaultEngine)
-    ? defaultEngine
-    : (readyEngineIds[0] ?? defaultEngine);
+   *  is installed, else the first installed agent, else builtin (same rule as
+   *  the sidebar's "new" button). The stored preference may name an engine
+   *  whose CLI is gone — a removed native id mapped onto its ACP agent, or an
+   *  agent since disabled — and a fresh chat must not silently open on a dead
+   *  engine. Readiness is not the test: an installed agent is usable from the
+   *  first frame, login state shows as a note. */
+  const newConversationEngine: AgentEngineId = pickDefaultEngine(defaultEngine, installedEngineIds);
 
   // Stable sidebar callbacks: the sidebar's rows are memoized, but App
   // re-renders on every stream flush (useChat state lives here). Inline arrows
@@ -285,32 +288,32 @@ function AppShell() {
     [draftKey]
   );
 
-  // Probe any installed engine whose readiness is still unknown — on first load
-  // and whenever the engine list changes (so an agent enabled in Settings or a
-  // dropped/stale probe is retried instead of staying stuck on "unknown" and
-  // hidden from the pickers). The in-flight guard prevents concurrent duplicate
-  // pings; resolved engines (auth_state != unknown) are skipped, so there is no
-  // re-probe loop.
-  const probingEnginesRef = useRef<Set<string>>(new Set());
+  // Lazy readiness probe. A probe is a real prompt through the agent (usage,
+  // 2–15 s, a CLI process), so the app starts at most ONE on its own: the
+  // agent the active conversation runs on, and only while its readiness is
+  // unknown (see `shouldAutoProbe`). Agents remembered as ready are never
+  // re-pinged; recently failed ones back off; everything else is probed on
+  // request from Settings or proves itself when a real turn completes. The
+  // backend runs one probe per agent at a time, so a re-run after a dev
+  // remount joins the in-flight one instead of spawning a second process.
+  const autoProbedRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!engineStatuses) return;
-    for (const s of engineStatuses) {
-      if (!s.available) continue;
-      // Engines we already know are ready are skipped: re-probing on every
-      // launch costs a billable ping, and a transient failure would clear the
-      // persisted ready flag (`probeEngineStatus`) and drop the engine from the
-      // pickers until re-probed. `knownReadyEngines` is exactly that memory.
-      if (knownReadyEngines.includes(s.id)) continue;
-      // Recently-failed engines (non-auth) are left alone: re-probing a broken
-      // engine every launch just re-runs a billable, up-to-60s probe.
-      if (isProbeBackedOff(s.id)) continue;
-      if ((s.auth_state ?? "unknown") !== "unknown") continue;
-      if (probingEnginesRef.current.has(s.id)) continue;
-      probingEnginesRef.current.add(s.id);
-      void probeEngineStatus(s.id).finally(() => probingEnginesRef.current.delete(s.id));
-    }
-  }, [engineStatuses, probeEngineStatus, knownReadyEngines, isProbeBackedOff]);
+    const engine = activeConversation
+      ? (canonicalEngineId(activeConversation.engine) as AgentEngineId)
+      : null;
+    if (!engine) return;
+    if (probingEngineIds.has(engine)) return;
+    const status = engineStatuses.find((s) => s.id === engine);
+    const knownReady = knownReadyEngines.includes(engine);
+    // Never re-probe an agent this session already settled (ready, or not):
+    // a settled state only changes through an explicit re-detect or a turn.
+    if (autoProbedRef.current.has(engine)) return;
+    if (!shouldAutoProbe(status, knownReady, isProbeBackedOff(engine))) return;
+    autoProbedRef.current.add(engine);
+    void probeEngineStatus(engine);
+  }, [engineStatuses, activeConversation, probeEngineStatus, knownReadyEngines, isProbeBackedOff, probingEngineIds]);
 
   const isApplicationStudioSession =
     activeConversation?.mode === "application-studio" ||
@@ -737,7 +740,7 @@ ${entries}
         onSelect={handleSelectConversation}
         onNew={handleNewConversation}
         defaultEngine={defaultEngine}
-        readyEngineIds={readyEngineIds}
+        installedEngineIds={installedEngineIds}
         onDelete={deleteConversation}
         onRename={renameConversation}
         onOpenSettings={() => openMainView("settings")}
@@ -1003,6 +1006,7 @@ ${entries}
               }
               onEngineChange={handleEngineChange}
               readyEngineIds={readyEngineIds}
+              onRedetectEngine={probeEngineStatus}
               engineStatuses={engineStatuses}
               installReminder={installReminder}
               onInstallEngine={installEngine}
@@ -1082,7 +1086,7 @@ ${entries}
             onSkillsChanged={() => reloadSkills({ force: true })}
             onStartApplicationStudio={startApplicationStudio}
             defaultEngine={defaultEngine}
-            readyEngineIds={readyEngineIds}
+            installedEngineIds={installedEngineIds}
             engineModelConfigs={engineModelConfigs}
           />
           </Suspense>
@@ -1096,7 +1100,7 @@ ${entries}
             onSkillsChanged={() => reloadSkills({ force: true })}
             onStartApplicationStudio={startApplicationStudio}
             defaultEngine={defaultEngine}
-            readyEngineIds={readyEngineIds}
+            installedEngineIds={installedEngineIds}
             engineModelConfigs={engineModelConfigs}
             openApplicationId={applicationToOpen}
             onOpenedApplication={() => setApplicationToOpen(null)}
@@ -1108,7 +1112,9 @@ ${entries}
         {!mainViewLoading && displayMainView === "settings" && (
           <Suspense fallback={<LoadingPanel />}>
           <Settings
+            installedEngineIds={installedEngineIds}
             readyEngineIds={readyEngineIds}
+            probingEngineIds={probingEngineIds}
             engineStatuses={engineStatuses}
             installEngine={installEngine}
             engineLogin={engineLogin}
@@ -1152,7 +1158,7 @@ ${entries}
             previewTarget={previewTarget}
             applicationMode={isApplicationStudioSession}
             defaultEngine={defaultEngine}
-            readyEngineIds={readyEngineIds}
+            installedEngineIds={installedEngineIds}
             engineModelConfigs={engineModelConfigs}
             onApplicationInstalled={(id) => {
               setApplicationToOpen(id);
@@ -1185,7 +1191,7 @@ ${entries}
           <ApplicationChat
             target={appChatTarget}
             defaultEngine={defaultEngine}
-            readyEngineIds={readyEngineIds}
+            installedEngineIds={installedEngineIds}
           />
         </Suspense>
       )}

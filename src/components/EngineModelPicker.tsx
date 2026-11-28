@@ -6,8 +6,8 @@ import { engineLabel } from "../lib/i18nFormat";
 import { useTranslation } from "../hooks/useTranslation";
 
 export interface EngineModelPickerProps {
-  /** Engines that are installed + ready; the picker is limited to these. */
-  readyEngineIds: AgentEngineId[];
+  /** Engine ids selectable right now (installed + builtin); the picker lists these. */
+  installedEngineIds: AgentEngineId[];
   engineModelConfigs: EngineModelConfigs;
   engine: AgentEngineId;
   onEngineChange: (engine: AgentEngineId) => void;
@@ -20,13 +20,13 @@ export interface EngineModelPickerProps {
 
 /**
  * Inline engine + model picker for application run surfaces. Mirrors the
- * chat InputBar / NewAgentModal behavior: engine select limited to ready
- * engines, model dropdown (Auto / list / custom id) fetched via list_models
+ * chat InputBar behavior: engine select limited to installed
+ * engines (readiness is not a gate), model dropdown (Auto / list / custom id) fetched via list_models
  * with a stale-response guard and per-engine cache. The dropdown opens
  * upward because both call sites sit near the bottom of their panel.
  */
 export default function EngineModelPicker({
-  readyEngineIds,
+  installedEngineIds,
   engineModelConfigs,
   engine,
   onEngineChange,
@@ -159,7 +159,7 @@ export default function EngineModelPicker({
     return availableModels.find((m) => m.id === id)?.label ?? id;
   })();
 
-  const availableEngines = allEngines.filter((e) => readyEngineIds.includes(e.id));
+  const availableEngines = allEngines.filter((e) => installedEngineIds.includes(e.id));
 
   return (
     <div className={`flex items-center gap-1.5 ${className ?? ""}`}>

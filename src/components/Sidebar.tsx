@@ -3,6 +3,7 @@ import { useTranslation } from "../hooks/useTranslation";
 import { relativeTime as formatRelativeTime, engineLabel } from "../lib/i18nFormat";
 import type { ConversationEntry } from "../hooks/useChat";
 import type { Conversation, WorkspaceState, AgentEngineId, LoopTask } from "../types";
+import { pickDefaultEngine } from "../types";
 import { useDragRegion } from "../hooks/useDragRegion";
 import EngineBadge from "./EngineBadge";
 import WorkspaceFilterDropdown from "./WorkspaceFilterDropdown";
@@ -24,8 +25,9 @@ interface SidebarProps {
   isOpen: boolean;
   onClose: () => void;
   defaultEngine: AgentEngineId;
-  /** Engine ids that are installed + ready; the New Agent button falls back to these. */
-  readyEngineIds: AgentEngineId[];
+  /** Engine ids selectable right now (installed + builtin); the New Agent
+   *  button falls back to these when the preferred engine is not installed. */
+  installedEngineIds: AgentEngineId[];
   defaultWorkspacePath: string;
   /** Active loop tasks — used to group loop-iteration conversations in the sidebar. */
   loopTasks: LoopTask[];
@@ -378,7 +380,7 @@ export default function Sidebar({
   isOpen,
   onClose,
   defaultEngine,
-  readyEngineIds,
+  installedEngineIds,
   defaultWorkspacePath,
   loopTasks,
 }: SidebarProps) {
@@ -411,12 +413,10 @@ export default function Sidebar({
     };
   }, [wsFilterOpen]);
 
-  // The default engine may not be ready (e.g. the user logged it out since). The
-  // quick "New Agent" button must use a ready engine, otherwise it would create
-  // an unusable session.
-  const effectiveDefaultEngine: AgentEngineId = readyEngineIds.includes(defaultEngine)
-    ? defaultEngine
-    : (readyEngineIds[0] ?? defaultEngine);
+  // The default engine may be gone (CLI removed, agent disabled). The quick
+  // "New Agent" button must use an installed engine — preferred, else the
+  // first installed one — otherwise it would create an unusable session.
+  const effectiveDefaultEngine: AgentEngineId = pickDefaultEngine(defaultEngine, installedEngineIds);
 
   // Workspaces offered in the filter dropdown: known workspaces plus any
   // workspace that still has conversations (e.g. evicted from the recent list).

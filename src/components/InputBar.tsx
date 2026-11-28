@@ -7,7 +7,7 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import SkillsDropdown from "./SkillsDropdown";
 import WorkspaceDropdown from "./WorkspaceDropdown";
 import type { MessageUsage, SkillEntry, AgentEngineId, EngineModelConfigs, EngineStatus, ModelEntry, WorkspaceState } from "../types";
-import { notInstalledEngineIds } from "../types";
+import { enginePickerOptions, enginePickNote } from "../types";
 import { contextWindowFor } from "../lib/contextWindow";
 import { useAcpAgents } from "../hooks/useAcpAgents";
 import EngineInstallHint from "./EngineInstallHint";
@@ -52,15 +52,21 @@ interface InputBarProps {
   engineLocked: boolean;
   /** Called when the user switches the conversation to another engine. */
   onEngineChange: (engine: AgentEngineId) => void;
-  /** Engines that are installed + ready; the engine switcher is limited to these. */
+  /** Engines probed ready now or remembered from an earlier session — what
+   *  the install/login hints trust (a cached-ready agent is not asked to log
+   *  in again) and what tells the switcher's "needs login" note from a merely
+   *  not-yet-probed agent. Not a filter: the switcher lists installed agents. */
   readyEngineIds: AgentEngineId[];
-  /** Engine grid (null while loading). Present → the switcher also lists
-   *  enabled-but-not-installed agents and shows an install hint for them. */
+  /** Engine grid (null while loading). Present → the switcher lists every
+   *  installed agent (readiness as a note) plus the enabled-but-not-installed
+   *  ones, and shows an install hint for those. */
   engineStatuses?: EngineStatus[] | null;
   /** Engine id the "no agent CLI installed yet" reminder points at (or null). */
   installReminder?: string | null;
   /** One-click install of an engine's CLI. */
   onInstallEngine?: (engine: AgentEngineId) => Promise<{ success: boolean; output: string }>;
+  /** Re-run the readiness probe (after a login started from the hint row). */
+  onRedetectEngine?: (engine: AgentEngineId) => Promise<void>;
   /** Spawn an engine's login flow (opens a browser; fire-and-forget).
    *  Resolves null when started, else a message to show the user. */
   onLoginEngine?: (engine: AgentEngineId) => Promise<string | null>;
@@ -169,6 +175,7 @@ export default function InputBar({
   engineStatuses = null,
   installReminder = null,
   onInstallEngine,
+  onRedetectEngine,
   onLoginEngine,
   onOpenSettings,
   model,
@@ -198,7 +205,9 @@ export default function InputBar({
     scope: string;
   } | null>(null);
   const statusById = new Map<string, EngineStatus>((engineStatuses ?? []).map((s) => [s.id, s]));
-  const notInstalled = notInstalledEngineIds(allEngines, engineStatuses);
+  // The switcher's options: installed agents in registry order (readiness as
+  // a note, never a filter), then the not-installed ones.
+  const pickerOptions = enginePickerOptions(allEngines, engineStatuses, readyEngineIds, engine);
   const scope = conversationId ?? "draft";
   // A picked-but-not-installed agent stops being the hint target once its
   // install went through (the grid refresh flips `available`) or the user
@@ -206,16 +215,20 @@ export default function InputBar({
   const pending =
     pendingPick &&
     pendingPick.scope === scope &&
-    statusById.get(pendingPick.engine)?.available === false
+    (statusById.get(pendingPick.engine)?.available === false ||
+      statusById.get(pendingPick.engine)?.disabled === true)
       ? pendingPick.engine
       : null;
   const reminder =
     installReminder && !reminderDismissedSession && statusById.get(installReminder)?.available === false
       ? (installReminder as AgentEngineId)
       : null;
+  // The conversation's own agent is also the hint target when a probe (or a
+  // failed turn) said it is not logged in: the row then carries the Log in action.
+  const ownNote = engine ? enginePickNote(statusById.get(engine), readyEngineIds.includes(engine)) : null;
   const hintEngine: AgentEngineId | null = engine
     ? (pending ??
-      (statusById.get(engine)?.available === false ? engine : null) ??
+      (statusById.get(engine)?.available === false || ownNote === "needs-login" ? engine : null) ??
       reminder)
     : null;
   const hintStatus = hintEngine ? statusById.get(hintEngine) : undefined;
@@ -747,6 +760,7 @@ export default function InputBar({
             isReminder={hintEngine === installReminder}
             onInstall={onInstallEngine}
             onLogin={onLoginEngine}
+            onRedetect={onRedetectEngine}
             onOpenSettings={onOpenSettings}
             onDismiss={() => {
               setHintDismissed({ engine: hintEngine, scope });
@@ -848,13 +862,14 @@ export default function InputBar({
               <path d="M4 12v6c0 1.5 3.5 3 8 3s8-1.5 8-3v-6" />
             </svg>
           </button>
-          {engine && (readyEngineIds.length > 0 || notInstalled.size > 0) && (
+          {engine && (
             <select
               value={engine}
               onChange={(e) => {
                 const next = e.target.value as AgentEngineId;
-                if (notInstalled.has(next)) {
-                  // Not installed: surface the install hint instead of
+                const picked = pickerOptions.find((o) => o.id === next);
+                if (picked?.note === "not-installed" || picked?.note === "disabled") {
+                  // Not installed / switched off: surface the hint instead of
                   // switching the conversation to an unusable engine.
                   setPendingPick({ engine: next, scope });
                   setHintDismissed(null);
@@ -875,23 +890,18 @@ export default function InputBar({
                   : "hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
               }`}
             >
-              {allEngines
-                .filter(
-                  (e) =>
-                    readyEngineIds.includes(e.id) ||
-                    e.id === engine ||
-                    notInstalled.has(e.id),
-                )
-                .map((e) => (
-                  <option key={e.id} value={e.id}>
-                    {engineLabel(e.id, t)}
-                    {notInstalled.has(e.id)
-                      ? ` (${t("engines.notInstalled")})`
-                      : readyEngineIds.includes(e.id)
-                        ? ""
-                        : ` (${t("engines.notReady")})`}
-                  </option>
-                ))}
+              {pickerOptions.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {engineLabel(o.id, t)}
+                  {o.note === "not-installed"
+                    ? ` (${t("engines.notInstalled")})`
+                    : o.note === "needs-login"
+                      ? ` (${t("engines.needsLogin")})`
+                      : o.note === "disabled"
+                        ? ` (${t("settings.acpDisabled")})`
+                        : ""}
+                </option>
+              ))}
             </select>
           )}
           {engine && (

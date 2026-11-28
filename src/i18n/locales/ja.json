@@ -186,7 +186,8 @@
       "agentNetwork": "エージェントがモデルサービスへの接続を失いました。ネットワークを確認し、続行するにはメッセージを再送信してください。",
       "agentCrashed": "エージェントが予期せず停止しました。会話履歴は保持されています。続行するにはメッセージを再送信してください。",
       "agentStartup": "エージェントの起動に失敗しました。会話履歴は保持されています。もう一度メッセージを送信してお試しください。",
-      "agentNotInstalled": "{{name}} がインストールされていないため、エージェントを起動できませんでした。インストールしてからメッセージを再送信してください。"
+      "agentNotInstalled": "{{name}} がインストールされていないため、エージェントを起動できませんでした。インストールしてからメッセージを再送信してください。",
+      "agentNeedsLogin": "{{name}} がログインしていないため、続行できませんでした。ログインしてから再送信してください。"
     },
     "retry": "再試行",
     "errorOccurred": "エラーが発生しました",
@@ -283,6 +284,12 @@
     "acpLogin": "ログイン",
     "acpLoginPending": "ログインを開始しました。ブラウザまたはターミナルでログインを完了させ（{{command}}）、「再検出」をクリックしてください。",
     "acpRedetect": "再検出",
+    "acpUnchecked": "未検出",
+    "acpDetect": "検出",
+    "acpDetectHint": "ごく短いテストメッセージを1回送信し、このエージェントがインストール済みでログイン済みかを確認します。",
+    "acpSourceBuiltin": "内蔵",
+    "acpSourceCatalog": "カタログ",
+    "acpSourceCustom": "カスタム",
     "acpNoAgents": "エージェントがありません。下のカタログから有効化してください。",
     "appliesOnly": "{{name}} セッションにのみ適用されます。",
     "overrides_one": "{{count}} 件の変数",
@@ -744,7 +751,8 @@
   "engines": {
     "builtin": "組み込み",
     "notReady": "未準備",
-    "notInstalled": "未インストール"
+    "notInstalled": "未インストール",
+    "needsLogin": "要ログイン"
   },
   "companion": {
     "title": "ピクシー",

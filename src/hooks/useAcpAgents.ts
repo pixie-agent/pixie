@@ -5,7 +5,7 @@ import { setAcpAgentLabels } from "../lib/i18nFormat";
 
 /** App-wide "the ACP registry changed" signal. useChat listens for it to
  *  re-run check_engines_available, so a freshly enabled agent flows into
- *  engineStatuses → probe → readyEngineIds → pickers without a restart. */
+ *  engineStatuses → installedEngineIds → pickers without a restart. */
 export const ACP_AGENTS_CHANGED_EVENT = "pixie:acp-agents-changed";
 
 // Module-level singleton + subscriber set: every hook instance shares one
