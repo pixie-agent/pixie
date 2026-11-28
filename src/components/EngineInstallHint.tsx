@@ -84,10 +84,7 @@ export default function EngineInstallHint({
 
   return (
     <div className="mt-1 px-1 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
-      <span className="inline-flex items-center gap-1">
-        {isReminder && <span className="text-[var(--accent)]">{t("settings.acpRecommended")}: </span>}
-        {message}
-      </span>
+      <span className="inline-flex items-center gap-1">{message}</span>
       {canInstall && (
         <button
           type="button"
