@@ -16,6 +16,7 @@ The `README.md` documents product usage and high-level architecture, but is **st
 # Frontend (pnpm is the package manager; Node 18+, Rust stable)
 pnpm install
 pnpm tauri dev            # full app with hot reload (primary dev loop)
+PIXIE_DATA_DIR=/tmp/pixie-scratch pnpm tauri dev   # same, against a scratch app-data dir
 pnpm dev                  # Vite frontend only, no Tauri shell
 pnpm build                # tsc -b && vite build
 pnpm lint                 # ESLint (flat config, eslint.config.js)
@@ -74,7 +75,7 @@ Backend emits these events (frontend `useChat` routes each by `conversation_id`,
 
 ### Persistence (file-backed, not localStorage)
 
-`config.json` (settings + workspaces + per-engine model config) and `history.jsonl` (one conversation per line) live in the OS app-data dir, written by the `load_app_config` / `save_app_config` / `load_history` / `save_history` Tauri commands. `src/lib/storage.ts` is the frontend's single source of truth: an in-memory module singleton plus a **coalesced, serialized writer** (config debounced 300 ms, history 50 ms) that re-reads live state at flush time so two writers in the same tick never clobber each other. `localStorage` is used **only** for a one-shot migration on first launch.
+`config.json` (settings + workspaces + per-engine model config) and `history.jsonl` (one conversation per line) live in the OS app-data dir, written by the `load_app_config` / `save_app_config` / `load_history` / `save_history` Tauri commands. Setting `PIXIE_DATA_DIR` redirects that dir: a development build can run against a scratch profile without touching the installed app's files (which a running release copy may be writing at the same time). `src/lib/storage.ts` is the frontend's single source of truth: an in-memory module singleton plus a **coalesced, serialized writer** (config debounced 300 ms, history 50 ms) that re-reads live state at flush time so two writers in the same tick never clobber each other. `localStorage` is used **only** for a one-shot migration on first launch.
 
 Scheduled tasks and run history (`TaskRunRecord`) are persisted separately under the app-data dir.
 

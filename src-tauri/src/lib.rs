@@ -6753,7 +6753,26 @@ async fn list_models(engine: String) -> Result<Vec<serde_json::Value>, String> {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// `PIXIE_DATA_DIR` override for the app data directory, when set to a
+/// non-empty path. It exists so a development build can run against a scratch
+/// profile — `PIXIE_DATA_DIR=/tmp/pixie-scratch pnpm tauri dev` — without
+/// reading or writing the installed app's `config.json` / `history.jsonl`
+/// (which a running release copy may be writing at the same moment).
+fn data_dir_override() -> Option<PathBuf> {
+    std::env::var_os("PIXIE_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// App data directory (config.json, history.jsonl, the log, tasks). Everything
+/// the app persists goes through here.
 fn get_data_dir(_app: &AppHandle) -> Result<PathBuf, String> {
+    if let Some(dir) = data_dir_override() {
+        // An operator-provided path may not exist yet (a fresh scratch dir).
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to create PIXIE_DATA_DIR {}: {e}", dir.display()))?;
+        return Ok(dir);
+    }
     let dirs = directories::ProjectDirs::from("com", "pixie", "Pixie")
         .ok_or_else(|| "Failed to determine app data directory".to_string())?;
     Ok(dirs.data_dir().to_path_buf())
