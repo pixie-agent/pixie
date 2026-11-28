@@ -195,7 +195,6 @@
     "interruptSend": "今すぐ送信（現在を停止）",
     "compacted": "コンテキストを圧縮しました",
     "compacting": "コンテキストを圧縮中…",
-    "compactionFailed": "圧縮に失敗しました",
     "compactionSummary": "保持された内容"
   },
   "inputBar": {
@@ -221,10 +220,7 @@
     "goToSettings": "設定を開く",
     "contextTitle": "コンテキスト使用量",
     "contextWindow": "ウィンドウ",
-    "contextCompact": "コンテキストを圧縮",
-    "contextCompacting": "圧縮中…",
-    "contextNewSession": "新しいセッション",
-    "contextNoSession": "セッションがありません"
+    "contextNewSession": "新しいセッション"
   },
   "settings": {
     "title": "設定",
@@ -613,7 +609,6 @@
     "starting": "起動中…",
     "deny": "拒否",
     "allow": "許可",
-    "tokens": "トークン",
     "running": "実行中 {{count}}",
     "statusRunning": "実行中",
     "toolsCompleted_one": "✓ {{count}} ツール",
@@ -746,11 +741,7 @@
     "spawnFailed": "PTY の起動に失敗: {{error}}"
   },
   "engines": {
-    "claude": "Claude Code",
-    "cursor": "Cursor Agent",
-    "codebuddy": "CodeBuddy",
     "builtin": "組み込み",
-    "codex": "OpenAI Codex",
     "notReady": "未準備",
     "notInstalled": "未インストール"
   },

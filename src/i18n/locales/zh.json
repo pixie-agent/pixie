@@ -195,7 +195,6 @@
     "interruptSend": "立即发送（停止当前）",
     "compacted": "上下文已压缩",
     "compacting": "正在压缩上下文…",
-    "compactionFailed": "压缩失败",
     "compactionSummary": "保留了哪些内容"
   },
   "inputBar": {
@@ -221,10 +220,7 @@
     "goToSettings": "前往设置",
     "contextTitle": "上下文占用",
     "contextWindow": "窗口",
-    "contextCompact": "压缩上下文",
-    "contextCompacting": "压缩中…",
-    "contextNewSession": "重开会话",
-    "contextNoSession": "无活动会话"
+    "contextNewSession": "重开会话"
   },
   "settings": {
     "title": "设置",
@@ -613,7 +609,6 @@
     "starting": "启动中…",
     "deny": "拒绝",
     "allow": "允许",
-    "tokens": "个 token",
     "running": "运行中 {{count}}",
     "statusRunning": "运行中",
     "toolsCompleted_one": "✓ {{count}} 个工具",
@@ -746,11 +741,7 @@
     "spawnFailed": "PTY 启动失败：{{error}}"
   },
   "engines": {
-    "claude": "Claude Code",
-    "cursor": "Cursor Agent",
-    "codebuddy": "CodeBuddy",
     "builtin": "内置",
-    "codex": "OpenAI Codex",
     "notReady": "未就绪",
     "notInstalled": "未安装"
   },
