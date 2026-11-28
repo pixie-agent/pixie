@@ -997,6 +997,7 @@ ${entries}
               workspaces={recentWorkspaces}
               onSelectWorkspace={selectExistingWorkspace}
               engine={activeConversation?.engine}
+              conversationId={activeId}
               engineLocked={
                 !!activeConversation && activeConversation.messages.length > 0
               }

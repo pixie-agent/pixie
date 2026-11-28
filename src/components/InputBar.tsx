@@ -43,6 +43,9 @@ interface InputBarProps {
   onPickWorkspace: () => void;
   /** Engine of the active conversation. */
   engine?: AgentEngineId;
+  /** Active conversation. Scopes the install hint: a picker pick and a
+   *  dismissal apply to this conversation only (null → the unsaved draft). */
+  conversationId?: string | null;
   /** True once the conversation has messages — the engine can no longer be
    *  switched (each engine keeps its own session continuity; mixing engines
    *  mid-conversation breaks resume). */
@@ -159,6 +162,7 @@ export default function InputBar({
   onSelectWorkspace,
   onPickWorkspace,
   engine,
+  conversationId = null,
   engineLocked,
   onEngineChange,
   readyEngineIds,
@@ -183,14 +187,28 @@ export default function InputBar({
   // can see them; picking one does not switch the conversation but shows the
   // hint row. The conversation's own engine, if its CLI went missing, and the
   // "nothing installed yet" reminder (Claude Code) get the same row.
-  const [pendingInstall, setPendingInstall] = useState<AgentEngineId | null>(null);
-  const [hintDismissed, setHintDismissed] = useState<AgentEngineId | null>(null);
+  const [pendingPick, setPendingPick] = useState<{ engine: AgentEngineId; scope: string } | null>(
+    null,
+  );
+  // A dismissal belongs to the conversation it was made in: the same agent
+  // can be the hint on another conversation (its own engine went missing), and
+  // that row must still show there.
+  const [hintDismissed, setHintDismissed] = useState<{
+    engine: AgentEngineId;
+    scope: string;
+  } | null>(null);
   const statusById = new Map<string, EngineStatus>((engineStatuses ?? []).map((s) => [s.id, s]));
   const notInstalled = notInstalledEngineIds(allEngines, engineStatuses);
+  const scope = conversationId ?? "draft";
   // A picked-but-not-installed agent stops being the hint target once its
-  // install went through (the grid refresh flips `available`).
+  // install went through (the grid refresh flips `available`) or the user
+  // moves to another conversation (the pick was for the one it was made in).
   const pending =
-    pendingInstall && statusById.get(pendingInstall)?.available === false ? pendingInstall : null;
+    pendingPick &&
+    pendingPick.scope === scope &&
+    statusById.get(pendingPick.engine)?.available === false
+      ? pendingPick.engine
+      : null;
   const reminder =
     installReminder && !reminderDismissedSession && statusById.get(installReminder)?.available === false
       ? (installReminder as AgentEngineId)
@@ -201,7 +219,9 @@ export default function InputBar({
       reminder)
     : null;
   const hintStatus = hintEngine ? statusById.get(hintEngine) : undefined;
-  const showHint = hintEngine !== null && hintDismissed !== hintEngine;
+  const showHint =
+    hintEngine !== null &&
+    !(hintDismissed?.engine === hintEngine && hintDismissed.scope === scope);
   const numberLocale = appLocale(currentLanguage);
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [workspaceDropdownOpen, setWorkspaceDropdownOpen] = useState(false);
@@ -729,7 +749,7 @@ export default function InputBar({
             onLogin={onLoginEngine}
             onOpenSettings={onOpenSettings}
             onDismiss={() => {
-              setHintDismissed(hintEngine);
+              setHintDismissed({ engine: hintEngine, scope });
               if (hintEngine === installReminder) reminderDismissedSession = true;
             }}
           />
@@ -828,7 +848,7 @@ export default function InputBar({
               <path d="M4 12v6c0 1.5 3.5 3 8 3s8-1.5 8-3v-6" />
             </svg>
           </button>
-          {engine && readyEngineIds.length > 0 && (
+          {engine && (readyEngineIds.length > 0 || notInstalled.size > 0) && (
             <select
               value={engine}
               onChange={(e) => {
@@ -836,7 +856,7 @@ export default function InputBar({
                 if (notInstalled.has(next)) {
                   // Not installed: surface the install hint instead of
                   // switching the conversation to an unusable engine.
-                  setPendingInstall(next);
+                  setPendingPick({ engine: next, scope });
                   setHintDismissed(null);
                   return;
                 }

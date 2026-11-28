@@ -50,21 +50,27 @@ export async function refreshAcpAgents(): Promise<AcpAgentConfig[]> {
     });
   }
   const agents = await inFlight;
-  // Order-independent key-set comparison: a spurious event would make useChat
-  // re-run check_engines_available, resetting every engine's auth_state and
-  // re-triggering billable readiness probes.
-  const prevKeys = new Set((cachedAgents ?? []).map((a) => a.key));
-  const nextKeys = new Set(agents.map((a) => a.key));
+  // Order-independent signature comparison: a spurious event would make
+  // useChat re-run check_engines_available, resetting every engine's auth_state
+  // and re-triggering billable readiness probes. Every field that changes what
+  // the backend spawns, or how it is listed, counts — a launch command edited
+  // in Settings must refresh the statuses, or the row keeps the old CLI's state.
+  // (env entries are sorted: object key order from the backend is not meaningful).
+  const signature = (a: AcpAgentConfig) =>
+    JSON.stringify([
+      a.key,
+      a.label,
+      a.command,
+      a.args ?? null,
+      Object.entries(a.env ?? {}).sort(([x], [y]) => x.localeCompare(y)),
+      a.enabled !== false,
+    ]);
+  const prevSigs = new Set((cachedAgents ?? []).map(signature));
+  const nextSigs = new Set(agents.map(signature));
   const changed =
     cachedAgents === null ||
-    prevKeys.size !== nextKeys.size ||
-    [...nextKeys].some((k) => !prevKeys.has(k)) ||
-    // A Settings toggle flips enabled without changing the key set — treat that
-    // as a registry change too so statuses/pickers refresh (hidden vs shown).
-    agents.some((a) => {
-      const prev = (cachedAgents ?? []).find((p) => p.key === a.key);
-      return prev !== undefined && (prev.enabled !== false) !== (a.enabled !== false);
-    });
+    prevSigs.size !== nextSigs.size ||
+    [...nextSigs].some((s) => !prevSigs.has(s));
   cachedAgents = agents;
   for (const l of listeners) l(agents);
   if (changed) {
