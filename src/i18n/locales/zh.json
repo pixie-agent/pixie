@@ -217,6 +217,8 @@
     "appliesNextTurn": "下一轮生效",
     "engineLocked": "开始对话后不能切换引擎",
     "engineNotInstalled": "{{name}} 未安装",
+    "engineNotConfigured": "{{name}} 尚未配置 Anthropic API Key",
+    "engineConfigure": "去配置",
     "engineNeedsLogin": "{{name}} 已安装，但尚未登录",
     "noAgentInstalled": "尚未安装任何代理，推荐安装 {{name}}。",
     "goToSettings": "前往设置",
@@ -245,8 +247,8 @@
     "paperMint": "薄荷纸",
     "interfaceScale": "界面缩放",
     "interfaceScaleHint": "可用 Ctrl/Cmd + 加号、减号或 0 快速调整。",
-    "modelConfig": "内置引擎环境变量",
-    "modelConfigHint": "内置引擎的环境变量，可自由添加、编辑和删除。其他代理的环境变量请在下方「ACP 代理」中管理。",
+    "modelConfig": "Pixie 的环境变量（内置引擎）",
+    "modelConfigHint": "内置引擎 Pixie 的环境变量，可自由添加、编辑和删除。其他代理的环境变量请在下方「ACP 代理」中管理。",
     "acpAgents": "ACP 代理",
     "acpAgentsHint": "支持 Agent Client Protocol 的代理——一条启动配置即可接入所有兼容 CLI（Gemini CLI、Pi、OpenCode 及整个 ACP 注册表）。Key 和启动命令为必填。",
     "acpAddAgent": "添加代理",
@@ -747,9 +749,10 @@
     "spawnFailed": "PTY 启动失败：{{error}}"
   },
   "engines": {
-    "builtin": "内置",
+    "builtin": "Pixie",
     "notReady": "未就绪",
     "notInstalled": "未安装",
+    "notConfigured": "未配置",
     "needsLogin": "需要登录"
   },
   "companion": {
@@ -773,7 +776,7 @@
       "askTitle": "问答",
       "askPlaceholder": "现在什么进度了？",
       "askHint": "可以问我任何运行中或最近的活动。",
-      "brainOffline": "大脑离线 — 将返回本地摘要。请配置 builtin 引擎的 API Key。",
+      "brainOffline": "大脑离线 — 将返回本地摘要。请配置内置引擎 Pixie 的 API Key。",
       "attachPlaceholder": "想对这些文件做什么？",
       "proposalTitle": "可以帮你做：",
       "proposalDo": "直接做",
@@ -806,7 +809,7 @@
       "dndActive": "已开启 — 取消",
       "brainModel": "大脑模型",
       "brainModelPlaceholder": "claude-haiku-4-5-20251001",
-      "brainModelHint": "使用 builtin 引擎的 API Key。小快模型即可 — 小精灵只做摘要。",
+      "brainModelHint": "使用内置引擎 Pixie 的 API Key。小快模型即可 — 小精灵只做摘要。",
       "osNotifications": "同时发系统通知",
       "osNotificationsHint": "小精灵的气泡是主通道，始终开启。系统通知是可选备份，适合离开屏幕时使用。"
     }

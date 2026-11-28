@@ -217,6 +217,8 @@
     "appliesNextTurn": "次のターンで適用",
     "engineLocked": "会話を開始するとエンジンは変更できません",
     "engineNotInstalled": "{{name}} は未インストールです",
+    "engineNotConfigured": "{{name}} には Anthropic API キーがまだ設定されていません",
+    "engineConfigure": "設定する",
     "engineNeedsLogin": "{{name}} はインストール済みですがログインしていません",
     "noAgentInstalled": "エージェントがまだインストールされていません。{{name}} をおすすめします。",
     "goToSettings": "設定を開く",
@@ -245,8 +247,8 @@
     "paperMint": "ペーパーミント",
     "interfaceScale": "インターフェイス倍率",
     "interfaceScaleHint": "Ctrl/Cmd + プラス、マイナス、0 で素早く調整できます。",
-    "modelConfig": "組み込みエンジンの環境変数",
-    "modelConfigHint": "組み込みエンジンの環境変数。自由に追加・編集・削除できます。他のエージェントの環境変数は下の「ACP エージェント」で管理します。",
+    "modelConfig": "Pixie（組み込みエンジン）の環境変数",
+    "modelConfigHint": "組み込みエンジン Pixie の環境変数。自由に追加・編集・削除できます。他のエージェントの環境変数は下の「ACP エージェント」で管理します。",
     "acpAgents": "ACP エージェント",
     "acpAgentsHint": "Agent Client Protocol 対応エージェント — 1 つの起動設定で互換 CLI（Gemini CLI、Pi、OpenCode、ACP レジストリ全体）を接続できます。キーとコマンドは必須です。",
     "acpAddAgent": "エージェントを追加",
@@ -747,9 +749,10 @@
     "spawnFailed": "PTY の起動に失敗: {{error}}"
   },
   "engines": {
-    "builtin": "組み込み",
+    "builtin": "Pixie",
     "notReady": "未準備",
     "notInstalled": "未インストール",
+    "notConfigured": "未設定",
     "needsLogin": "要ログイン"
   },
   "companion": {
@@ -773,7 +776,7 @@
       "askTitle": "質問",
       "askPlaceholder": "進捗は？",
       "askHint": "実行中・最近のアクティビティについて質問できます。",
-      "brainOffline": "ブレインオフライン — ローカル要約を返します。builtin エンジンの API キーを設定してください。",
+      "brainOffline": "ブレインオフライン — ローカル要約を返します。組み込みエンジン Pixie の API キーを設定してください。",
       "attachPlaceholder": "このファイルに何をしますか？",
       "proposalTitle": "お手伝いできます：",
       "proposalDo": "実行",
@@ -806,7 +809,7 @@
       "dndActive": "有効 — キャンセル",
       "brainModel": "ブレインモデル",
       "brainModelPlaceholder": "claude-haiku-4-5-20251001",
-      "brainModelHint": "builtin エンジンの API キーを使用します。ペットは要約のみなので小さい高速モデルが最適です。",
+      "brainModelHint": "組み込みエンジン Pixie の API キーを使用します。ペットは要約のみなので小さい高速モデルが最適です。",
       "osNotifications": "システム通知も送る",
       "osNotificationsHint": "ピクシーのバブルがメインで常時オン。システム通知は離席時用のオプションです。"
     }

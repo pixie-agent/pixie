@@ -1438,7 +1438,7 @@ async fn send_message(
                         "agent-error",
                         ResponseError {
                             conversation_id: conv_id.clone(),
-                            error: "No ANTHROPIC_API_KEY configured for builtin engine".to_string(),
+                            error: engine::builtin::NO_API_KEY_ERROR.to_string(),
                         },
                     );
                     return;
@@ -5276,7 +5276,7 @@ async fn run_application_action(
     let run_result: Result<String, String> = if engine_id == "builtin" {
         let api_key = engine::builtin::get_api_key();
         if api_key.is_empty() {
-            Err("No ANTHROPIC_API_KEY configured for builtin engine".to_string())
+            Err(engine::builtin::NO_API_KEY_ERROR.to_string())
         } else {
             let base_url = engine::builtin::get_base_url();
             let mut session = BuiltinSession::new_readonly(
@@ -7538,7 +7538,7 @@ async fn run_builtin_task_headless(
 
     let api_key = engine::builtin::get_api_key();
     if api_key.is_empty() {
-        let error = "No ANTHROPIC_API_KEY configured for builtin engine".to_string();
+        let error = engine::builtin::NO_API_KEY_ERROR.to_string();
         let _ = app
             .notification()
             .builder()
@@ -7647,7 +7647,7 @@ async fn run_builtin_task_headless(
                 .notification()
                 .builder()
                 .title(&title)
-                .body("Error: builtin engine returned an error event")
+                .body("Error: Pixie (built-in engine) returned an error event")
                 .show();
             record_task_run(
                 &app,
@@ -9013,7 +9013,7 @@ async fn run_builtin_loop_iteration(
 ) -> LoopIterationOutcome {
     let api_key = engine::builtin::get_api_key();
     if api_key.is_empty() {
-        let error = "No ANTHROPIC_API_KEY configured for builtin engine".to_string();
+        let error = engine::builtin::NO_API_KEY_ERROR.to_string();
         let _ = app.emit(
             "agent-error",
             ResponseError {

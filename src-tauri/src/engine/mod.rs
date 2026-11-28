@@ -602,7 +602,9 @@ pub async fn probe_engine(id: &str) -> EngineStatus {
 pub async fn login(id: &str) -> Result<()> {
     match normalize_engine_id(id)? {
         "builtin" => {
-            anyhow::bail!("builtin engine needs no login — set ANTHROPIC_API_KEY in Settings")
+            anyhow::bail!(
+                "Pixie (the built-in engine) needs no login — set ANTHROPIC_API_KEY in Settings"
+            )
         }
         other => acp::spawn_login(other).await,
     }
@@ -918,7 +920,14 @@ mod tests {
     #[test]
     fn display_name_prefers_the_registry_label() {
         assert_eq!(engine_display_name("acp/gemini"), "Gemini");
-        assert_eq!(engine_display_name("builtin"), "Builtin");
+        assert_eq!(engine_display_name("builtin"), "Pixie");
         assert_eq!(engine_display_name("nonsense"), "Unknown");
+    }
+
+    #[tokio::test]
+    async fn builtin_login_error_names_pixie() {
+        let err = login("builtin").await.unwrap_err().to_string();
+        assert!(err.contains("Pixie"), "{err}");
+        assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
     }
 }

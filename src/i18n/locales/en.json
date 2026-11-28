@@ -217,6 +217,8 @@
     "appliesNextTurn": "applies next turn",
     "engineLocked": "Engine can't be changed once the conversation has started",
     "engineNotInstalled": "{{name}} is not installed",
+    "engineNotConfigured": "{{name}} has no Anthropic API key configured yet",
+    "engineConfigure": "Configure",
     "engineNeedsLogin": "{{name}} is installed but not logged in",
     "noAgentInstalled": "No agent is installed yet. {{name}} is recommended.",
     "goToSettings": "Open Settings",
@@ -245,8 +247,8 @@
     "paperMint": "Paper Mint",
     "interfaceScale": "Interface Scale",
     "interfaceScaleHint": "Use Ctrl/Cmd + plus, minus, or 0 to adjust quickly.",
-    "modelConfig": "Builtin Engine Environment",
-    "modelConfigHint": "Environment variables for the built-in engine — add, edit and remove freely. Every other agent's environment is managed in ACP Agents below.",
+    "modelConfig": "Pixie (built-in engine) environment variables",
+    "modelConfigHint": "Environment variables for Pixie, the built-in engine — add, edit and remove freely. Every other agent's environment is managed in ACP Agents below.",
     "acpAgents": "ACP Agents",
     "acpAgentsHint": "Agents speaking the Agent Client Protocol — one launch config covers every compatible CLI (Gemini CLI, Pi, OpenCode, and the whole ACP registry). Key + command are required.",
     "acpAddAgent": "Add agent",
@@ -747,9 +749,10 @@
     "spawnFailed": "Failed to spawn PTY: {{error}}"
   },
   "engines": {
-    "builtin": "Built-in",
+    "builtin": "Pixie",
     "notReady": "not ready",
     "notInstalled": "not installed",
+    "notConfigured": "not configured",
     "needsLogin": "not logged in"
   },
   "companion": {
@@ -773,7 +776,7 @@
       "askTitle": "Ask",
       "askPlaceholder": "What's the progress?",
       "askHint": "Ask me about any running or recent activity.",
-      "brainOffline": "Brain offline — answers will be a local digest. Configure the builtin engine API key.",
+      "brainOffline": "Brain offline — answers will be a local digest. Configure the API key for Pixie, the built-in engine.",
       "attachPlaceholder": "What should I do with these files?",
       "proposalTitle": "I can do this for you:",
       "proposalDo": "Run it",
@@ -806,7 +809,7 @@
       "dndActive": "Active — cancel",
       "brainModel": "Brain model",
       "brainModelPlaceholder": "claude-haiku-4-5-20251001",
-      "brainModelHint": "Uses the builtin engine's API key. Small fast models work best — the pet only summarizes.",
+      "brainModelHint": "Uses the API key of Pixie, the built-in engine. Small fast models work best — the pet only summarizes.",
       "osNotifications": "Also send system notifications",
       "osNotificationsHint": "The pet's bubble is the main channel — always on. System (OS) notifications are an optional backup for when you're away from the screen."
     }

@@ -140,6 +140,9 @@ function AppShell() {
   // Which full-page view the main column shows. The sidebar buttons switch
   // this; New Agent / selecting a conversation returns to "chat".
   const [mainView, setMainView] = useState<MainView>("chat");
+  /** Settings opened for this engine's environment block — where the composer's
+   *  "Pixie is not configured" row lands. null = plain Settings. */
+  const [settingsFocusEngine, setSettingsFocusEngine] = useState<AgentEngineId | null>(null);
   const [displayMainView, setDisplayMainView] = useState<MainView>("chat");
   const [mainViewLoading, setMainViewLoading] = useState(false);
   const mainViewLoadTokenRef = useRef(0);
@@ -275,7 +278,10 @@ function AppShell() {
     createConversation(opts?.workspaceId, opts?.engine ?? newConversationEngine, opts?.model);
   }, [createConversation, newConversationEngine]);
 
-  const openMainView = useCallback((view: MainView) => setMainView(view), []);
+  const openMainView = useCallback((view: MainView, focusEngine: AgentEngineId | null = null) => {
+    setSettingsFocusEngine(focusEngine);
+    setMainView(view);
+  }, []);
   const closeSidebar = useCallback(() => setSidebarOpen(false), []);
 
   // Per-conversation composer draft. Keyed by the active conversation id so each
@@ -539,7 +545,7 @@ function AppShell() {
   // conversations (persisted as `default_engine`): there is no separate
   // "preferred engine" setting any more. Existing conversations keep the agent
   // they are bound to; a new one starts on this choice when it is installed,
-  // else on the first installed agent, else Built-in (`pickDefaultEngine`).
+  // else on the first installed agent, else Pixie (`pickDefaultEngine`).
   const handleEngineChange = useCallback((engine: AgentEngineId) => {
     setDefaultEngine(engine);
     if (activeConversation) setConversationEngine(activeConversation.id, engine);
@@ -1018,6 +1024,7 @@ ${entries}
               onInstallEngine={installEngine}
               onLoginEngine={engineLogin}
               onOpenSettings={() => openMainView("settings")}
+              onConfigureEngine={(engine) => openMainView("settings", engine)}
               model={activeConversation?.model}
               onModelChange={handleModelChange}
               engineModelConfigs={engineModelConfigs}
@@ -1144,6 +1151,7 @@ ${entries}
             backfillStatus={backfillStatus}
             shortcuts={shortcuts}
             onShortcutsChange={setShortcuts}
+            focusEngine={settingsFocusEngine}
           />
           </Suspense>
         )}

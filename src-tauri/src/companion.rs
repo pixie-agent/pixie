@@ -1403,7 +1403,7 @@ fn local_fallback_answer(activities: &[ActivityRecord], now: i64) -> String {
         .filter(|r| r.status == ActivityStatus::WaitingPermission)
         .count();
     format!(
-        "(brain offline — no API key configured for the builtin engine)\n\n{}",
+        "(brain offline — no Anthropic API key configured for Pixie, the built-in engine)\n\n{}",
         build_digest(activities, now)
     )
     .replace(

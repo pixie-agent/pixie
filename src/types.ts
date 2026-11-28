@@ -187,9 +187,10 @@ export interface ModelEntry {
   label: string;
 }
 
-/** Engines compiled into the app (not registry-driven): only `builtin`. */
+/** Engines compiled into the app (not registry-driven): only `builtin`, shown
+ *  to the user as "Pixie" (id unchanged — it is in persisted data). */
 export const AGENT_ENGINES: { id: AgentEngineId; label: string }[] = [
-  { id: "builtin", label: "Builtin" },
+  { id: "builtin", label: "Pixie" },
 ];
 
 /** An ACP registry entry — mirrors the Rust `AcpAgentConfig` (snake_case wire
@@ -313,10 +314,13 @@ export function isCliEngine(id: string): boolean {
   return isAcpEngineId(id);
 }
 
-/** Cheap-check state of an engine's CLI, as the install/login hints render it. */
+/** Cheap-check state of an engine's CLI, as the install/login hints render it.
+ *  `unconfigured` is the in-process engine alone: nothing to install, it only
+ *  lacks its API key — so it is never "not installed". */
 export type EngineInstallState =
   | "disabled"
   | "not-installed"
+  | "unconfigured"
   | "checking"
   | "unchecked"
   | "ready"
@@ -337,7 +341,11 @@ export function engineInstallState(
 ): EngineInstallState {
   if (!status) return "checking";
   if (status.disabled) return "disabled";
-  if (!status.available) return "not-installed";
+  if (!status.available) {
+    // Pixie is compiled in: unavailable means "no API key configured", a
+    // different state from a CLI that is not on this machine.
+    return canonicalEngineId(status.id) === "builtin" ? "unconfigured" : "not-installed";
+  }
   switch (status.auth_state ?? "unknown") {
     case "ready":
       return "ready";
@@ -352,8 +360,9 @@ export function engineInstallState(
   }
 }
 
-/** Note the engine picker appends to an agent it lists. `null` = plain. */
-export type EnginePickNote = "not-installed" | "needs-login" | "disabled" | null;
+/** Note the engine picker appends to an agent it lists. `null` = plain.
+ *  `needs-config` is Pixie without its API key (still selectable). */
+export type EnginePickNote = "not-installed" | "needs-config" | "needs-login" | "disabled" | null;
 
 /** What to mark an installed-or-listed agent with in the picker. An installed
  *  agent is always selectable — readiness is shown, never a gate. Pure. */
@@ -363,7 +372,9 @@ export function enginePickNote(
 ): EnginePickNote {
   if (!status) return null;
   if (status.disabled) return "disabled";
-  if (!status.available) return "not-installed";
+  if (!status.available) {
+    return canonicalEngineId(status.id) === "builtin" ? "needs-config" : "not-installed";
+  }
   if (status.auth_state === "not_authenticated" && !knownReady) return "needs-login";
   return null;
 }

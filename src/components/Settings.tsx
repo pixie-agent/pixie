@@ -9,6 +9,7 @@ import type {
   AcpAgentConfig,
   AcpCatalogEntry,
 } from "../types";
+import { engineInstallState } from "../types";
 import { useAcpAgents } from "../hooks/useAcpAgents";
 import AgentCliList from "./AgentCliList";
 import { engineLabel } from "../lib/i18nFormat";
@@ -228,6 +229,9 @@ interface SettingsProps {
   shortcuts: ShortcutsConfig;
   /** Replace the shortcuts config (persisted via config.json). */
   onShortcutsChange: (next: ShortcutsConfig) => void;
+  /** Open with this engine's environment block expanded and scrolled into
+   *  view — where the composer's "Pixie is not configured" row lands. */
+  focusEngine?: AgentEngineId | null;
 }
 
 export default function Settings({
@@ -257,13 +261,26 @@ export default function Settings({
   backfillStatus,
   shortcuts,
   onShortcutsChange,
+  focusEngine = null,
 }: SettingsProps) {
   const { t } = useTranslation();
   const handleDragRegion = useDragRegion();
   const { acpAgents, refresh: refreshAcp } = useAcpAgents();
   const [expandedEngines, setExpandedEngines] = useState<Partial<Record<AgentEngineId, boolean>>>({
-    builtin: false,
+    builtin: focusEngine === "builtin",
   });
+  // The environment block a "Configure" action pointed at: expanded above,
+  // scrolled into view once mounted (the page opens at its top otherwise).
+  const focusBlockRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (focusEngine === "builtin") focusBlockRef.current?.scrollIntoView({ block: "nearest" });
+  }, [focusEngine]);
+  // Pixie's state for its block header: "not configured" until an API key is
+  // set (the same classification as the composer hint), "ready" after that.
+  // Read from the grid, never cached.
+  const builtinStatus = engineStatuses?.find((s) => s.id === "builtin");
+  const builtinUnconfigured =
+    engineInstallState(builtinStatus, readyEngineIds.includes("builtin")) === "unconfigured";
   // Draft state for a not-yet-committed custom env var per engine (key typed
   // locally so partial keys don't create junk config entries).
   const [customDrafts, setCustomDrafts] = useState<
@@ -494,8 +511,9 @@ export default function Settings({
             </p>
           </section>
 
-          {/* Builtin engine env (the one non-ACP engine). CLI engines' env
-              lives in each ACP agent's launch config below. */}
+          {/* Pixie (the `builtin` engine, compiled in) — its environment is
+              where the API key goes. CLI engines' env lives in each ACP
+              agent's launch config below. */}
           <section className="xl:col-span-2">
             <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-2">
               {t('settings.modelConfig')}
@@ -520,6 +538,7 @@ export default function Settings({
                 return (
                   <div
                     key={id}
+                    ref={focusEngine === "builtin" ? focusBlockRef : undefined}
                     className="bg-[var(--bg-primary)] rounded-xl border border-[var(--border-color)] overflow-hidden"
                   >
                     <button
@@ -533,6 +552,15 @@ export default function Settings({
                         <span className="text-sm font-medium text-[var(--text-primary)]">
                           {name}
                         </span>
+                        {builtinUnconfigured ? (
+                          <span className="ml-2 text-[10px] px-2 py-0.5 rounded-lg bg-amber-500/15 text-amber-300">
+                            {t("engines.notConfigured")}
+                          </span>
+                        ) : builtinStatus?.available ? (
+                          <span className="ml-2 text-[10px] px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-300">
+                            {t("settings.acpReady")}
+                          </span>
+                        ) : null}
                         {!expanded && filledCount > 0 && (
                           <span className="ml-2 text-[10px] text-[var(--text-secondary)]">
                             {t('settings.overrides', { count: filledCount })}

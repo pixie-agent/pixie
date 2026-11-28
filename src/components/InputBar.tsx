@@ -73,6 +73,9 @@ interface InputBarProps {
   onLoginEngine?: (engine: AgentEngineId) => Promise<string | null>;
   /** Open the Settings page (install/login also lives there). */
   onOpenSettings?: () => void;
+  /** Open Settings with an engine's environment block expanded — the action
+   *  for Pixie when it has no API key yet. */
+  onConfigureEngine?: (engine: AgentEngineId) => void;
   /** Current model override for the active conversation. */
   model?: string;
   /** Called when the user picks a different model. */
@@ -179,6 +182,7 @@ export default function InputBar({
   onRedetectEngine,
   onLoginEngine,
   onOpenSettings,
+  onConfigureEngine,
   model,
   onModelChange,
   engineModelConfigs,
@@ -191,10 +195,11 @@ export default function InputBar({
   const { t, currentLanguage } = useTranslation();
   const { engines: allEngines } = useAcpAgents();
   // --- Agent install hint (contextual, non-blocking) ----------------------
-  // The picker lists Built-in and the installed agents only; "not installed"
-  // lives here as a hint row (with the install action) for the conversation's
-  // own agent when its CLI went missing, and in the "nothing installed yet"
-  // reminder (Claude Code).
+  // The picker lists Pixie (built in, always selectable) and the installed
+  // agents only; "not installed" lives here as a hint row (with the install
+  // action) for the conversation's own agent when its CLI went missing, and
+  // in the "nothing installed yet" reminder (Claude Code). Pixie without an
+  // API key is "not configured": the row carries a Configure action instead.
   // A dismissal belongs to the conversation it was made in: the same agent
   // can be the hint on another conversation (its own engine went missing),
   // and that row must still show there.
@@ -750,6 +755,7 @@ export default function InputBar({
             onLogin={onLoginEngine}
             onRedetect={onRedetectEngine}
             onOpenSettings={onOpenSettings}
+            onConfigure={onConfigureEngine ? () => onConfigureEngine(hintEngine) : undefined}
             onDismiss={() => {
               setHintDismissed({ engine: hintEngine, scope });
               if (hintEngine === installReminder) reminderDismissedSession = true;
@@ -877,7 +883,9 @@ export default function InputBar({
                   {engineLabel(o.id, t)}
                   {o.note === "not-installed"
                     ? ` (${t("engines.notInstalled")})`
-                    : o.note === "needs-login"
+                    : o.note === "needs-config"
+                      ? ` (${t("engines.notConfigured")})`
+                      : o.note === "needs-login"
                       ? ` (${t("engines.needsLogin")})`
                       : o.note === "disabled"
                         ? ` (${t("settings.acpDisabled")})`

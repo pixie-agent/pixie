@@ -6,12 +6,14 @@ import { test } from "node:test";
 import { tidyAgentName } from "../../src/lib/agentName.ts";
 import {
   acpEngineId,
+  engineInstallState,
   enginePickerOptions,
   pickDefaultEngine,
   type EngineStatus,
 } from "../../src/types.ts";
 
-const BUILTIN = { id: "builtin" as const, label: "Builtin" };
+/** The in-process engine: id `builtin`, shown to the user as "Pixie". */
+const BUILTIN = { id: "builtin" as const, label: "Pixie" };
 
 function status(
   key: string,
@@ -20,6 +22,44 @@ function status(
 ): EngineStatus {
   return { id: acpEngineId(key), display_name: key, available, ...extra };
 }
+
+/** The status row the backend sends for Pixie (`EngineStatus::basic`). */
+function pixie(available: boolean): EngineStatus {
+  return { id: "builtin", display_name: "Pixie", available, version: "builtin" };
+}
+
+test("Pixie without an API key is 'not configured', never 'not installed'", () => {
+  assert.equal(engineInstallState(pixie(false), false), "unconfigured");
+  assert.equal(engineInstallState(pixie(false), true), "unconfigured");
+  // With a key it is a plain engine: no install state at all.
+  assert.notEqual(engineInstallState(pixie(true), true), "not-installed");
+  assert.equal(engineInstallState(pixie(true), true), "ready");
+  // An agent whose CLI is missing keeps the installed/not-installed wording.
+  assert.equal(engineInstallState(status("codex", false), false), "not-installed");
+  assert.equal(engineInstallState(status("codex", false), true), "not-installed");
+});
+
+test("the picker offers Pixie with a 'not configured' note and no install wording", () => {
+  const engines = [BUILTIN, { id: acpEngineId("claude"), label: "Claude Code" }];
+  const noKey = enginePickerOptions(engines, [pixie(false), status("claude", false)], [], undefined);
+  assert.deepEqual(noKey.map((o) => [o.id, o.note]), [["builtin", "needs-config"]]);
+  assert.ok(!("not-installed" === noKey[0].note));
+  // With a key: plain Pixie.
+  const withKey = enginePickerOptions(engines, [pixie(true), status("claude", false)], [], undefined);
+  assert.deepEqual(withKey.map((o) => [o.id, o.note]), [["builtin", null]]);
+  // An ACP agent with available=false is still "not installed" — the one
+  // listed as the conversation's own agent.
+  const own = enginePickerOptions(
+    engines,
+    [pixie(false), status("claude", false)],
+    [],
+    acpEngineId("claude"),
+  );
+  assert.deepEqual(own.map((o) => [o.id, o.note]), [
+    ["builtin", "needs-config"],
+    ["acp/claude", "not-installed"],
+  ]);
+});
 
 test("tidyAgentName strips transport suffixes", () => {
   assert.equal(tidyAgentName("pi ACP"), "pi");
@@ -42,7 +82,7 @@ test("tidyAgentName leaves plain product names alone", () => {
   assert.equal(tidyAgentName(""), "");
 });
 
-test("the picker lists Built-in and the installed agents only", () => {
+test("the picker lists Pixie and the installed agents only", () => {
   const engines = [
     BUILTIN,
     { id: acpEngineId("kiro"), label: "Kiro CLI" },
@@ -95,19 +135,19 @@ test("the conversation's own missing agent stays listed as the current option", 
   ]);
 });
 
-test("with nothing installed the picker is Built-in alone", () => {
+test("with nothing installed the picker is Pixie alone", () => {
   const engines = [BUILTIN, { id: acpEngineId("claude"), label: "Claude Code" }];
   const options = enginePickerOptions(engines, [status("claude", false)], [], undefined);
   assert.deepEqual(options.map((o) => o.id), ["builtin"]);
 });
 
-test("pickDefaultEngine: stored default, else first installed agent, else Built-in", () => {
+test("pickDefaultEngine: stored default, else first installed agent, else Pixie", () => {
   const selectable = ["builtin", acpEngineId("claude"), acpEngineId("kiro")] as const;
   assert.equal(pickDefaultEngine(acpEngineId("kiro"), selectable), "acp/kiro");
   // Stored default not installed right now → the first installed agent.
   assert.equal(pickDefaultEngine(acpEngineId("codex"), selectable), "acp/claude");
-  // Nothing installed → Built-in, whatever was stored.
+  // Nothing installed → Pixie, whatever was stored.
   assert.equal(pickDefaultEngine(acpEngineId("claude"), ["builtin"]), "builtin");
-  // Picking Built-in in the composer is remembered like any other choice.
+  // Picking Pixie in the composer is remembered like any other choice.
   assert.equal(pickDefaultEngine("builtin", selectable), "builtin");
 });

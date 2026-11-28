@@ -19,6 +19,9 @@ export interface EngineInstallHintProps {
   /** Re-run the readiness probe — the "done" step after a login started here. */
   onRedetect?: (engine: AgentEngineId) => Promise<void>;
   onOpenSettings: () => void;
+  /** Pixie without an API key: open Settings with its environment block
+   *  expanded — the one action of the "not configured" row. */
+  onConfigure?: () => void;
   onDismiss: () => void;
 }
 
@@ -40,6 +43,7 @@ export default function EngineInstallHint({
   onLogin,
   onRedetect,
   onOpenSettings,
+  onConfigure,
   onDismiss,
 }: EngineInstallHintProps) {
   const { t } = useTranslation();
@@ -65,6 +69,8 @@ export default function EngineInstallHint({
   const state = engineInstallState(status, readyEngineIds.includes(engine));
   const canInstall = state === "not-installed" && !!status?.install_command;
   const canLogin = state === "needs-login" && !!status?.login_command;
+  // Pixie is compiled in: nothing to install, only an API key to configure.
+  const needsConfig = state === "unconfigured";
 
   const install = async () => {
     if (!canInstall) return;
@@ -95,11 +101,22 @@ export default function EngineInstallHint({
     ? t("inputBar.noAgentInstalled", { name })
     : state === "needs-login"
       ? t("inputBar.engineNeedsLogin", { name })
-      : t("inputBar.engineNotInstalled", { name });
+      : needsConfig
+        ? t("inputBar.engineNotConfigured", { name })
+        : t("inputBar.engineNotInstalled", { name });
 
   return (
     <div className="mt-1 px-1 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
       <span className="inline-flex items-center gap-1">{message}</span>
+      {needsConfig && (
+        <button
+          type="button"
+          onClick={onConfigure ?? onOpenSettings}
+          className="px-2 py-0.5 rounded-md bg-[var(--accent)] text-white"
+        >
+          {t("inputBar.engineConfigure")}
+        </button>
+      )}
       {canInstall && (
         <button
           type="button"
@@ -130,13 +147,17 @@ export default function EngineInstallHint({
           {redetecting ? t("settings.acpChecking") : t("settings.acpRedetect")}
         </button>
       )}
-      <button
-        type="button"
-        onClick={onOpenSettings}
-        className="px-2 py-0.5 rounded-md border border-[var(--border-color)] hover:text-[var(--text-primary)]"
-      >
-        {t("inputBar.goToSettings")}
-      </button>
+      {/* Not configured: the row's one action is Configure, so the plain
+          Settings link is not repeated next to it. */}
+      {!needsConfig && (
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          className="px-2 py-0.5 rounded-md border border-[var(--border-color)] hover:text-[var(--text-primary)]"
+        >
+          {t("inputBar.goToSettings")}
+        </button>
+      )}
       {error && (
         <span
           className="text-red-300 max-w-[420px] truncate"
