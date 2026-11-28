@@ -128,14 +128,18 @@ pub struct EngineStatus {
     /// runs it detached where it can).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_command: Option<String>,
-    /// Claude Code — the recommended agent: listed first and the one the
-    /// "nothing installed yet" reminder points to.
+    /// Claude Code — the recommended agent: badged in Settings and the one
+    /// the "nothing installed yet" reminder points to (not a list position).
     #[serde(default)]
     pub recommended: bool,
     /// The owner switched this agent off in Settings. Distinct from "not
     /// installed": never triggers an install reminder.
     #[serde(default)]
     pub disabled: bool,
+    /// Where the registry entry came from (`builtin` / `catalog` / `custom`),
+    /// for the Settings rows. Absent for the in-process `builtin` engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl EngineStatus {
@@ -164,6 +168,7 @@ impl EngineStatus {
             login_command: None,
             recommended: false,
             disabled: false,
+            source: None,
         }
     }
 }
@@ -375,8 +380,10 @@ pub async fn check_engine(id: &str) -> EngineStatus {
 
 /// The engine grid: the in-process builtin engine, then every enabled or
 /// disabled registry agent (Settings lists disabled ones so the owner can
-/// re-enable them). Claude Code first — the grid's order is what Settings
-/// renders; decided by id so the ordering holds on a fallback status too.
+/// re-enable them), in registry order — the owner's own agents first, the
+/// bundled entries last (see `acp::registry_agents`). The grid's order is
+/// what Settings renders; it is decided without regard to probe results so
+/// it never shifts under the user while probes settle.
 pub async fn check_all_engines() -> Vec<EngineStatus> {
     let mut out = Vec::with_capacity(ENGINE_IDS.len() + 4);
     for id in ENGINE_IDS {
@@ -385,7 +392,6 @@ pub async fn check_all_engines() -> Vec<EngineStatus> {
     for agent in acp::registry_agents() {
         out.push(check_engine(&acp::acp_engine_id(&agent.key)).await);
     }
-    acp::sort_recommended_first(&mut out, |s| acp::is_recommended_engine_id(&s.id));
     out
 }
 
@@ -424,7 +430,7 @@ impl ProbeOutcome {
     /// captured stderr) into `NotAuthenticated` / `RegionBlocked` / `Error`,
     /// keeping a summarized text (HTML noise collapsed — see
     /// `summarize_probe_error`).
-    fn from_message(msg: &str) -> Self {
+    pub(crate) fn from_message(msg: &str) -> Self {
         let cleaned = shared::strip_ansi_and_controls(msg);
         let trimmed = cleaned.trim();
         Self {
@@ -446,7 +452,7 @@ impl ProbeOutcome {
 /// Region-block errors (403 + Cloudflare HTML, or OpenAI's explicit
 /// `unsupported_country_region_territory`) are checked FIRST and separately:
 /// they also contain "403"/"forbidden", but the fix is a proxy, not a re-login.
-fn classify_probe_error(message: &str) -> AuthState {
+pub(crate) fn classify_probe_error(message: &str) -> AuthState {
     let lower = message.to_lowercase();
 
     // Geo/network rejection — checked before the auth list so a 403 block page

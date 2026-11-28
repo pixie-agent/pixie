@@ -70,7 +70,21 @@ pub struct AcpAgentConfig {
     /// availability, not this flag, tracks "is the binary installed").
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// Where the entry came from — `builtin` (shipped by Pixie), `catalog`
+    /// (enabled from the ACP catalog) or `custom` (hand-added in Settings).
+    /// Presentation metadata only: every source is launched the same way.
+    /// Absent on entries persisted before the field existed; [`agent_source`]
+    /// then derives it from the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
+
+/// `source` value for the entries Pixie ships.
+pub const SOURCE_BUILTIN: &str = "builtin";
+/// `source` value for an agent enabled from the ACP catalog.
+pub const SOURCE_CATALOG: &str = "catalog";
+/// `source` value for an agent added by hand in Settings.
+pub const SOURCE_CUSTOM: &str = "custom";
 
 fn default_probe_message() -> String {
     "ping".to_string()
@@ -90,6 +104,11 @@ fn default_enabled() -> bool {
 /// before the native engines were removed store `claude` etc. as the engine
 /// id, and `engine::legacy_engine_acp_key` resolves those onto `acp/<key>`
 /// here. Keep the keys in sync with that function.
+///
+/// They are ordinary ACP agents — nothing but a launch config — and are
+/// listed **after** the agents the owner added (see [`registry_agents`]), so
+/// the picker reads as "builtin, your agents, the bundled defaults" rather
+/// than as a set of special built-in engines.
 pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
     vec![
         AcpAgentConfig {
@@ -103,6 +122,7 @@ pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
             env: HashMap::new(),
             probe_message: "ping".into(),
             enabled: true,
+            source: Some(SOURCE_BUILTIN.into()),
         },
         AcpAgentConfig {
             key: "codex".into(),
@@ -112,6 +132,7 @@ pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
             env: HashMap::new(),
             probe_message: "ping".into(),
             enabled: true,
+            source: Some(SOURCE_BUILTIN.into()),
         },
         AcpAgentConfig {
             key: "codebuddy".into(),
@@ -125,6 +146,7 @@ pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
             env: HashMap::new(),
             probe_message: "ping".into(),
             enabled: true,
+            source: Some(SOURCE_BUILTIN.into()),
         },
         AcpAgentConfig {
             key: "cursor".into(),
@@ -134,6 +156,7 @@ pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
             env: HashMap::new(),
             probe_message: "ping".into(),
             enabled: true,
+            source: Some(SOURCE_BUILTIN.into()),
         },
         AcpAgentConfig {
             key: "gemini".into(),
@@ -143,8 +166,17 @@ pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
             env: HashMap::new(),
             probe_message: "ping".into(),
             enabled: true,
+            source: Some(SOURCE_BUILTIN.into()),
         },
     ]
+}
+
+/// Is this the key of one of the entries Pixie ships ([`builtin_acp_agents`])?
+/// True for the key, wherever the entry is stored: an owner who edits the
+/// bundled Claude Code entry in Settings gets a copy in their own list that is
+/// still the bundled agent.
+pub fn is_builtin_key(key: &str) -> bool {
+    builtin_acp_agents().iter().any(|a| a.key == key)
 }
 
 // ---------------------------------------------------------------------------
@@ -2392,10 +2424,11 @@ pub fn load_registry(user_entries: Vec<AcpAgentConfig>) {
     let mut reg = registry().lock().expect("acp registry poisoned");
     let mut merged: Vec<AcpAgentConfig> = Vec::new();
     for mut user in user_entries {
+        // A key that is blank after trimming is as unusable as a missing one.
+        user.key = user.key.trim().to_string();
         if user.key.is_empty() || user.command.is_empty() {
             continue;
         }
-        user.key = user.key.trim().to_string();
         if user.label.is_empty() {
             user.label = user.key.clone();
         }
@@ -2414,12 +2447,82 @@ pub fn load_registry(user_entries: Vec<AcpAgentConfig>) {
     *reg = merged;
 }
 
-/// All configured agents (for check_all_engines / engine enumeration), the
-/// recommended one (Claude Code) first.
+/// All configured agents (for check_all_engines / engine enumeration), in
+/// presentation order: the agents the owner added (catalog / custom) in
+/// registry order first, then the bundled entries ([`builtin_acp_agents`]).
+/// The in-process `builtin` engine is not an agent; its callers list it
+/// first themselves.
+///
+/// The order is what every picker and the Settings rows render. Being
+/// recommended (Claude Code) is a badge in Settings and the target of the
+/// "nothing installed yet" reminder — it no longer moves an entry to the
+/// front, so the owner's own agents are what they see first.
 pub fn registry_agents() -> Vec<AcpAgentConfig> {
     let mut agents = registry().lock().expect("acp registry poisoned").clone();
-    sort_recommended_first(&mut agents, |a| is_recommended_key(&a.key));
+    sort_user_added_first(&mut agents, |a| &a.key);
     agents
+}
+
+/// Bundled entries last, in their shipped order; everything else keeps its
+/// relative order (stable). Decided by key so a copy of a bundled entry stored
+/// in the owner's list (an edited env, say) sorts with the bundled ones.
+pub fn sort_user_added_first<T>(items: &mut [T], key: impl Fn(&T) -> &str) {
+    let shipped = builtin_acp_agents();
+    items.sort_by_key(|item| {
+        let k = key(item);
+        // Non-bundled keys share one rank, so the stable sort keeps their order.
+        let rank = shipped
+            .iter()
+            .position(|a| a.key == k)
+            .unwrap_or(usize::MAX);
+        (rank != usize::MAX, rank)
+    });
+}
+
+/// Where an entry came from, for display: one of the `SOURCE_*` values. An
+/// entry without a stored source is the bundled agent when its key is one of
+/// the bundled keys, otherwise custom.
+pub fn agent_source(agent: &AcpAgentConfig) -> &'static str {
+    inferred_source(&agent.key, agent.source.as_deref(), false)
+}
+
+/// The source to give an entry that has none: its stored value when present,
+/// `builtin` for a bundled key, `catalog` when `in_catalog` says the key is
+/// an id of the current catalog, else `custom`.
+pub fn inferred_source(key: &str, stored: Option<&str>, in_catalog: bool) -> &'static str {
+    if let Some(s) = stored {
+        return match s {
+            SOURCE_BUILTIN => SOURCE_BUILTIN,
+            SOURCE_CATALOG => SOURCE_CATALOG,
+            _ => SOURCE_CUSTOM,
+        };
+    }
+    if is_builtin_key(key) {
+        SOURCE_BUILTIN
+    } else if in_catalog {
+        SOURCE_CATALOG
+    } else {
+        SOURCE_CUSTOM
+    }
+}
+
+/// Startup backfill: entries persisted before `source` existed and whose key
+/// is an id of the current catalog are marked `catalog` (a non-bundled key is
+/// never guessed to be bundled). Returns whether anything changed; the
+/// caller persists the reclassified entries.
+pub fn backfill_catalog_sources(catalog: &[AcpCatalogEntry]) -> bool {
+    let mut reg = registry().lock().expect("acp registry poisoned");
+    let mut changed = false;
+    for agent in reg.iter_mut() {
+        if agent.source.is_some() || is_builtin_key(&agent.key) {
+            continue;
+        }
+        if catalog.iter().any(|e| e.id == agent.key) {
+            agent.source = Some(SOURCE_CATALOG.into());
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Look up one agent by full engine id ("acp/gemini").
@@ -2494,6 +2597,7 @@ pub fn catalog_auto_enable_entries(
             env: HashMap::new(),
             probe_message: "ping".into(),
             enabled: true,
+            source: Some(SOURCE_CATALOG.into()),
         });
     }
     additions
@@ -2592,15 +2696,12 @@ pub fn login_command_for(key: &str) -> Option<&'static str> {
     }
 }
 
-/// Claude Code is the recommended agent: listed first, badged, and the one
-/// the "nothing installed yet" reminder points to.
+/// Claude Code is the recommended agent: badged in Settings, and the one the
+/// "nothing installed yet" reminder points to. It is not moved to the front
+/// of the picker (see [`registry_agents`]); only the catalog listing, where
+/// the owner is choosing what to install, puts it first.
 pub fn is_recommended_key(key: &str) -> bool {
     native_cli_key(key) == Some("claude")
-}
-
-/// [`is_recommended_key`] for a full engine id (`acp/claude`).
-pub fn is_recommended_engine_id(engine_id: &str) -> bool {
-    acp_key_of(engine_id).is_some_and(is_recommended_key)
 }
 
 /// Recommended entries first; everything else keeps its relative order
@@ -2716,6 +2817,7 @@ pub async fn check_available(config: &AcpAgentConfig) -> EngineStatus {
         status.install_command = install_command_for(&config.key).map(str::to_string);
         status.login_command = login_command_for(&config.key).map(str::to_string);
         status.recommended = is_recommended_key(&config.key);
+        status.source = Some(agent_source(config).to_string());
         status
     };
     if !config.enabled {
@@ -2764,11 +2866,21 @@ pub async fn check_available(config: &AcpAgentConfig) -> EngineStatus {
     ))
 }
 
-/// Whole-probe deadline. Every await inside the probe is a pipe read with no
-/// intrinsic timeout; an agent that accepts `initialize` but never answers
-/// `session/new` (pi-acp vs an old `pi` release, historically) would hang the
-/// probe forever and leak the child.
-pub const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Budget for `initialize` + `session/new`. A healthy agent finishes in
+/// 1–3 s; an npx-distributed one can take ~10 s to start cold. Anything still
+/// handshaking after this is treated as hung rather than kept waiting.
+pub const PROBE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Budget for the ping turn itself, once a session is open. Logged-in agents
+/// answer in 1–15 s; an agent that accepted the session but never completes
+/// the turn (codex-acp, kiro-cli on this machine) is cut off here.
+pub const PROBE_TURN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Whole-probe deadline: the two phase budgets plus slack for the spawn and
+/// teardown. The hard stop — an agent that accepts `initialize` but never
+/// answers `session/new` would otherwise hang the probe forever and leak the
+/// child.
+pub const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(50);
 
 /// Spawn the agent, run initialize + session/new + a tiny prompt, and classify
 /// the outcome. Real readiness probe for the ACP path.
@@ -2831,6 +2943,29 @@ fn kill_probe_process_group(probe_pid: &StdMutex<Option<u32>>) {
 #[cfg(not(unix))]
 fn kill_probe_process_group(_probe_pid: &StdMutex<Option<u32>>) {}
 
+/// A phase budget ran out: SIGKILL the probe's process group (npx/npm
+/// wrappers orphan the real agent on a plain SIGTERM) and reap the child.
+async fn abort_hung_probe(session: &mut AcpSession, probe_pid: &StdMutex<Option<u32>>, key: &str) {
+    log::warn!("[probe] acp/{key}: phase timed out, killing its process group");
+    kill_probe_process_group(probe_pid);
+    session.kill().await;
+}
+
+/// A timed-out probe always settles as `Error` — never `Unknown` — so a row
+/// cannot stay on "checking" once the budget is spent. Shared by the two
+/// phase timeouts; `phase` names where the time went.
+fn probe_timeout(phase: &str, budget: Duration) -> ProbeOutcome {
+    ProbeOutcome {
+        state: AuthState::Error,
+        error: Some(format!(
+            "probe timed out after {}s in the {} (agent did not answer)",
+            budget.as_secs(),
+            phase
+        )),
+        raw_output: None,
+    }
+}
+
 async fn probe_agent_inner(
     config: AcpAgentConfig,
     cwd: Option<&str>,
@@ -2852,14 +2987,27 @@ async fn probe_agent_inner(
             };
         }
     };
-    if let Err(e) = session.ensure_session(cwd, None, &[]).await {
+    // Phase 1 — the handshake (initialize + session/new) under its own, short
+    // budget, so a hung handshake costs seconds, not the whole probe window.
+    let setup = match tokio::time::timeout(
+        PROBE_HANDSHAKE_TIMEOUT,
+        session.ensure_session(cwd, None, &[]),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            abort_hung_probe(&mut session, &probe_pid, &config.key).await;
+            return probe_timeout("ACP handshake", PROBE_HANDSHAKE_TIMEOUT);
+        }
+    };
+    if let Err(e) = setup {
         let diagnosis = session.stderr_tail();
         session.kill().await;
-        return ProbeOutcome {
-            state: AuthState::NotAuthenticated,
-            error: Some(format!("session setup failed: {e}. {diagnosis}")),
-            raw_output: None,
-        };
+        // Most CLIs refuse session/new when signed out ("please run `login`"),
+        // which classifies as NotAuthenticated; a setup failure for any other
+        // reason is an Error, not a request to log in again.
+        return ProbeOutcome::from_message(&format!("session setup failed: {e}. {diagnosis}"));
     }
     let prompt_id = match session.send_message(&config.probe_message, &[]).await {
         Ok(id) => id,
@@ -2872,13 +3020,29 @@ async fn probe_agent_inner(
             };
         }
     };
+    // Phase 2 — the ping turn, under its own budget.
     let ctx = session.turn_ctx();
-    let outcome = read_acp_turn(&ctx, prompt_id, |_| {}, || false, || {}).await;
+    let outcome = match tokio::time::timeout(
+        PROBE_TURN_TIMEOUT,
+        read_acp_turn(&ctx, prompt_id, |_| {}, || false, || {}),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            ctx.cancel_pending_permissions().await;
+            abort_hung_probe(&mut session, &probe_pid, &config.key).await;
+            return probe_timeout("ping turn", PROBE_TURN_TIMEOUT);
+        }
+    };
     ctx.cancel_pending_permissions().await;
     session.kill().await;
 
     match outcome {
         TurnOutcome::Done(_) => ProbeOutcome::ready(),
+        // A session that opened but whose turn failed with an auth-shaped
+        // message is "installed, not logged in" — the same reading the
+        // frontend gives this state.
         TurnOutcome::Errored(msg) => ProbeOutcome::from_message(&msg),
         TurnOutcome::Stopped { .. } => ProbeOutcome::ready(),
         TurnOutcome::Crashed { reason, .. } => ProbeOutcome {
@@ -3269,6 +3433,18 @@ mod tests {
                 env: HashMap::new(),
                 probe_message: "ping".into(),
                 enabled: true,
+                source: None,
+            },
+            // An edited copy of a bundled entry, stored ahead of its siblings.
+            AcpAgentConfig {
+                key: "gemini".into(),
+                label: "Gemini CLI".into(),
+                command: "gemini".into(),
+                args: vec!["--experimental-acp".into()],
+                env: HashMap::new(),
+                probe_message: "ping".into(),
+                enabled: true,
+                source: Some(SOURCE_BUILTIN.into()),
             },
             AcpAgentConfig {
                 key: "myagent".into(),
@@ -3278,6 +3454,7 @@ mod tests {
                 env: HashMap::new(),
                 probe_message: "ping".into(),
                 enabled: true,
+                source: None,
             },
         ]);
         let agents = registry_agents();
@@ -3286,6 +3463,14 @@ mod tests {
             .any(|a| a.key == "myagent" && a.label == "myagent"));
         // builtin gemini is always re-added
         assert!(agents.iter().any(|a| a.key == "gemini"));
+        // The owner's agent is listed first; the bundled entries — including
+        // the recommended Claude Code — follow in their shipped order.
+        let keys: Vec<&str> = agents.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(keys[0], "myagent");
+        assert_eq!(
+            keys[1..],
+            ["claude", "codex", "codebuddy", "cursor", "gemini"]
+        );
         // normalize resolves registry ids
         assert!(normalize_engine_id("acp/myagent").is_ok());
         assert!(normalize_engine_id("acp/nonexistent").is_err());
@@ -3330,6 +3515,7 @@ mod tests {
             env: HashMap::new(),
             probe_message: "ping".into(),
             enabled,
+            source: None,
         }
     }
 
@@ -3351,7 +3537,7 @@ mod tests {
     fn row(id: &str, available: bool, install: bool) -> super::EngineStatus {
         let mut s = super::EngineStatus::basic(id, id, available, None, None, None);
         s.install_command = install.then(|| format!("install {id}"));
-        s.recommended = is_recommended_engine_id(id);
+        s.recommended = acp_key_of(id).is_some_and(is_recommended_key);
         s
     }
 
@@ -3490,11 +3676,64 @@ mod tests {
 
     #[test]
     fn recommended_is_claude_code() {
-        assert!(is_recommended_engine_id("acp/claude"));
-        assert!(is_recommended_engine_id("acp/claude-acp"));
-        assert!(!is_recommended_engine_id("acp/codex"));
-        assert!(!is_recommended_engine_id("acp/gemini"));
-        assert!(!is_recommended_engine_id("builtin"));
+        assert!(is_recommended_key("claude"));
+        assert!(is_recommended_key("claude-acp"));
+        assert!(!is_recommended_key("codex"));
+        assert!(!is_recommended_key("gemini"));
+    }
+
+    #[test]
+    fn user_added_agents_sort_before_the_bundled_ones() {
+        // Bundled copies stored out of order still land in shipped order.
+        let mut keys = vec!["gemini", "claude", "kiro", "pi-acp", "codebuddy"];
+        sort_user_added_first(&mut keys, |k| k);
+        // Registry order is kept within each group; a bundled key sorts last
+        // wherever it was stored.
+        assert_eq!(
+            keys,
+            vec!["kiro", "pi-acp", "claude", "codebuddy", "gemini"]
+        );
+        let mut custom_only = vec!["kiro", "pi-acp"];
+        sort_user_added_first(&mut custom_only, |k| k);
+        assert_eq!(custom_only, vec!["kiro", "pi-acp"]);
+    }
+
+    #[test]
+    fn agent_source_derives_from_the_key_when_not_recorded() {
+        // Recorded values win.
+        assert_eq!(
+            inferred_source("pi-acp", Some(SOURCE_CUSTOM), true),
+            SOURCE_CUSTOM
+        );
+        // Not recorded: the bundled keys are bundled.
+        assert_eq!(inferred_source("claude", None, false), SOURCE_BUILTIN);
+        assert_eq!(inferred_source("pi-acp", None, true), SOURCE_CATALOG);
+        assert_eq!(inferred_source("kiro", None, false), SOURCE_CUSTOM);
+        // A catalog id never makes a bundled key "catalog".
+        assert_eq!(inferred_source("claude-acp", None, true), SOURCE_CATALOG);
+        // agent_source on a real entry.
+        let mut e = agent("pi-acp", "npx", true);
+        assert_eq!(agent_source(&e), SOURCE_CUSTOM);
+        e.source = Some(SOURCE_CATALOG.into());
+        assert_eq!(agent_source(&e), SOURCE_CATALOG);
+    }
+
+    #[test]
+    fn catalog_auto_enable_records_the_catalog_source() {
+        let catalog = vec![catalog_entry("opencode", "opencode", true)];
+        let additions =
+            catalog_auto_enable_entries(&catalog, &[], &["opencode".to_string()].into());
+        assert_eq!(additions[0].source.as_deref(), Some(SOURCE_CATALOG));
+    }
+
+    #[test]
+    fn a_timed_out_probe_settles_as_an_error() {
+        let outcome = probe_timeout("ping turn", PROBE_TURN_TIMEOUT);
+        assert_eq!(outcome.state, AuthState::Error);
+        let msg = outcome.error.unwrap();
+        assert!(msg.contains("20s") && msg.contains("ping turn"), "{msg}");
+        // The phase budgets fit inside the whole-probe deadline.
+        assert!(PROBE_HANDSHAKE_TIMEOUT + PROBE_TURN_TIMEOUT < PROBE_TOTAL_TIMEOUT);
     }
 
     #[test]
@@ -3606,6 +3845,7 @@ mod tests {
                 env: HashMap::new(),
                 probe_message: "ping".into(),
                 enabled: true,
+                source: None,
             }
         }
 

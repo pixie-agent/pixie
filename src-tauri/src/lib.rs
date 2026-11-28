@@ -270,6 +270,9 @@ pub struct EngineStatusResponse {
     /// Switched off by the owner in Settings (not "not installed").
     #[serde(default)]
     pub disabled: bool,
+    /// `builtin` / `catalog` / `custom` — where the registry entry came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl From<EngineStatus> for EngineStatusResponse {
@@ -288,6 +291,7 @@ impl From<EngineStatus> for EngineStatusResponse {
             login_command: s.login_command,
             recommended: s.recommended,
             disabled: s.disabled,
+            source: s.source,
         }
     }
 }
@@ -1015,6 +1019,50 @@ fn usage_is_empty(u: &engine::UsageInfo) -> bool {
 }
 
 fn emit_agent_events(app: &AppHandle, conversation_id: &str, events: &[NormalizedEvent]) {
+    emit_agent_events_for(app, conversation_id, events, None);
+}
+
+/// `agent-error` for a failed ACP turn, with the agent's identity attached
+/// when the failure means something the user can act on. `reason` is
+/// `"not_authenticated"` when the agent's own message is auth-shaped (the
+/// same best-effort classifier the readiness probe uses), so the frontend says
+/// "not logged in" and offers the login action instead of a generic crash.
+/// Pure: the message and the agent's guidance decide everything.
+fn turn_error_payload(
+    conversation_id: &str,
+    message: &str,
+    agent: Option<&engine::acp::AcpAgentConfig>,
+) -> AcpStartError {
+    let login = engine::classify_probe_error(message) == engine::AuthState::NotAuthenticated;
+    match agent {
+        Some(config) if login => AcpStartError {
+            conversation_id: conversation_id.to_string(),
+            error: message.to_string(),
+            reason: Some(NOT_AUTHENTICATED),
+            agent: Some(config.label.clone()),
+            install_command: None,
+            login_command: engine::acp::login_command_for(&config.key).map(str::to_string),
+        },
+        _ => AcpStartError {
+            conversation_id: conversation_id.to_string(),
+            error: message.to_string(),
+            reason: None,
+            agent: None,
+            install_command: None,
+            login_command: None,
+        },
+    }
+}
+
+/// [`emit_agent_events`] for a turn run by `agent` (None for the builtin
+/// engine and headless paths): its error events carry what the frontend needs
+/// to tell a login problem from a crash.
+fn emit_agent_events_for(
+    app: &AppHandle,
+    conversation_id: &str,
+    events: &[NormalizedEvent],
+    agent: Option<&engine::acp::AcpAgentConfig>,
+) {
     for evt in events {
         if let Some(text) = evt.streaming_text() {
             let event_type = evt
@@ -1253,12 +1301,11 @@ fn emit_agent_events(app: &AppHandle, conversation_id: &str, events: &[Normalize
         }
 
         if let NormalizedEvent::Error { message } = evt {
+            // Same wire shape as every other `agent-error` payload (the extra
+            // keys are skipped when absent).
             let _ = app.emit(
                 "agent-error",
-                ResponseError {
-                    conversation_id: conversation_id.to_string(),
-                    error: message.clone(),
-                },
+                turn_error_payload(conversation_id, message, agent),
             );
         }
 
@@ -1672,6 +1719,8 @@ async fn send_message(
             let engines_after = conversation_engines.clone();
             let conv_id_after = conv_id.clone();
             let engine_for_stream = engine_id_owned.clone();
+            // Identifies the agent on a failed turn (login guidance).
+            let agent_for_stream = engine::acp::agent_by_engine_id(&engine_for_stream);
 
             // Clear any "stopped" marker left over from a PRIOR turn.
             {
@@ -1709,7 +1758,12 @@ async fn send_message(
                                 });
                             }
                         }
-                        emit_agent_events(&app_inner, &conv_inner, events);
+                        emit_agent_events_for(
+                            &app_inner,
+                            &conv_inner,
+                            events,
+                            agent_for_stream.as_ref(),
+                        );
                     },
                     move || {
                         stopped_for_read
@@ -6623,19 +6677,35 @@ async fn auto_enable_installed_acp_agents(
             return Ok(engine::acp::registry_agents());
         }
     };
+    // Entries enabled from the catalog before `source` was recorded get it
+    // now (pure registry edit below; persisted together with the additions).
+    let reclassified = engine::acp::backfill_catalog_sources(&catalog);
     let additions = engine::acp::auto_enable_installed(&catalog).await;
-    if additions.is_empty() {
+    if additions.is_empty() && !reclassified {
         return Ok(engine::acp::registry_agents());
     }
     log::info!(
-        "[acp] startup auto-enable: enabling {} installed agent(s)",
-        additions.len()
+        "[acp] startup auto-enable: enabling {} installed agent(s){}",
+        additions.len(),
+        if reclassified {
+            ", recording the catalog source of existing entries"
+        } else {
+            ""
+        }
     );
     let mut agents = load_app_config(app.clone())
         .await?
         .and_then(|c| c.acp_agents)
         .and_then(|v| serde_json::from_value::<Vec<engine::acp::AcpAgentConfig>>(v).ok())
         .unwrap_or_default();
+    if reclassified {
+        // Mirror what the registry just decided onto the persisted entries.
+        for agent in agents.iter_mut() {
+            if agent.source.is_none() {
+                agent.source = engine::acp::agent_by_key(&agent.key).and_then(|a| a.source);
+            }
+        }
+    }
     for add in &additions {
         if !agents.iter().any(|a| a.key == add.key) {
             agents.push(add.clone());
@@ -6674,6 +6744,7 @@ async fn enable_acp_catalog_agent(
         env: env.unwrap_or_default(),
         probe_message: "ping".to_string(),
         enabled: true,
+        source: Some(engine::acp::SOURCE_CATALOG.into()),
     });
     save_acp_agents(agents, app).await
 }
@@ -6714,9 +6785,54 @@ async fn save_acp_agents(
 /// the outcome. Cheap-checks the binary first; if absent, returns immediately
 /// with `available=false` (no probe). Otherwise this is a real, billable model
 /// call, so callers should cache a `Ready` result rather than re-probing freely.
+///
+/// One probe per engine at a time, process-wide: a second caller while one is
+/// in flight waits for and receives the same result instead of spawning another
+/// agent process (a dev HMR remount re-runs the frontend effect that asked).
 #[tauri::command]
 async fn probe_engine(engine: String) -> Result<EngineStatusResponse, String> {
-    Ok(engine::probe_engine(&engine).await.into())
+    let flight = probe_flight(&engine);
+    // Either we own this probe (Some) or we are waiting on the owner's result.
+    let (tx, mut rx) = flight;
+    let Some(tx) = tx else {
+        let _ = rx.changed().await;
+        let status = rx
+            .borrow()
+            .clone()
+            .ok_or_else(|| "probe was dropped before it finished".to_string())?;
+        return Ok(status);
+    };
+    let status: EngineStatusResponse = engine::probe_engine(&engine).await.into();
+    let _ = tx.send(Some(status.clone()));
+    probe_flights()
+        .lock()
+        .expect("probe flights poisoned")
+        .remove(&engine);
+    Ok(status)
+}
+
+/// In-flight readiness probes, keyed by engine id. Each holds the watcher the
+/// owner signals when done; see [`probe_flight`].
+static PROBE_FLIGHTS: OnceLock<StdMutex<HashMap<String, ProbeWatch>>> = OnceLock::new();
+
+type ProbeWatch = (ProbeWatchTx, ProbeWatchRx);
+type ProbeWatchTx = tokio::sync::watch::Sender<Option<EngineStatusResponse>>;
+type ProbeWatchRx = tokio::sync::watch::Receiver<Option<EngineStatusResponse>>;
+
+fn probe_flights() -> &'static StdMutex<HashMap<String, ProbeWatch>> {
+    PROBE_FLIGHTS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Join the in-flight probe for `engine` (returns `(None, rx)`), or claim the
+/// slot and return `(Some(tx), rx)`. The caller that got `Some` runs the probe.
+fn probe_flight(engine: &str) -> (Option<ProbeWatchTx>, ProbeWatchRx) {
+    let mut flights = probe_flights().lock().expect("probe flights poisoned");
+    if let Some((_, rx)) = flights.get(engine) {
+        return (None, rx.clone());
+    }
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    flights.insert(engine.to_string(), (tx.clone(), rx.clone()));
+    (Some(tx), rx)
 }
 
 /// Spawn an engine's login command (e.g. `cursor-agent login`) detached so it
@@ -7098,6 +7214,8 @@ enum AcpHeadlessOutcome {
 /// into their conversation; scheduled tasks pass a no-op).
 /// `reason` carried by [`AcpStartError`] when the agent's CLI is missing.
 const NOT_INSTALLED: &str = "not_installed";
+/// `agent-error` reason for a turn that failed because the agent is signed out.
+const NOT_AUTHENTICATED: &str = "not_authenticated";
 
 /// Why an agent turn could not start, as the `agent-error` payload tells the
 /// frontend. `reason: "not_installed"` with the agent's label and install
@@ -7117,6 +7235,9 @@ struct AcpStartError {
     agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     install_command: Option<String>,
+    /// With `reason: "not_authenticated"`: the command `engine_login` runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    login_command: Option<String>,
 }
 
 /// "X is not installed (…). Install it with `…` or from the agent's own docs,
@@ -7173,6 +7294,7 @@ async fn emit_acp_start_error(
             reason: Some(NOT_INSTALLED),
             agent: Some(config.label.clone()),
             install_command: install_command_of(config).map(str::to_string),
+            login_command: None,
         },
         None => AcpStartError {
             conversation_id: conversation_id.to_string(),
@@ -7180,6 +7302,7 @@ async fn emit_acp_start_error(
             reason: None,
             agent: None,
             install_command: None,
+            login_command: None,
         },
     };
     let _ = app.emit("agent-error", payload);
@@ -10034,6 +10157,7 @@ mod tests {
             reason: None,
             agent: None,
             install_command: None,
+            login_command: None,
         };
         let json = serde_json::to_value(&plain).unwrap();
         // Same shape as every other `agent-error` payload: no extra keys.
@@ -10041,6 +10165,69 @@ mod tests {
         assert!(json.get("reason").is_none());
         assert!(json.get("agent").is_none());
         assert!(json.get("install_command").is_none());
+    }
+
+    #[test]
+    fn a_signed_out_turn_error_is_flagged_for_the_login_action() {
+        let claude = engine::acp::builtin_acp_agents()
+            .into_iter()
+            .find(|a| a.key == "claude")
+            .unwrap();
+        let payload = turn_error_payload(
+            "c1",
+            "ACP prompt failed: Not logged in: please run `claude login`",
+            Some(&claude),
+        );
+        assert_eq!(payload.reason, Some(NOT_AUTHENTICATED));
+        assert_eq!(payload.agent.as_deref(), Some("Claude Code"));
+        assert_eq!(payload.login_command.as_deref(), Some("claude auth login"));
+        assert!(payload.install_command.is_none());
+        // Same failure without a known agent, or not auth-shaped: a plain
+        // error — the raw text is kept for the frontend to translate.
+        let plain = turn_error_payload("c1", "ACP prompt failed: rate limited", Some(&claude));
+        assert_eq!((plain.reason, plain.agent.clone()), (None, None));
+        let no_agent = turn_error_payload("c1", "not logged in", None);
+        assert_eq!(no_agent.reason, None);
+    }
+
+    #[test]
+    fn one_probe_per_engine_and_waiters_share_its_result() {
+        let (owner, rx1) = probe_flight("acp/test-flight");
+        assert!(owner.is_some(), "first caller owns the probe");
+        // A second caller joins instead of starting another probe.
+        let (joined, rx2) = probe_flight("acp/test-flight");
+        assert!(joined.is_none());
+        // Another engine is independent.
+        assert!(probe_flight("acp/test-flight-2").0.is_some());
+        owner
+            .unwrap()
+            .send(Some(EngineStatusResponse {
+                id: "acp/test-flight".into(),
+                display_name: "Test".into(),
+                available: true,
+                version: None,
+                path: None,
+                error: None,
+                auth_state: engine::AuthState::Ready,
+                probe_error: None,
+                probe_raw_output: None,
+                install_command: None,
+                login_command: None,
+                recommended: false,
+                disabled: false,
+                source: None,
+            }))
+            .unwrap();
+        // A watch channel keeps the latest value: both receivers read it.
+        assert!(rx1.has_changed().is_ok());
+        assert_eq!(
+            rx2.borrow().as_ref().unwrap().auth_state,
+            engine::AuthState::Ready
+        );
+        // Once the owner is done the slot is free again.
+        probe_flights().lock().unwrap().clear();
+        assert!(probe_flight("acp/test-flight").0.is_some());
+        probe_flights().lock().unwrap().clear();
     }
 
     #[test]
@@ -10068,6 +10255,7 @@ mod tests {
             .collect(),
             probe_message: "ping".into(),
             enabled: true,
+            source: None,
         }];
         let out = migrate_engine_env_into_acp_registry(engine_configs, &mut agents);
         let claude_agent = agents.iter().find(|a| a.key == "claude").unwrap();
@@ -10114,6 +10302,7 @@ mod tests {
                 .collect(),
             probe_message: "ping".into(),
             enabled: true,
+            source: None,
         }
     }
 
