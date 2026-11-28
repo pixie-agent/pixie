@@ -1039,7 +1039,7 @@ fn turn_error_payload(
             conversation_id: conversation_id.to_string(),
             error: message.to_string(),
             reason: Some(NOT_AUTHENTICATED),
-            agent: Some(config.label.clone()),
+            agent: Some(config.display_name().to_string()),
             install_command: None,
             login_command: engine::acp::login_command_for(&config.key).map(str::to_string),
         },
@@ -7290,9 +7290,14 @@ async fn emit_acp_start_error(
     let payload = match missing_cli_reason(config).await {
         Some(reason) => AcpStartError {
             conversation_id: conversation_id.to_string(),
-            error: not_installed_message(&config.label, &reason, install_command_of(config), &base),
+            error: not_installed_message(
+                config.display_name(),
+                &reason,
+                install_command_of(config),
+                &base,
+            ),
             reason: Some(NOT_INSTALLED),
-            agent: Some(config.label.clone()),
+            agent: Some(config.display_name().to_string()),
             install_command: install_command_of(config).map(str::to_string),
             login_command: None,
         },
@@ -7313,9 +7318,12 @@ async fn emit_acp_start_error(
 /// explanation [`emit_acp_start_error`] gives the interactive path.
 async fn acp_start_failure_message(config: &engine::acp::AcpAgentConfig, base: &str) -> String {
     match missing_cli_reason(config).await {
-        Some(reason) => {
-            not_installed_message(&config.label, &reason, install_command_of(config), base)
-        }
+        Some(reason) => not_installed_message(
+            config.display_name(),
+            &reason,
+            install_command_of(config),
+            base,
+        ),
         None => base.to_string(),
     }
 }

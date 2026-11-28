@@ -47,9 +47,11 @@ use super::{
 pub struct AcpAgentConfig {
     /// Stable engine id used everywhere ("acp/<key>").
     pub key: String,
-    /// Human-readable display name (shown in the picker). Defaults to the key
-    /// (`load_registry` fills it in), so a hand-edited entry without a label
-    /// does not make the whole registry blob fail to parse.
+    /// Stored display name. What the owner sees is [`AcpAgentConfig::display_name`]:
+    /// the stored name with any transport suffix removed ("Kiro CLI" → "Kiro").
+    /// For a bundled key this is always the shipped label ([`load_registry`]).
+    /// Defaults to the key (`load_registry` fills it in), so a hand-edited
+    /// entry without a label does not make the whole registry blob fail to parse.
     #[serde(default)]
     pub label: String,
     /// Binary to launch. Either a bare name resolved on PATH (like the other
@@ -109,6 +111,13 @@ fn default_enabled() -> bool {
 /// listed **after** the agents the owner added (see [`registry_agents`]), so
 /// the picker reads as "builtin, your agents, the bundled defaults" rather
 /// than as a set of special built-in engines.
+///
+/// The `label` of a bundled entry is owned by this code: it is a plain
+/// product name with no transport suffix ("Gemini", not "Gemini CLI") — the
+/// owner asked for one clean list of agent names. A persisted copy of a
+/// bundled entry that still carries an older label is relabelled on load
+/// ([`load_registry`]); an owner-authored label on a custom agent is never
+/// touched (see [`tidy_agent_name`] for how those are displayed).
 pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
     vec![
         AcpAgentConfig {
@@ -126,7 +135,7 @@ pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
         },
         AcpAgentConfig {
             key: "codex".into(),
-            label: "OpenAI Codex".into(),
+            label: "Codex".into(),
             command: "npx".into(),
             args: vec!["-y".into(), "@agentclientprotocol/codex-acp@latest".into()],
             env: HashMap::new(),
@@ -150,7 +159,7 @@ pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
         },
         AcpAgentConfig {
             key: "cursor".into(),
-            label: "Cursor Agent".into(),
+            label: "Cursor".into(),
             command: "cursor-agent".into(),
             args: vec!["acp".into()],
             env: HashMap::new(),
@@ -160,7 +169,7 @@ pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
         },
         AcpAgentConfig {
             key: "gemini".into(),
-            label: "Gemini CLI".into(),
+            label: "Gemini".into(),
             command: "gemini".into(),
             args: vec!["--experimental-acp".into()],
             env: HashMap::new(),
@@ -177,6 +186,48 @@ pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
 /// still the bundled agent.
 pub fn is_builtin_key(key: &str) -> bool {
     builtin_acp_agents().iter().any(|a| a.key == key)
+}
+
+impl AcpAgentConfig {
+    /// The name the owner sees: the stored label with its transport suffix
+    /// removed ([`tidy_agent_name`]). The stored value is left as it is, so an
+    /// edit round-trips and nothing the owner wrote is rewritten on disk.
+    pub fn display_name(&self) -> &str {
+        tidy_agent_name(&self.label)
+    }
+}
+
+/// Transport suffixes a display name may end with. How an agent is reached
+/// (a CLI, the ACP protocol) is not part of its name: the owner asked for one
+/// clean list of agents, and "Kiro CLI" / "pi ACP" read as two different kinds
+/// of thing next to "Claude Code".
+const NAME_TRANSPORT_SUFFIXES: [&str; 6] = [" acp", "(acp)", " cli", "(cli)", "-cli", "-acp"];
+
+/// One suffix removed from the end of a name (case-insensitive), else `None`.
+/// ASCII-only lowering keeps byte offsets identical to `name`, so the stem
+/// can be sliced out of the original string.
+fn strip_transport_suffix(name: &str) -> Option<&str> {
+    let lower = name.to_ascii_lowercase();
+    NAME_TRANSPORT_SUFFIXES
+        .iter()
+        .find_map(|suffix| lower.strip_suffix(suffix).map(|stem| &name[..stem.len()]))
+}
+
+/// The name an agent is shown under: every trailing transport suffix removed
+/// ("pi ACP" → "pi", "Kiro CLI" → "Kiro", "Crow (CLI)" → "Crow"), repeatedly
+/// ("Foo CLI ACP" → "Foo"), with surrounding whitespace trimmed. A name that
+/// is nothing but a suffix ("CLI") is kept whole rather than emptied. Pure.
+pub fn tidy_agent_name(label: &str) -> &str {
+    let trimmed = label.trim();
+    let mut name = trimmed;
+    while let Some(stem) = strip_transport_suffix(name) {
+        name = stem.trim_end();
+    }
+    if name.is_empty() {
+        trimmed
+    } else {
+        name
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2326,6 +2377,10 @@ pub async fn fetch_catalog() -> Result<Vec<AcpCatalogEntry>> {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| id.clone());
+        // The catalog's own names carry transport suffixes ("Kiro CLI",
+        // "pi ACP"): what the owner reads in the catalog list — and what a
+        // newly enabled entry is stored as — is the tidy product name.
+        let name = tidy_agent_name(&name).to_string();
         let dist = a.get("distribution").cloned().unwrap_or(Value::Null);
         // npx: {"npx": {"package": "...@1.2.3", "args": [...]}}
         // uvx: {"uvx": {"package": "...", "args": [...]}}
@@ -2420,16 +2475,24 @@ fn registry() -> &'static StdMutex<Vec<AcpAgentConfig>> {
 /// Replace the user registry (called at startup with config.json contents).
 /// Built-in entries are always (re)added so a user config can't disable them
 /// by omission; user entries with the same key override the built-ins' env.
+///
+/// The label of a bundled key is code-owned: a stored copy that still carries
+/// an older shipped label ("Cursor Agent", "Gemini CLI") comes back under the
+/// current one, so an old config cannot bring a stale name back. The owner's
+/// own labels (custom agents) are kept exactly as stored.
 pub fn load_registry(user_entries: Vec<AcpAgentConfig>) {
     let mut reg = registry().lock().expect("acp registry poisoned");
     let mut merged: Vec<AcpAgentConfig> = Vec::new();
+    let shipped = builtin_acp_agents();
     for mut user in user_entries {
         // A key that is blank after trimming is as unusable as a missing one.
         user.key = user.key.trim().to_string();
         if user.key.is_empty() || user.command.is_empty() {
             continue;
         }
-        if user.label.is_empty() {
+        if let Some(builtin) = shipped.iter().find(|a| a.key == user.key) {
+            user.label = builtin.label.clone();
+        } else if user.label.is_empty() {
             user.label = user.key.clone();
         }
         // agent_by_key finds the first match, so drop later duplicates — the
@@ -2439,7 +2502,7 @@ pub fn load_registry(user_entries: Vec<AcpAgentConfig>) {
         }
         merged.push(user);
     }
-    for builtin in builtin_acp_agents() {
+    for builtin in shipped {
         if !merged.iter().any(|a| a.key == builtin.key) {
             merged.push(builtin);
         }
@@ -2540,11 +2603,12 @@ pub fn agent_by_key(key: &str) -> Option<AcpAgentConfig> {
         .cloned()
 }
 
-/// Display name for an engine id ("acp/gemini" -> "Gemini CLI").
+/// Display name for an engine id ("acp/gemini" -> "Gemini"): the registry
+/// entry's label without a transport suffix ([`tidy_agent_name`]).
 pub fn display_name_for(engine_id: &str) -> String {
     acp_key_of(engine_id)
         .and_then(agent_by_key)
-        .map(|a| a.label)
+        .map(|a| a.display_name().to_string())
         .unwrap_or_else(|| engine_id.to_string())
 }
 
@@ -2757,7 +2821,8 @@ pub fn install_reminder_target(statuses: &[EngineStatus]) -> Option<&EngineStatu
 /// Instruction shown when an agent's login cannot be driven from Pixie.
 pub fn login_hint(key: &str, display_name: &str) -> String {
     let login = login_command_for(key).unwrap_or("its login command");
-    format!("{display_name} signs in interactively — run `{login}` in a terminal, then re-detect.")
+    let name = tidy_agent_name(display_name);
+    format!("{name} signs in interactively — run `{login}` in a terminal, then re-detect.")
 }
 
 /// Spawn an ACP agent's login command detached so it can open the browser for
@@ -2772,9 +2837,12 @@ pub fn login_hint(key: &str, display_name: &str) -> String {
 pub async fn spawn_login(engine_id: &str) -> Result<()> {
     let key = acp_key_of(engine_id).context("not an ACP agent id")?;
     let config = agent_by_key(key);
-    let display_name = config.as_ref().map(|c| c.label.as_str()).unwrap_or(key);
+    let display_name = config
+        .as_ref()
+        .map(|c| c.display_name().to_string())
+        .unwrap_or_else(|| key.to_string());
     let Some(cli) = native_cli_key(key) else {
-        anyhow::bail!("{}", login_hint(key, display_name));
+        anyhow::bail!("{}", login_hint(key, &display_name));
     };
     let names = native_cli_binary_names(cli);
     let binary = shared::find_binary_with_shell(names, cli).await?;
@@ -2813,6 +2881,7 @@ pub async fn spawn_login(engine_id: &str) -> Result<()> {
 /// the install/login guidance the Settings and picker hints render.
 pub async fn check_available(config: &AcpAgentConfig) -> EngineStatus {
     let id = acp_engine_id(&config.key);
+    let name = config.display_name();
     let with_guidance = |mut status: EngineStatus| {
         status.install_command = install_command_for(&config.key).map(str::to_string);
         status.login_command = login_command_for(&config.key).map(str::to_string);
@@ -2823,7 +2892,7 @@ pub async fn check_available(config: &AcpAgentConfig) -> EngineStatus {
     if !config.enabled {
         let mut status = EngineStatus::basic(
             &id,
-            &config.label,
+            name,
             false,
             None,
             None,
@@ -2847,7 +2916,7 @@ pub async fn check_available(config: &AcpAgentConfig) -> EngineStatus {
             Err(e) => {
                 return with_guidance(EngineStatus::basic(
                     &id,
-                    &config.label,
+                    name,
                     false,
                     None,
                     None,
@@ -2858,7 +2927,7 @@ pub async fn check_available(config: &AcpAgentConfig) -> EngineStatus {
     }
     with_guidance(EngineStatus::basic(
         &id,
-        &config.label,
+        name,
         true,
         None, // ACP has no --version convention; skip.
         launch_path,
@@ -3422,8 +3491,13 @@ mod tests {
         }
     }
 
+    /// The registry is process-global: the tests that replace it with
+    /// `load_registry` take turns, or one test's entries vanish mid-assert.
+    static REGISTRY_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+
     #[test]
     fn registry_merges_user_over_builtin_and_rejects_invalid() {
+        let _guard = REGISTRY_TEST_LOCK.lock().expect("registry test lock");
         load_registry(vec![
             AcpAgentConfig {
                 key: "  ".into(),
@@ -3474,6 +3548,93 @@ mod tests {
         // normalize resolves registry ids
         assert!(normalize_engine_id("acp/myagent").is_ok());
         assert!(normalize_engine_id("acp/nonexistent").is_err());
+    }
+
+    fn stored(key: &str, label: &str, command: &str) -> AcpAgentConfig {
+        AcpAgentConfig {
+            key: key.into(),
+            label: label.into(),
+            command: command.into(),
+            args: vec![],
+            env: HashMap::new(),
+            probe_message: "ping".into(),
+            enabled: true,
+            source: Some(SOURCE_BUILTIN.into()),
+        }
+    }
+
+    #[test]
+    fn tidy_name_strips_transport_suffixes() {
+        assert_eq!(tidy_agent_name("pi ACP"), "pi");
+        assert_eq!(tidy_agent_name("Kiro CLI"), "Kiro");
+        assert_eq!(tidy_agent_name("Gemini CLI"), "Gemini");
+        assert_eq!(tidy_agent_name("crow-cli"), "crow");
+        assert_eq!(tidy_agent_name("Crow (CLI)"), "Crow");
+        assert_eq!(tidy_agent_name("Foo (ACP)"), "Foo");
+        assert_eq!(tidy_agent_name("Foo CLI ACP"), "Foo");
+        assert_eq!(tidy_agent_name("  Kiro CLI  "), "Kiro");
+        // Plain product names are left alone — including the ones that
+        // merely contain a transport word in the middle.
+        assert_eq!(tidy_agent_name("Claude Code"), "Claude Code");
+        assert_eq!(tidy_agent_name("OpenAI Codex"), "OpenAI Codex");
+        assert_eq!(tidy_agent_name("Codex CLI Extra"), "Codex CLI Extra");
+        // A name that is nothing but a suffix is kept whole, never emptied.
+        assert_eq!(tidy_agent_name("CLI"), "CLI");
+        assert_eq!(tidy_agent_name(" ACP "), "ACP");
+    }
+
+    #[test]
+    fn bundled_labels_are_code_owned_custom_labels_are_not() {
+        let _guard = REGISTRY_TEST_LOCK.lock().expect("registry test lock");
+        load_registry(vec![
+            // Stored copies of bundled entries, written by an older build
+            // under their older shipped names.
+            stored("gemini", "Gemini CLI", "gemini"),
+            stored("cursor", "Cursor Agent", "cursor-agent"),
+            // The owner's own agents keep the label they were given.
+            stored("kiro", "Kiro CLI", "kiro-cli"),
+            stored("pi-acp", "pi ACP", "npx"),
+        ]);
+        let by_key = |k: &str| agent_by_key(k).expect("in registry");
+        assert_eq!(by_key("gemini").label, "Gemini");
+        assert_eq!(by_key("cursor").label, "Cursor");
+        assert_eq!(by_key("codex").label, "Codex");
+        assert_eq!(by_key("claude").label, "Claude Code");
+        // Stored as written; shown tidy.
+        assert_eq!(by_key("kiro").label, "Kiro CLI");
+        assert_eq!(by_key("kiro").display_name(), "Kiro");
+        assert_eq!(by_key("pi-acp").label, "pi ACP");
+        assert_eq!(by_key("pi-acp").display_name(), "pi");
+        // Every name the status grid carries is tidy.
+        assert_eq!(display_name_for("acp/kiro"), "Kiro");
+        assert_eq!(display_name_for("acp/gemini"), "Gemini");
+    }
+
+    #[test]
+    fn bundled_agents_are_enabled_from_an_empty_config() {
+        let _guard = REGISTRY_TEST_LOCK.lock().expect("registry test lock");
+        // Cold start with no network and no catalog: the bundled agents are
+        // in the registry, enabled, under their tidy names — so every one
+        // whose CLI is found is selectable without any auto-enable step.
+        load_registry(Vec::new());
+        for a in builtin_acp_agents() {
+            let loaded = agent_by_key(&a.key).expect("bundled agent is always in the registry");
+            assert!(loaded.enabled, "{} must start enabled", a.key);
+            assert_eq!(loaded.label, a.label);
+            assert_eq!(loaded.display_name(), a.label, "{} is shipped tidy", a.key);
+        }
+        // The decision function adds nothing when the catalog is empty, and
+        // leaves every existing `enabled` flag exactly as it is.
+        let existing = registry_agents();
+        assert!(catalog_auto_enable_entries(&[], &existing, &HashSet::new()).is_empty());
+        assert!(registry_agents().iter().all(|a| a.enabled));
+        // An explicit owner disable survives the auto-enable pass.
+        let mut disabled = agent("kiro", "kiro-cli", false);
+        disabled.source = Some(SOURCE_CATALOG.into());
+        let catalog = vec![catalog_entry("kiro", "kiro-cli", true)];
+        let additions =
+            catalog_auto_enable_entries(&catalog, &[disabled], &["kiro-cli".into()].into());
+        assert!(additions.is_empty());
     }
 
     #[test]

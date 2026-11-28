@@ -58,10 +58,11 @@ interface InputBarProps {
    *  not-yet-probed agent. Not a filter: the switcher lists installed agents. */
   readyEngineIds: AgentEngineId[];
   /** Engine grid (null while loading). Present → the switcher lists every
-   *  installed agent (readiness as a note) plus the enabled-but-not-installed
-   *  ones, and shows an install hint for those. */
+   *  installed agent (readiness as a note) and nothing else; a not-installed
+   *  agent only shows as a hint row (the conversation's own agent, or the
+   *  "nothing installed yet" reminder). */
   engineStatuses?: EngineStatus[] | null;
-  /** Engine id the "no agent CLI installed yet" reminder points at (or null). */
+  /** Engine id the "no agent installed yet" reminder points at (or null). */
   installReminder?: string | null;
   /** One-click install of an engine's CLI. */
   onInstallEngine?: (engine: AgentEngineId) => Promise<{ success: boolean; output: string }>;
@@ -190,35 +191,23 @@ export default function InputBar({
   const { t, currentLanguage } = useTranslation();
   const { engines: allEngines } = useAcpAgents();
   // --- Agent install hint (contextual, non-blocking) ----------------------
-  // Enabled agents whose CLI is missing are listed as "(未安装)" so the user
-  // can see them; picking one does not switch the conversation but shows the
-  // hint row. The conversation's own engine, if its CLI went missing, and the
-  // "nothing installed yet" reminder (Claude Code) get the same row.
-  const [pendingPick, setPendingPick] = useState<{ engine: AgentEngineId; scope: string } | null>(
-    null,
-  );
+  // The picker lists Built-in and the installed agents only; "not installed"
+  // lives here as a hint row (with the install action) for the conversation's
+  // own agent when its CLI went missing, and in the "nothing installed yet"
+  // reminder (Claude Code).
   // A dismissal belongs to the conversation it was made in: the same agent
-  // can be the hint on another conversation (its own engine went missing), and
-  // that row must still show there.
+  // can be the hint on another conversation (its own engine went missing),
+  // and that row must still show there.
   const [hintDismissed, setHintDismissed] = useState<{
     engine: AgentEngineId;
     scope: string;
   } | null>(null);
   const statusById = new Map<string, EngineStatus>((engineStatuses ?? []).map((s) => [s.id, s]));
   // The switcher's options: installed agents in registry order (readiness as
-  // a note, never a filter), then the not-installed ones.
+  // a note, never a filter), plus the conversation's own agent when it is
+  // not installed any more.
   const pickerOptions = enginePickerOptions(allEngines, engineStatuses, readyEngineIds, engine);
   const scope = conversationId ?? "draft";
-  // A picked-but-not-installed agent stops being the hint target once its
-  // install went through (the grid refresh flips `available`) or the user
-  // moves to another conversation (the pick was for the one it was made in).
-  const pending =
-    pendingPick &&
-    pendingPick.scope === scope &&
-    (statusById.get(pendingPick.engine)?.available === false ||
-      statusById.get(pendingPick.engine)?.disabled === true)
-      ? pendingPick.engine
-      : null;
   const reminder =
     installReminder && !reminderDismissedSession && statusById.get(installReminder)?.available === false
       ? (installReminder as AgentEngineId)
@@ -227,9 +216,8 @@ export default function InputBar({
   // failed turn) said it is not logged in: the row then carries the Log in action.
   const ownNote = engine ? enginePickNote(statusById.get(engine), readyEngineIds.includes(engine)) : null;
   const hintEngine: AgentEngineId | null = engine
-    ? (pending ??
-      (statusById.get(engine)?.available === false || ownNote === "needs-login" ? engine : null) ??
-      reminder)
+    ? (statusById.get(engine)?.available === false || ownNote === "needs-login" ? engine : null) ??
+      reminder
     : null;
   const hintStatus = hintEngine ? statusById.get(hintEngine) : undefined;
   const showHint =
@@ -866,16 +854,10 @@ export default function InputBar({
             <select
               value={engine}
               onChange={(e) => {
-                const next = e.target.value as AgentEngineId;
-                const picked = pickerOptions.find((o) => o.id === next);
-                if (picked?.note === "not-installed" || picked?.note === "disabled") {
-                  // Not installed / switched off: surface the hint instead of
-                  // switching the conversation to an unusable engine.
-                  setPendingPick({ engine: next, scope });
-                  setHintDismissed(null);
-                  return;
-                }
-                onEngineChange(next);
+                // Only selectable options are listed; the one exception is the
+                // conversation's own agent when it went missing, which is
+                // already selected (and shows the hint row below).
+                onEngineChange(e.target.value as AgentEngineId);
               }}
               disabled={engineLocked}
               title={engineLocked

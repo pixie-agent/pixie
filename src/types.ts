@@ -1,3 +1,5 @@
+import { tidyAgentName } from "./lib/agentName";
+
 export interface ToolStep {
   id: string;
   name: string;
@@ -231,14 +233,15 @@ export interface AcpCatalogEntry {
 }
 
 /** Build the full engine list: the builtin engine + every enabled ACP
- *  registry entry. Disabled agents stay out of engine pickers; the Settings
- *  editor still lists them so the owner can re-enable. */
+ *  registry entry, under their display names ([`tidyAgentName`]). Disabled
+ *  agents stay out of engine pickers; the Settings editor still lists them so
+ *  the owner can re-enable. */
 export function allEngines(acpAgents: AcpAgentConfig[]): { id: AgentEngineId; label: string }[] {
   return [
     ...AGENT_ENGINES,
     ...acpAgents
       .filter((a) => a.enabled !== false)
-      .map((a) => ({ id: acpEngineId(a.key), label: a.label })),
+      .map((a) => ({ id: acpEngineId(a.key), label: tidyAgentName(a.label) })),
   ];
 }
 
@@ -367,7 +370,7 @@ export function enginePickNote(
 
 export interface SelectableEngine {
   id: AgentEngineId;
-  /** Registry label as-is ("pi ACP", "Claude Code"). */
+  /** Display name (`tidyAgentName` applied — no "CLI"/"ACP" suffix). */
   label: string;
   status: EngineStatus | undefined;
   note: EnginePickNote;
@@ -393,7 +396,7 @@ export function selectableEngines(
     if (!selectable) continue;
     out.push({
       id: e.id,
-      label: e.label,
+      label: tidyAgentName(e.label),
       status,
       note: enginePickNote(status, knownReady.includes(e.id)),
     });
@@ -402,11 +405,12 @@ export function selectableEngines(
 }
 
 /** The engine picker's option list: every selectable engine (installed, in
- *  picker order), then the enabled-but-not-installed agents — listed with a
- *  "(not installed)" note so the install hint can be reached — and the
- *  conversation's own engine when it is in neither group (e.g. switched off in
- *  Settings meanwhile). `builtin` and disabled agents are otherwise never
- *  listed as not installed. Pure. */
+ *  picker order) — and, only when it is the conversation's own agent, one
+ *  that is not selectable (e.g. its CLI was removed, or it was switched off in
+ *  Settings meanwhile), so the select can show the current choice. Not-
+ *  installed agents are otherwise NOT listed: what the owner can use is what
+ *  is installed, and "not installed" belongs to the Settings rows and the
+ *  reminder row under the composer. Pure. */
 export function enginePickerOptions(
   allEngines: { id: AgentEngineId; label: string }[],
   statuses: EngineStatus[] | null | undefined,
@@ -414,15 +418,17 @@ export function enginePickerOptions(
   current: string | undefined,
 ): SelectableEngine[] {
   const out = selectableEngines(allEngines, statuses, knownReady);
-  const listed = new Set(out.map((e) => e.id));
-  const byId = new Map<string, EngineStatus>((statuses ?? []).map((s) => [s.id, s]));
-  for (const e of allEngines) {
-    if (listed.has(e.id)) continue;
-    const status = byId.get(e.id);
-    const note = enginePickNote(status, knownReady.includes(e.id));
-    const listable = note === "not-installed" || e.id === current;
-    if (listable) out.push({ id: e.id, label: e.label, status, note });
-    listed.add(e.id);
+  if (current && !out.some((e) => e.id === current)) {
+    const own = allEngines.find((e) => e.id === current);
+    if (own) {
+      const status = (statuses ?? []).find((s) => s.id === current);
+      out.push({
+        id: own.id,
+        label: tidyAgentName(own.label),
+        status,
+        note: enginePickNote(status, knownReady.includes(own.id)),
+      });
+    }
   }
   return out;
 }

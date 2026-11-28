@@ -535,9 +535,15 @@ function AppShell() {
     if (activeConversation) setConversationModel(activeConversation.id, model);
   }, [activeConversation, setConversationModel]);
 
+  // Picking an agent in the composer is also the remembered choice for NEW
+  // conversations (persisted as `default_engine`): there is no separate
+  // "preferred engine" setting any more. Existing conversations keep the agent
+  // they are bound to; a new one starts on this choice when it is installed,
+  // else on the first installed agent, else Built-in (`pickDefaultEngine`).
   const handleEngineChange = useCallback((engine: AgentEngineId) => {
+    setDefaultEngine(engine);
     if (activeConversation) setConversationEngine(activeConversation.id, engine);
-  }, [activeConversation, setConversationEngine]);
+  }, [activeConversation, setConversationEngine, setDefaultEngine]);
 
   const handlePickDefaultWorkspace = useCallback(async () => {
     try {
@@ -1112,15 +1118,12 @@ ${entries}
         {!mainViewLoading && displayMainView === "settings" && (
           <Suspense fallback={<LoadingPanel />}>
           <Settings
-            installedEngineIds={installedEngineIds}
             readyEngineIds={readyEngineIds}
             probingEngineIds={probingEngineIds}
             engineStatuses={engineStatuses}
             installEngine={installEngine}
             engineLogin={engineLogin}
             probeEngineStatus={probeEngineStatus}
-            defaultEngine={defaultEngine}
-            onDefaultEngineChange={setDefaultEngine}
             theme={theme}
             onThemeChange={handleThemeChange}
             uiScale={uiScale}

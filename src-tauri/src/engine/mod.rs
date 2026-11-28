@@ -917,7 +917,7 @@ mod tests {
 
     #[test]
     fn display_name_prefers_the_registry_label() {
-        assert_eq!(engine_display_name("acp/gemini"), "Gemini CLI");
+        assert_eq!(engine_display_name("acp/gemini"), "Gemini");
         assert_eq!(engine_display_name("builtin"), "Builtin");
         assert_eq!(engine_display_name("nonsense"), "Unknown");
     }

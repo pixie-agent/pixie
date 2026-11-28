@@ -15,22 +15,25 @@ const listeners = new Set<(agents: AcpAgentConfig[]) => void>();
 let inFlight: Promise<AcpAgentConfig[]> | null = null;
 
 // Startup auto-enable runs once per process: detect installed binary ACP
-// agents and enable them before the registry is first read, so the initial
-// engine list already contains every detected tool. Later refreshes reuse the
-// result instead of re-fetching the (network) catalog.
-let autoEnablePromise: Promise<void> | null = null;
-function autoEnableOnce(): Promise<void> {
-  if (!autoEnablePromise) {
-    autoEnablePromise = invoke<AcpAgentConfig[]>("auto_enable_installed_acp_agents")
-      .then(() => undefined)
-      .catch(() => undefined); // offline/backend race: keep the built-in list
-  }
-  return autoEnablePromise;
+// agents (from the catalog) and enable them. It needs the network, so it must
+// NOT hold up the first registry read — the bundled agents are in the
+// registry from the backend's own startup (`load_registry`), which is what
+// makes an installed agent selectable right after a cold start, offline too.
+// Started on the first mount, in the background; when it finishes the
+// registry is re-read, and a changed one notifies every consumer.
+let autoEnableStarted = false;
+function startAutoEnable(): void {
+  if (autoEnableStarted) return;
+  autoEnableStarted = true;
+  invoke<AcpAgentConfig[]>("auto_enable_installed_acp_agents")
+    // Offline (bounded catalog fetch) or a backend race: nothing was
+    // added, and the re-read simply returns the registry unchanged.
+    .then(() => refreshAcpAgents())
+    .catch(() => undefined);
 }
 
 async function fetchAgents(): Promise<AcpAgentConfig[]> {
   try {
-    await autoEnableOnce();
     const agents = await invoke<AcpAgentConfig[]>("list_acp_agents");
     return Array.isArray(agents) ? agents : [];
   } catch {
@@ -97,7 +100,10 @@ export function useAcpAgents() {
     // Seed the shared label map so pickers/badges can name every agent.
     if (cachedAgents) setAcpAgentLabels(cachedAgents);
     // First consumer to mount triggers the initial load; later ones reuse it.
-    if (cachedAgents === null) void refreshAcpAgents();
+    if (cachedAgents === null) {
+      void refreshAcpAgents();
+      startAutoEnable();
+    }
     return () => {
       listeners.delete(listener);
     };

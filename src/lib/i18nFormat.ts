@@ -1,6 +1,7 @@
 import type { TFunction } from "i18next";
 import { canonicalEngineId, isAcpEngineId, type ScheduleSpec, type AgentEngineId } from "../types";
 import { AGENT_ENGINES } from "../types";
+import { tidyAgentName } from "./agentName";
 
 const MODEL_FIELD_LABEL_KEYS: Record<string, string> = {
   "API Key": "modelFields.apiKey",
@@ -55,12 +56,13 @@ export function engineLabel(id: AgentEngineId | string, t: TFunction): string {
   });
 }
 
-/** Label for an ACP agent id ("acp/gemini" → "Gemini"), derived from the key.
- *  Prefer the `display_name` from check_engines_available when available. */
+/** Label for an ACP agent id ("acp/gemini" → "Gemini"): the registry label
+ *  without its transport suffix ("Kiro CLI" → "Kiro"), else the key
+ *  capitalized. */
 export function acpEngineLabel(id: `acp/${string}` | string): string {
   const key = id.startsWith("acp/") ? id.slice(4) : id;
   if (!key) return String(id);
-  return acpAgentLabels.get(key) ?? key.charAt(0).toUpperCase() + key.slice(1);
+  return tidyAgentName(acpAgentLabels.get(key) ?? key.charAt(0).toUpperCase() + key.slice(1));
 }
 
 export function modelFieldLabel(label: string, t: TFunction): string {

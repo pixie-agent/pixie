@@ -189,9 +189,6 @@ const THEME_OPTIONS: { id: AppTheme; labelKey: string }[] = [
 ];
 
 interface SettingsProps {
-  /** Engine ids selectable right now (installed + builtin); the Preferred
-   *  Engine picker lists these. */
-  installedEngineIds: AgentEngineId[];
   /** Engines probed ready now or remembered from an earlier session — what the
    *  agent rows trust (a cached-ready agent is not asked to log in again). */
   readyEngineIds: AgentEngineId[];
@@ -206,8 +203,6 @@ interface SettingsProps {
   probeEngineStatus: (engine: AgentEngineId) => Promise<void>;
   /** Agents with a probe in flight right now. */
   probingEngineIds: Set<string>;
-  defaultEngine: AgentEngineId;
-  onDefaultEngineChange: (engine: AgentEngineId) => void;
   theme: AppTheme;
   onThemeChange: (theme: AppTheme) => void;
   uiScale: UiScale;
@@ -236,15 +231,12 @@ interface SettingsProps {
 }
 
 export default function Settings({
-  installedEngineIds,
   readyEngineIds,
   engineStatuses,
   installEngine,
   engineLogin,
   probeEngineStatus,
   probingEngineIds,
-  defaultEngine,
-  onDefaultEngineChange,
   theme,
   onThemeChange,
   uiScale,
@@ -268,7 +260,7 @@ export default function Settings({
 }: SettingsProps) {
   const { t } = useTranslation();
   const handleDragRegion = useDragRegion();
-  const { engines: allEngines, acpAgents, refresh: refreshAcp } = useAcpAgents();
+  const { acpAgents, refresh: refreshAcp } = useAcpAgents();
   const [expandedEngines, setExpandedEngines] = useState<Partial<Record<AgentEngineId, boolean>>>({
     builtin: false,
   });
@@ -340,33 +332,6 @@ export default function Settings({
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 grid grid-cols-1 xl:grid-cols-2 gap-x-6 gap-y-5 content-start">
-          {/* Preferred engine for new sessions */}
-          <section>
-            <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-3">
-              {t('settings.preferredEngine')}
-            </h3>
-            <select
-              value={defaultEngine}
-              onChange={(e) => onDefaultEngineChange(e.target.value as AgentEngineId)}
-              className="w-full text-sm rounded-xl px-3 py-2 bg-[var(--bg-primary)] border border-[var(--border-color)] text-[var(--text-primary)]"
-            >
-              {allEngines
-                // Installed engines, plus the stored preference itself when
-                // it is not installed right now — otherwise the select would
-                // display a different engine than the one actually saved.
-                .filter((e) => installedEngineIds.includes(e.id) || e.id === defaultEngine)
-                .map((e) => (
-                  <option key={e.id} value={e.id}>
-                    {engineLabel(e.id, t)}
-                    {installedEngineIds.includes(e.id) ? "" : ` (${t("engines.notInstalled")})`}
-                  </option>
-                ))}
-            </select>
-            <p className="text-xs text-[var(--text-secondary)] mt-2">
-              {t('settings.preferredEngineHint')}
-            </p>
-          </section>
-
           {/* Working directory */}
           <section>
             <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-3">
@@ -815,22 +780,17 @@ export default function Settings({
 
           {/* ACP agents (Agent Client Protocol registry) */}
           <section className="xl:col-span-2">
+            {/* What the owner can use: the agents installed on this machine,
+                the owner's own first, the bundled entries last; Claude Code
+                keeps its badge. Not-installed agents are listed here with
+                their install action — never in the composer's picker. */}
             <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-2">
-              {t('settings.acpAgents')}
+              {t('settings.acpCliTitle')}
             </h3>
             <p className="text-xs text-[var(--text-secondary)] mb-3">
-              {t('settings.acpAgentsHint')}
+              {t('settings.acpCliHint')}
             </p>
-            {/* Installed state + one-click install/login: the owner's agents
-                first, the bundled entries last; Claude Code keeps its badge */}
-            <div className="mb-4">
-              <h4 className="text-xs font-medium text-[var(--text-primary)] mb-1.5">
-                {t('settings.acpCliTitle')}
-              </h4>
-              <p className="text-[11px] text-[var(--text-secondary)] mb-2">
-                {t('settings.acpCliHint')}
-              </p>
-              <AgentCliList
+            <AgentCliList
                 statuses={engineStatuses}
                 readyEngineIds={readyEngineIds}
                 probingEngineIds={probingEngineIds}
@@ -840,8 +800,18 @@ export default function Settings({
                 onLogin={engineLogin}
                 onRedetect={probeEngineStatus}
               />
+            {/* The registry editor: the technical launch configs (the one
+                place the protocol's name belongs) and the catalog to add
+                more agents from. */}
+            <div className="mt-5">
+              <h4 className="text-xs font-medium text-[var(--text-primary)] mb-1.5">
+                {t('settings.acpAgents')}
+              </h4>
+              <p className="text-[11px] text-[var(--text-secondary)] mb-2">
+                {t('settings.acpAgentsHint')}
+              </p>
+              <AcpAgentsEditor t={t} />
             </div>
-            <AcpAgentsEditor t={t} />
           </section>
 
           {/* System Prompt */}
