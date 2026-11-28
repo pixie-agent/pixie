@@ -171,6 +171,7 @@ function AppShell() {
     isGenerating,
     generatingIds,
     engineStatuses,
+    installReminder,
     readyEngineIds,
     knownReadyEngines,
     isProbeBackedOff,
@@ -202,6 +203,8 @@ function AppShell() {
     resetSession,
     compactingIds,
     probeEngineStatus,
+    installEngine,
+    engineLogin,
     clearError,
     addScheduledRun,
     addRunningTask,
@@ -992,6 +995,11 @@ ${entries}
               }
               onEngineChange={handleEngineChange}
               readyEngineIds={readyEngineIds}
+              engineStatuses={engineStatuses}
+              installReminder={installReminder}
+              onInstallEngine={installEngine}
+              onLoginEngine={engineLogin}
+              onOpenSettings={() => openMainView("settings")}
               model={activeConversation?.model}
               onModelChange={handleModelChange}
               engineModelConfigs={engineModelConfigs}
@@ -1096,6 +1104,10 @@ ${entries}
           <Suspense fallback={<LoadingPanel />}>
           <Settings
             readyEngineIds={readyEngineIds}
+            engineStatuses={engineStatuses}
+            installEngine={installEngine}
+            engineLogin={engineLogin}
+            probeEngineStatus={probeEngineStatus}
             defaultEngine={defaultEngine}
             onDefaultEngineChange={setDefaultEngine}
             theme={theme}

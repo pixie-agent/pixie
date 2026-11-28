@@ -2,8 +2,15 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { useTranslation } from "../hooks/useTranslation";
-import type { AgentEngineId, EngineModelConfigs, AcpAgentConfig, AcpCatalogEntry } from "../types";
+import type {
+  AgentEngineId,
+  EngineModelConfigs,
+  EngineStatus,
+  AcpAgentConfig,
+  AcpCatalogEntry,
+} from "../types";
 import { useAcpAgents } from "../hooks/useAcpAgents";
+import AgentCliList from "./AgentCliList";
 import { engineLabel } from "../lib/i18nFormat";
 import {
   DEFAULT_SHORTCUTS,
@@ -184,6 +191,15 @@ const THEME_OPTIONS: { id: AppTheme; labelKey: string }[] = [
 interface SettingsProps {
   /** Engines that are installed + ready; the Preferred Engine picker is limited to these. */
   readyEngineIds: AgentEngineId[];
+  /** Engine grid (null while loading) — drives the per-agent install/login rows. */
+  engineStatuses: EngineStatus[] | null;
+  /** One-click install of an engine's CLI (re-checks the grid on success). */
+  installEngine: (engine: AgentEngineId) => Promise<{ success: boolean; output: string }>;
+  /** Spawn the engine's login flow (opens a browser; fire-and-forget).
+   *  Resolves null when started, else a message to show the user. */
+  engineLogin: (engine: AgentEngineId) => Promise<string | null>;
+  /** Re-run the readiness probe for one engine. */
+  probeEngineStatus: (engine: AgentEngineId) => Promise<void>;
   defaultEngine: AgentEngineId;
   onDefaultEngineChange: (engine: AgentEngineId) => void;
   theme: AppTheme;
@@ -215,6 +231,10 @@ interface SettingsProps {
 
 export default function Settings({
   readyEngineIds,
+  engineStatuses,
+  installEngine,
+  engineLogin,
+  probeEngineStatus,
   defaultEngine,
   onDefaultEngineChange,
   theme,
@@ -240,7 +260,7 @@ export default function Settings({
 }: SettingsProps) {
   const { t } = useTranslation();
   const handleDragRegion = useDragRegion();
-  const { engines: allEngines } = useAcpAgents();
+  const { engines: allEngines, acpAgents, refresh: refreshAcp } = useAcpAgents();
   const [expandedEngines, setExpandedEngines] = useState<Record<AgentEngineId, boolean>>({
     claude: false,
     cursor: false,
@@ -793,6 +813,24 @@ export default function Settings({
             <p className="text-xs text-[var(--text-secondary)] mb-3">
               {t('settings.acpAgentsHint')}
             </p>
+            {/* Installed state + one-click install/login, Claude Code first */}
+            <div className="mb-4">
+              <h4 className="text-xs font-medium text-[var(--text-primary)] mb-1.5">
+                {t('settings.acpCliTitle')}
+              </h4>
+              <p className="text-[11px] text-[var(--text-secondary)] mb-2">
+                {t('settings.acpCliHint')}
+              </p>
+              <AgentCliList
+                statuses={engineStatuses}
+                readyEngineIds={readyEngineIds}
+                agents={acpAgents}
+                onAgentsChanged={refreshAcp}
+                onInstall={installEngine}
+                onLogin={engineLogin}
+                onRedetect={probeEngineStatus}
+              />
+            </div>
             <AcpAgentsEditor t={t} />
           </section>
 
@@ -1103,6 +1141,11 @@ function AcpCatalogRow({
           <span className="text-[10px] font-mono text-[var(--text-secondary)]">
             v{entry.version}
           </span>
+          {entry.recommended && (
+            <span className="text-[10px] px-1.5 py-0.5 rounded-lg bg-[var(--accent)]/15 text-[var(--accent)]">
+              {t('settings.acpRecommended')}
+            </span>
+          )}
           {!entry.launchable && (
             <span className="text-[10px] text-amber-400">
               {t('settings.acpBinaryOnly')}

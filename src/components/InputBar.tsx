@@ -6,8 +6,10 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import SkillsDropdown from "./SkillsDropdown";
 import WorkspaceDropdown from "./WorkspaceDropdown";
-import type { MessageUsage, SkillEntry, AgentEngineId, EngineModelConfigs, ModelEntry, WorkspaceState } from "../types";
+import type { MessageUsage, SkillEntry, AgentEngineId, EngineModelConfigs, EngineStatus, ModelEntry, WorkspaceState } from "../types";
+import { notInstalledEngineIds } from "../types";
 import { useAcpAgents } from "../hooks/useAcpAgents";
+import EngineInstallHint from "./EngineInstallHint";
 import { engineLabel, formatTokenCount } from "../lib/i18nFormat";
 import { contextWindowFor } from "../lib/contextWindow";
 import { getExtension, IMAGE_EXTENSIONS } from "../preview";
@@ -49,6 +51,18 @@ interface InputBarProps {
   onEngineChange: (engine: AgentEngineId) => void;
   /** Engines that are installed + ready; the engine switcher is limited to these. */
   readyEngineIds: AgentEngineId[];
+  /** Engine grid (null while loading). Present → the switcher also lists
+   *  enabled-but-not-installed agents and shows an install hint for them. */
+  engineStatuses?: EngineStatus[] | null;
+  /** Engine id the "no agent CLI installed yet" reminder points at (or null). */
+  installReminder?: string | null;
+  /** One-click install of an engine's CLI. */
+  onInstallEngine?: (engine: AgentEngineId) => Promise<{ success: boolean; output: string }>;
+  /** Spawn an engine's login flow (opens a browser; fire-and-forget).
+   *  Resolves null when started, else a message to show the user. */
+  onLoginEngine?: (engine: AgentEngineId) => Promise<string | null>;
+  /** Open the Settings page (install/login also lives there). */
+  onOpenSettings?: () => void;
   /** Current model override for the active conversation. */
   model?: string;
   /** Called when the user picks a different model. */
@@ -74,6 +88,11 @@ interface InputBarProps {
 }
 
 const MAX_CHARS = 8000;
+
+/** The "no agent CLI installed yet" reminder is dismissed once per app
+ *  session, not per composer mount — switching conversations must not bring
+ *  it back. */
+let reminderDismissedSession = false;
 
 /** Trailing path segment (cross-platform): the part after the last separator. */
 function basename(p: string): string {
@@ -149,6 +168,11 @@ export default function InputBar({
   engineLocked,
   onEngineChange,
   readyEngineIds,
+  engineStatuses = null,
+  installReminder = null,
+  onInstallEngine,
+  onLoginEngine,
+  onOpenSettings,
   model,
   onModelChange,
   engineModelConfigs,
@@ -163,6 +187,30 @@ export default function InputBar({
 }: InputBarProps) {
   const { t, currentLanguage } = useTranslation();
   const { engines: allEngines, acpAgents } = useAcpAgents();
+  // --- Agent install hint (contextual, non-blocking) ----------------------
+  // Enabled agents whose CLI is missing are listed as "(未安装)" so the user
+  // can see them; picking one does not switch the conversation but shows the
+  // hint row. The conversation's own engine, if its CLI went missing, and the
+  // "nothing installed yet" reminder (Claude Code) get the same row.
+  const [pendingInstall, setPendingInstall] = useState<AgentEngineId | null>(null);
+  const [hintDismissed, setHintDismissed] = useState<AgentEngineId | null>(null);
+  const statusById = new Map<string, EngineStatus>((engineStatuses ?? []).map((s) => [s.id, s]));
+  const notInstalled = notInstalledEngineIds(allEngines, engineStatuses);
+  // A picked-but-not-installed agent stops being the hint target once its
+  // install went through (the grid refresh flips `available`).
+  const pending =
+    pendingInstall && statusById.get(pendingInstall)?.available === false ? pendingInstall : null;
+  const reminder =
+    installReminder && !reminderDismissedSession && statusById.get(installReminder)?.available === false
+      ? (installReminder as AgentEngineId)
+      : null;
+  const hintEngine: AgentEngineId | null = engine
+    ? (pending ??
+      (statusById.get(engine)?.available === false ? engine : null) ??
+      reminder)
+    : null;
+  const hintStatus = hintEngine ? statusById.get(hintEngine) : undefined;
+  const showHint = hintEngine !== null && hintDismissed !== hintEngine;
   const numberLocale = appLocale(currentLanguage);
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [workspaceDropdownOpen, setWorkspaceDropdownOpen] = useState(false);
@@ -692,6 +740,21 @@ export default function InputBar({
         </div>
 
         {/* Bottom action bar: Attach, Skills, Model */}
+        {showHint && hintEngine && onInstallEngine && onLoginEngine && onOpenSettings && (
+          <EngineInstallHint
+            engine={hintEngine}
+            status={hintStatus}
+            readyEngineIds={readyEngineIds}
+            isReminder={hintEngine === installReminder}
+            onInstall={onInstallEngine}
+            onLogin={onLoginEngine}
+            onOpenSettings={onOpenSettings}
+            onDismiss={() => {
+              setHintDismissed(hintEngine);
+              if (hintEngine === installReminder) reminderDismissedSession = true;
+            }}
+          />
+        )}
         <div className="flex items-center gap-0.5 mt-1 px-1">
           <div ref={workspaceWrapperRef} className="relative">
             <button
@@ -790,7 +853,15 @@ export default function InputBar({
             <select
               value={engine}
               onChange={(e) => {
-                onEngineChange(e.target.value as AgentEngineId);
+                const next = e.target.value as AgentEngineId;
+                if (notInstalled.has(next)) {
+                  // Not installed: surface the install hint instead of
+                  // switching the conversation to an unusable engine.
+                  setPendingInstall(next);
+                  setHintDismissed(null);
+                  return;
+                }
+                onEngineChange(next);
               }}
               disabled={engineLocked}
               title={engineLocked
@@ -805,14 +876,23 @@ export default function InputBar({
                   : "hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
               }`}
             >
-              {allEngines.filter(
-                (e) => readyEngineIds.includes(e.id) || e.id === engine,
-              ).map((e) => (
-                <option key={e.id} value={e.id}>
-                  {engineLabel(e.id, t)}
-                  {readyEngineIds.includes(e.id) ? "" : ` (${t("engines.notReady")})`}
-                </option>
-              ))}
+              {allEngines
+                .filter(
+                  (e) =>
+                    readyEngineIds.includes(e.id) ||
+                    e.id === engine ||
+                    notInstalled.has(e.id),
+                )
+                .map((e) => (
+                  <option key={e.id} value={e.id}>
+                    {engineLabel(e.id, t)}
+                    {notInstalled.has(e.id)
+                      ? ` (${t("engines.notInstalled")})`
+                      : readyEngineIds.includes(e.id)
+                        ? ""
+                        : ` (${t("engines.notReady")})`}
+                  </option>
+                ))}
             </select>
           )}
           {engine && (

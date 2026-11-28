@@ -198,6 +198,8 @@ export interface AcpCatalogEntry {
   command: string;
   args: string[];
   launchable: boolean;
+  /** Claude Code — listed first and badged as the recommended install. */
+  recommended: boolean;
 }
 
 /** Build the full engine list: native engines + ACP registry entries.
@@ -254,6 +256,65 @@ export interface EngineStatus {
   probe_error?: string | null;
   /** Verbatim probe transcript (stdout + stderr) for the raw-output viewer. */
   probe_raw_output?: string | null;
+  /** One-click install command for the engine's CLI, when Pixie knows one
+   *  (npm global / vendor installer). Absent for agents installed from their
+   *  own docs. */
+  install_command?: string;
+  /** Command the user authenticates with after install (`engine_login` runs
+   *  it detached where it can). */
+  login_command?: string;
+  /** Claude Code — the recommended agent: listed first and the one the
+   *  "nothing installed yet" reminder points to. */
+  recommended?: boolean;
+  /** Switched off by the owner in Settings (distinct from "not installed"). */
+  disabled?: boolean;
+}
+
+/** Reply of `check_engines_available`: the engine grid plus the engine id the
+ *  "no agent CLI installed yet" reminder should point at (null once any
+ *  ACP-capable CLI is installed). Decided in the backend. */
+export interface EnginesStatus {
+  engines: EngineStatus[];
+  installReminder: string | null;
+}
+
+/** True for engines that run through an agent CLI — the native aliases plus
+ *  `acp/*`. `builtin` is in-process and never counts as an installed agent. */
+export function isCliEngine(id: string): boolean {
+  return id !== "builtin";
+}
+
+/** Cheap-check state of an engine's CLI, as the install/login hints render it. */
+export type EngineInstallState =
+  | "disabled"
+  | "not-installed"
+  | "checking"
+  | "ready"
+  | "needs-login"
+  | "error";
+
+/** Classify one engine status for the "is the CLI installed / logged in"
+ *  hints. Pure: `knownReady` is the persisted ready memory (`readyEngineIds`
+ *  membership) so a cached-ready engine isn't asked to log in again. */
+export function engineInstallState(
+  status: EngineStatus | undefined,
+  knownReady: boolean,
+): EngineInstallState {
+  if (!status) return "checking";
+  if (status.disabled) return "disabled";
+  if (!status.available) return "not-installed";
+  switch (status.auth_state ?? "unknown") {
+    case "ready":
+      return "ready";
+    case "not_authenticated":
+      return knownReady ? "ready" : "needs-login";
+    case "unknown":
+      return knownReady ? "ready" : "checking";
+    // region_blocked / error / no_response: re-login won't help; the row shows
+    // the probe error.
+    default:
+      return knownReady ? "ready" : "error";
+  }
 }
 
 /** @deprecated Use EngineStatus — kept for gradual migration */
@@ -729,4 +790,23 @@ export interface KbSearchResult {
 export interface SearchIndexStats {
   doc_count: number;
   term_count: number;
+}
+
+/** Engines in the switcher's option list that are enabled but not installed:
+ *  they are listed (so the user can see them) with a "(not installed)" suffix,
+ *  and picking one opens the install hint instead of switching. `builtin` and
+ *  disabled agents never count. */
+export function notInstalledEngineIds(
+  allEngines: { id: string }[],
+  statuses: EngineStatus[] | null | undefined,
+): Set<string> {
+  const out = new Set<string>();
+  if (!statuses) return out;
+  const byId = new Map<string, EngineStatus>(statuses.map((s) => [s.id, s]));
+  for (const e of allEngines) {
+    if (!isCliEngine(e.id)) continue;
+    const s = byId.get(e.id);
+    if (s && !s.available && !s.disabled) out.add(e.id);
+  }
+  return out;
 }

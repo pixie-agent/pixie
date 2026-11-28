@@ -7,6 +7,7 @@ import type {
   Conversation,
   Message,
   EngineStatus,
+  EnginesStatus,
   AgentEngineId,
   ResponseChunk,
   ResponseDone,
@@ -528,6 +529,9 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
    *  registered for it, so this gets its own set). */
   const [compactingIds, setCompactingIds] = useState<Set<string>>(new Set());
   const [engineStatuses, setEngineStatuses] = useState<EngineStatus[] | null>(null);
+  /** Engine id the "no agent CLI installed yet" reminder points at (decided
+   *  by the backend from the same grid; null once any agent CLI is installed). */
+  const [installReminder, setInstallReminder] = useState<string | null>(null);
   /** Engine ids that have passed a readiness probe before (persisted). Lets a
    *  returning user enter the app without re-running a billable ping on launch. */
   const [knownReadyEngines, setKnownReadyEngines] = useState<AgentEngineId[]>(() =>
@@ -945,9 +949,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
 
   useEffect(() => {
     const load = () =>
-      invoke<EngineStatus[]>("check_engines_available")
-        .then((statuses) =>
-          setEngineStatuses((prev) => {
+      invoke<EnginesStatus>("check_engines_available")
+        .then(({ engines: statuses, installReminder: reminder }) => {
+          setInstallReminder(reminder);
+          return setEngineStatuses((prev) => {
             if (!prev) return statuses;
             // On registry-change reloads, keep already-resolved auth_state so
             // adding an agent doesn't re-probe (billable ping) every engine.
@@ -958,8 +963,8 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
               }
               return s;
             });
-          })
-        )
+          });
+        })
         .catch(() =>
           setEngineStatuses(
             AGENT_ENGINES.map((e) => ({
@@ -2103,7 +2108,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
 
   const refreshEngineStatuses = useCallback(async () => {
     try {
-      const fresh = await invoke<EngineStatus[]>("check_engines_available");
+      const { engines: fresh, installReminder: reminder } =
+        await invoke<EnginesStatus>("check_engines_available");
+      // A just-finished install changes the grid; the reminder follows it.
+      setInstallReminder(reminder);
       setEngineStatuses((prev) => {
         if (!prev) return fresh;
         // Preserve the probed auth_state across a cheap binary re-check, so
@@ -2204,12 +2212,17 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     [engineProbeFailures],
   );
 
-  /** One-click login: spawn the engine's login command (opens a browser). */
-  const engineLogin = useCallback(async (engineId: AgentEngineId) => {
+  /** One-click login: spawn the engine's login command (opens a browser).
+   *  Resolves null when the flow started, else the backend's message — e.g.
+   *  an agent that only signs in interactively gets an instruction to show
+   *  rather than a silently swallowed error. */
+  const engineLogin = useCallback(async (engineId: AgentEngineId): Promise<string | null> => {
     try {
       await invoke("engine_login", { engine: engineId });
+      return null;
     } catch (e) {
       console.error("[engine_login] failed", engineId, e);
+      return String(e);
     }
   }, []);
 
@@ -2256,6 +2269,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     isGenerating,
     generatingIds,
     engineStatuses,
+    installReminder,
     anyEngineAvailable,
     defaultEngine,
     setDefaultEngine,
