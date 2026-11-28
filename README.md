@@ -13,7 +13,7 @@
 
 Pixie is a thin, fast desktop shell for **agent CLIs you already have installed**. It does not ship its own model or API client — it spawns an external agent process, streams its JSON output, and renders it as a polished native app.
 
-Each conversation binds to an **engine** (today: [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Cursor Agent](https://cursor.com/docs/cli/overview), or [CodeBuddy](https://www.codebuddy.ai/docs/cli/quickstart)). You can mix engines across workspaces and sessions: one chat on Claude, another on Cursor, both running in parallel.
+Each conversation binds to an **engine**: either an **ACP agent** — any CLI that speaks the [Agent Client Protocol](https://agentclientprotocol.com) (Claude Code, Codex, Cursor Agent, CodeBuddy, Gemini CLI, …), added as a registry entry rather than new code — or the in-process `builtin` engine. You can mix engines across workspaces and sessions: one chat on Claude, another on Gemini, both running in parallel.
 
 Use Pixie for programming, office documents, data analysis, news, writing — wherever a headless agent CLI can act on files and tools in a folder you choose.
 
@@ -166,27 +166,24 @@ Pixie is a Tauri v2 app: a Rust backend that owns process and PTY lifecycle, plu
                            │  tokio::process (one child per conversation)
 ┌──────────────────────────┴────────────────────────────┐
 │  engine/  ·  pluggable agent backends                  │
-│    claude.rs   Claude Code  (--print stream-json)      │
-│    cursor.rs   Cursor Agent (--print stream-json)      │
-│    mod.rs      NormalizedEvent · spawn · parse_line    │
+│    acp.rs      every CLI agent, over ACP (JSON-RPC)     │
+│    builtin/    in-process engine (pixie-pi)             │
+│    mod.rs      NormalizedEvent · registry · install    │
 └───────────────────────────────────────────────────────┘
 ```
 
 How a message flows:
 
-- The frontend calls `invoke("send_message", { engine, conversationId, … })`. The backend picks the engine, spawns one process **per conversation**, and returns immediately.
-- Each NDJSON line is parsed into a **normalized event** (text delta, tool start/result, usage, done). The backend emits unified `agent-*` Tauri events.
+- The frontend calls `invoke("send_message", { engine, conversationId, … })`. The backend resolves the engine id, keeps one agent process alive **per conversation** (ACP: one JSON-RPC session reused across turns), and returns immediately.
+- Each protocol message is parsed into a **normalized event** (text delta, tool start/result, usage, done). The backend emits unified `agent-*` Tauri events.
 - `useChat` routes updates by `conversation_id` so parallel sessions stay independent.
-- `stop_generation` kills the child by PID without blocking the stream reader.
+- `stop_generation` cancels the turn (`session/cancel` on ACP agents, the cancel token on `builtin`) without blocking the stream reader.
 
 **Where state lives:** conversations (including per-session `engine`), workspaces, theme, and per-engine model config live in `localStorage`. Scheduled tasks and run history are persisted under the OS app-data directory. Session history is owned by each engine's CLI (`--session-id` / `--resume` for Claude; Cursor session ids tracked by Pixie).
 
-### Adding a new engine
+### Adding a new agent
 
-1. Add the engine id to `ENGINE_IDS` in `src-tauri/src/engine/mod.rs` and `AGENT_ENGINES` in `src/types.ts`.
-2. Implement `engine/<name>.rs`: `check_available`, `spawn_single`, `spawn_continue`, `parse_line`.
-3. Wire dispatch in `engine/mod.rs`.
-4. Add model-config fields in `ENGINE_MODEL_FIELDS` if the engine needs env overrides.
+Any ACP-compatible CLI is a registry entry, not code: add it in **Settings → ACP agents** (or `acp_agents` in `config.json`), or enable it from the catalog. To ship it built-in, add an `AcpAgentConfig` to `builtin_acp_agents()` in `src-tauri/src/engine/acp.rs`; install/login conventions for it live in the same file (`install_command_for`, `login_command_for`).
 
 ---
 
@@ -208,11 +205,9 @@ pixie/
 ├── src-tauri/
 │   ├── src/
 │   │   ├── engine/              # Pluggable agent backends
-│   │   │   ├── mod.rs           # NormalizedEvent, AgentProcess, dispatch
-│   │   │   ├── claude.rs
-│   │   │   ├── cursor.rs
-│   │   │   ├── codebuddy.rs
-│   │   │   ├── persistent.rs    # Long-lived session management
+│   │   │   ├── mod.rs           # NormalizedEvent, engine-id resolution, install
+│   │   │   ├── acp.rs           # ACP registry + JSON-RPC sessions (every CLI agent)
+│   │   │   ├── builtin/         # In-process engine
 │   │   │   └── shared.rs        # Shell env, binary discovery
 │   │   ├── search/              # Knowledge base search engine
 │   │   │   ├── mod.rs           # Index lifecycle, Tauri commands
