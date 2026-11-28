@@ -228,11 +228,26 @@ function isValidEngine(v: unknown): v is AgentEngineId {
 }
 
 /** Engine id from persisted data, mapped to what this build runs. A removed
- *  native id becomes its ACP agent id; unknown values fall back to `builtin`. */
+ *  native id becomes its ACP agent id; unknown values fall back to `builtin`
+ *  (a scalar choice such as `default_engine` must name SOME engine). */
 function persistedEngineId(raw: unknown): AgentEngineId {
   if (typeof raw !== "string") return "builtin";
   const canonical = canonicalEngineId(raw);
   return isValidEngine(canonical) ? canonical : "builtin";
+}
+
+/** Coerce a persisted LIST of engine ids (`known_ready_engines`), mapping
+ *  removed native ids onto their ACP agents. Unlike `persistedEngineId`, an
+ *  unknown id is dropped, not coerced to `builtin` — a garbage id in a list
+ *  of "previously ready" engines must not mark the builtin engine as ready. */
+function coerceEngineIds(raw: unknown): AgentEngineId[] {
+  if (!Array.isArray(raw)) return [];
+  const out = new Set<AgentEngineId>();
+  for (const v of raw) {
+    const canonical = typeof v === "string" ? canonicalEngineId(v) : null;
+    if (canonical !== null && isValidEngine(canonical)) out.add(canonical);
+  }
+  return [...out];
 }
 
 /** Map a conversation's engine off a removed native id (claude → acp/claude).
@@ -252,13 +267,6 @@ function isValidTheme(v: unknown): v is AppTheme {
 
 function isValidUiScale(v: unknown): v is UiScale {
   return typeof v === "number" && UI_SCALE_OPTIONS.some((option) => option === v);
-}
-
-/** Coerce a persisted `known_ready_engines` blob into a valid engine-id list,
- *  mapping removed native ids onto their ACP agents. */
-function coerceEngineIds(raw: unknown): AgentEngineId[] {
-  if (!Array.isArray(raw)) return [];
-  return raw.map(persistedEngineId).filter((id) => isValidEngine(id));
 }
 
 const VALID_AUTH_STATES = new Set([
@@ -289,20 +297,33 @@ function coerceEngineProbeFailures(raw: unknown): EngineProbeFailures {
   return out;
 }
 
-/** Env overrides now only exist for the builtin engine. Legacy configs stored
- *  per-engine (claude/cursor/…) are handled by the backend's startup
- *  migration, which moves them onto the matching ACP registry entry before the
- *  frontend ever loads — here we simply drop non-builtin keys. */
-function coerceEngineModelConfigs(raw: unknown): EngineModelConfigs {
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    const r = raw as Record<string, unknown>;
-    const builtin =
-      r.builtin && typeof r.builtin === "object" && !Array.isArray(r.builtin)
-        ? (r.builtin as EngineModelConfigs)
-        : {};
-    return { ...builtin };
+/** Persisted shape of `engine_model_configs`: `{ builtin: {…env}, <other engine>: {…} }`.
+ *  Only the builtin entry is read by the frontend. Every other key is kept
+ *  aside verbatim (`legacyEngineConfigs`) and written back: the backend's
+ *  startup migration moves them onto the matching ACP registry entry, which
+ *  may not have happened yet (a registry blob it could not read) or may run
+ *  on the NEXT launch (first run after the localStorage era). Dropping them
+ *  here would take an API key with them. */
+let legacyEngineConfigs: Record<string, unknown> = {};
+
+function splitEngineModelConfigs(raw: unknown): {
+  builtin: EngineModelConfigs;
+  legacy: Record<string, unknown>;
+} {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { builtin: {}, legacy: {} };
   }
-  return {};
+  const { builtin, ...legacy } = raw as Record<string, unknown>;
+  const own =
+    builtin && typeof builtin === "object" && !Array.isArray(builtin)
+      ? (builtin as EngineModelConfigs)
+      : {};
+  return { builtin: { ...own }, legacy };
+}
+
+/** Env overrides the frontend renders: the builtin engine's only. */
+function coerceEngineModelConfigs(raw: unknown): EngineModelConfigs {
+  return splitEngineModelConfigs(raw).builtin;
 }
 
 function coerceWorkspaces(raw: unknown): WorkspaceState[] {
@@ -346,7 +367,13 @@ function configToWire(c: AppConfig): ConfigWire {
     ui_scale: c.uiScale,
     system_prompt: c.systemPrompt,
     default_engine: c.defaultEngine,
-    engine_model_configs: c.engineModelConfigs,
+    // Nested by engine id — the shape both readers expect (`r.builtin` here,
+    // `engine_model_configs.builtin` / `.<legacy id>` in the backend's
+    // startup migration). Non-builtin keys are the preserved legacy entries.
+    engine_model_configs: {
+      ...legacyEngineConfigs,
+      builtin: c.engineModelConfigs,
+    },
     workspaces: c.workspaces,
     active_workspace_id: c.activeWorkspaceId,
     known_ready_engines: c.knownReadyEngines,
@@ -419,15 +446,19 @@ function migrateFromLocalStorage(): { config: AppConfig; history: HistoryEntry[]
     }
   }
 
-  // Engine model configs: builtin-only now (CLI engines take env from their
-  // ACP registry launch config). Legacy per-engine localStorage blobs collapse
-  // to their builtin slice; other engines' values are dropped here — the
-  // backend's startup migration already carried them into the registry.
+  // Engine model configs: the builtin slice is rendered by Settings; every
+  // other engine's values (per-engine localStorage blobs from before CLI
+  // agents took env from their ACP registry entry) are preserved in
+  // `legacyEngineConfigs` and written to config.json with the first save, so
+  // the backend's startup migration can move them onto the registry on the
+  // NEXT launch. Collapsing them here would drop their API keys.
   let engineModelConfigs = EMPTY_CONFIG.engineModelConfigs;
   try {
     const multi = localStorage.getItem("pixie-engine-model-configs");
     if (multi) {
-      engineModelConfigs = coerceEngineModelConfigs(JSON.parse(multi));
+      const split = splitEngineModelConfigs(JSON.parse(multi));
+      engineModelConfigs = split.builtin;
+      legacyEngineConfigs = split.legacy;
     } else {
       const legacy = localStorage.getItem("pixie-model-config");
       if (legacy) {
@@ -506,6 +537,9 @@ export async function bootstrap(): Promise<void> {
     }
   } else {
     config = wireToConfig(loadedConfig);
+    // Non-builtin entries the backend migration has not drained yet (it skips
+    // a registry blob it cannot read) ride along untouched on every save.
+    legacyEngineConfigs = splitEngineModelConfigs(loadedConfig?.engine_model_configs).legacy;
     // Removed native engine ids map onto their ACP agents (claude → acp/claude)
     // so old conversations keep opening; the rewrite is persisted on the next
     // history save. Nothing is dropped.
