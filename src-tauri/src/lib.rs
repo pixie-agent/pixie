@@ -91,6 +91,10 @@ pub struct AppConfig {
 /// rewrites `config.json` only when something actually moved. Returns the
 /// (possibly emptied) remaining engine_model_configs blob for the caller to
 /// persist.
+///
+/// A value that is already present in the registry entry's `env` wins (it is
+/// the more specific source); the dropped legacy value is logged by NAME —
+/// these maps carry API keys, so values never reach the log.
 fn migrate_engine_env_into_acp_registry(
     mut engine_configs: serde_json::Value,
     agents: &mut Vec<engine::acp::AcpAgentConfig>,
@@ -128,12 +132,24 @@ fn migrate_engine_env_into_acp_registry(
         // Every key of an aliased engine is drained — the map has no role for
         // ACP-executed engines after migration.
         let mut count = 0usize;
+        let mut kept_from_registry: Vec<&str> = Vec::new();
         for (k, v) in map.iter() {
             let val = v.as_str().unwrap_or_default();
-            if !val.is_empty() && !agent.env.contains_key(k) {
+            if val.is_empty() {
+                continue;
+            }
+            if agent.env.contains_key(k) {
+                kept_from_registry.push(k);
+            } else {
                 agent.env.insert(k.clone(), val.to_string());
                 count += 1;
             }
+        }
+        if !kept_from_registry.is_empty() {
+            log::warn!(
+                "[migrate] engine_model_configs.{engine_id}: registry env already sets {} — kept the registry value, dropped the legacy one",
+                kept_from_registry.join(", ")
+            );
         }
         map.clear();
         moved_total.push((engine_id.clone(), agent.key.clone(), count));
@@ -144,6 +160,77 @@ fn migrate_engine_env_into_acp_registry(
         );
     }
     engine_configs
+}
+
+/// The registry state `config.json` yields at startup, before any engine
+/// command can run.
+struct StartupRegistry {
+    /// Entries to hand to `engine::acp::load_registry`.
+    entries: Vec<engine::acp::AcpAgentConfig>,
+    /// The rewritten config to persist — `Some` only when the env migration
+    /// actually moved something.
+    rewritten: Option<AppConfig>,
+}
+
+/// Parse the persisted ACP registry, run the legacy-env migration against it,
+/// and decide whether `config.json` needs rewriting. Pure (no I/O), so the
+/// edge cases are unit-testable.
+///
+/// A registry blob this build cannot parse is left exactly as it is: the
+/// migration is skipped for that file rather than persisting a registry
+/// rebuilt from the built-in list over the user's (partly recoverable) entries,
+/// and the legacy env stays in `engine_model_configs` until the blob is fixed.
+fn prepare_startup_registry(mut cfg: AppConfig) -> StartupRegistry {
+    let raw = cfg.acp_agents.take();
+    let mut entries = match raw
+        .as_ref()
+        .map(|v| serde_json::from_value::<Vec<engine::acp::AcpAgentConfig>>(v.clone()))
+    {
+        // No registry blob yet (first run): start from the built-in list, and
+        // let the migration seed the persisted one.
+        None => Vec::new(),
+        Some(Ok(entries)) => entries,
+        Some(Err(_)) => {
+            log::warn!(
+                "[setup] acp_agents in config.json is not a valid agent list; keeping the file as is and skipping the legacy env migration"
+            );
+            return StartupRegistry {
+                entries: Vec::new(),
+                rewritten: None,
+            };
+        }
+    };
+    let original = cfg.engine_model_configs.clone();
+    cfg.engine_model_configs =
+        migrate_engine_env_into_acp_registry(cfg.engine_model_configs, &mut entries);
+    if cfg.engine_model_configs == original {
+        return StartupRegistry {
+            entries,
+            rewritten: None,
+        };
+    }
+    // The receiving agent entries changed too — persist them together with
+    // the drained map so the moved env survives restarts. If that cannot be
+    // serialized, write nothing: a config with the map drained but the env
+    // not saved would lose the keys.
+    match serde_json::to_value(&entries) {
+        Ok(v) => {
+            cfg.acp_agents = Some(v);
+            StartupRegistry {
+                entries,
+                rewritten: Some(cfg),
+            }
+        }
+        Err(e) => {
+            log::warn!(
+                "[migrate] failed to serialize migrated ACP agents ({e}); config left unchanged"
+            );
+            StartupRegistry {
+                entries,
+                rewritten: None,
+            }
+        }
+    }
 }
 
 /// One line of `history.jsonl`: a conversation (full, with messages) and the
@@ -1459,7 +1546,7 @@ async fn send_message(
                         return;
                     }
                 };
-                match AcpSession::spawn(config, workspace_owned.as_deref()).await {
+                match AcpSession::spawn(config.clone(), workspace_owned.as_deref()).await {
                     Ok(mut session) => {
                         // resume: load the remembered agent-side session id.
                         // An empty id means "nothing usable" — resolve_session_id
@@ -1507,9 +1594,7 @@ async fn send_message(
                                 "agent-error",
                                 ResponseError {
                                     conversation_id: conv_id.clone(),
-                                    error: format!(
-                                        "Failed to establish ACP session: {e}. {diagnosis}"
-                                    ),
+                                    error: acp_setup_failure_message(&config, e, &diagnosis).await,
                                 },
                             );
                             return;
@@ -6602,6 +6687,21 @@ async fn save_acp_agents(
 ) -> Result<Vec<engine::acp::AcpAgentConfig>, String> {
     // Persist the user list (registry_agents() also contains built-ins; the
     // user blob is what round-trips — load_registry re-adds built-ins).
+    //
+    // Never replace a registry this build cannot read: every caller builds its
+    // list from what the backend already parsed, so saving it over an
+    // unparseable blob would silently drop whatever entries the blob holds.
+    if let Some(blob) = load_app_config(app.clone())
+        .await?
+        .and_then(|c| c.acp_agents)
+    {
+        if serde_json::from_value::<Vec<engine::acp::AcpAgentConfig>>(blob).is_err() {
+            return Err(
+                "config.json has an `acp_agents` entry Pixie cannot read; fix or remove it before changing agents"
+                    .to_string(),
+            );
+        }
+    }
     let user_blob = serde_json::to_value(&agents).map_err(|e| e.to_string())?;
     engine::acp::load_registry(agents);
     let mut cfg = load_app_config(app.clone()).await?.unwrap_or_default();
@@ -6977,6 +7077,35 @@ enum AcpHeadlessOutcome {
 ///
 /// `on_events` receives every normalized event live (loop iterations stream
 /// into their conversation; scheduled tasks pass a no-op).
+/// The user-facing message for a failed ACP session setup. When the agent's
+/// own detection says its CLI is missing (an adapter can launch through `npx`
+/// while the `claude` it drives is absent), say so and point at the install
+/// command — the protocol error alone ("ACP session/new failed: …") does not
+/// tell the user what to do. Detection is only consulted on this failure path,
+/// so a working setup is never blocked by a false negative.
+async fn acp_setup_failure_message(
+    config: &engine::acp::AcpAgentConfig,
+    err: &anyhow::Error,
+    diagnosis: &str,
+) -> String {
+    let base = format!("Failed to establish ACP session: {err}. {diagnosis}");
+    let status = engine::acp::check_available(config).await;
+    if status.available || status.disabled {
+        return base;
+    }
+    let reason = status.error.unwrap_or_default();
+    let hint = match status.install_command {
+        Some(cmd) => {
+            format!("Install it with `{cmd}` or from the agent's own docs, then try again.")
+        }
+        None => "Install it from the agent's own docs, then try again.".to_string(),
+    };
+    format!(
+        "{} is not installed ({reason}). {hint} ({base})",
+        config.label
+    )
+}
+
 async fn run_acp_headless_turn<F>(
     app: &AppHandle,
     engine_id: &str,
@@ -7029,7 +7158,8 @@ where
                     return AcpHeadlessOutcome::Errored(format!("Unknown ACP agent: {engine_id}"));
                 }
             };
-            match AcpSession::spawn(config, workspace).await {
+            // Cloned so the config stays available to explain a setup failure.
+            match AcpSession::spawn(config.clone(), workspace).await {
                 Ok(mut session) => {
                     // Resume a previously remembered agent-side id when there
                     // is one (loop continuity). Never feed the bare
@@ -7048,11 +7178,11 @@ where
                             .ensure_session(workspace, None, &initial_model_options)
                             .await;
                     }
-                    if let Err(e) = setup_result {
+                    if let Err(ref e) = setup_result {
                         let diagnosis = session.stderr_tail();
-                        return AcpHeadlessOutcome::Errored(format!(
-                            "Failed to establish ACP session: {e}. {diagnosis}"
-                        ));
+                        return AcpHeadlessOutcome::Errored(
+                            acp_setup_failure_message(&config, e, &diagnosis).await,
+                        );
                     }
                     if let Err(e) = session.send_message(prompt, &[]).await {
                         return AcpHeadlessOutcome::Errored(format!("Failed to send message: {e}"));
@@ -8402,44 +8532,9 @@ async fn run_loop_iteration(
     };
 
     // Resolve the task's engine: legacy native ids map onto their ACP agent.
-    let engine_id: &str = match engine::normalize_engine_id(&task.engine) {
-        Ok(id) => id,
-        Err(e) => {
-            // A task naming an engine that no longer exists (a removed native
-            // id with no ACP agent behind it): fail the iteration, loudly.
-            let message = format!("Unknown agent engine '{}': {e}", task.engine);
-            log::error!("[loop] '{}': {}", task.name, message);
-            let _ = app.emit(
-                "agent-error",
-                ResponseError {
-                    conversation_id: conversation_id.clone(),
-                    error: message.clone(),
-                },
-            );
-            record_loop_iteration(
-                app,
-                LoopIterationRecord {
-                    id: conversation_id,
-                    loop_task_id: task.id.clone(),
-                    iteration: task.iteration + 1,
-                    prompt: prompt.clone(),
-                    result: message,
-                    status: "error".into(),
-                    started_at: started.to_rfc3339(),
-                    finished_at: Utc::now().to_rfc3339(),
-                    exit_met: false,
-                    progress_snapshot: None,
-                },
-            );
-            return LoopIterationOutcome {
-                prompt,
-                result: String::new(),
-                status: "error".into(),
-                exit_met: false,
-                unchanged_streak: 0,
-            };
-        }
-    };
+    // An unresolvable one is handled AFTER `loop-iteration-started` below, so
+    // the iteration's conversation exists by the time its agent-error arrives.
+    let resolved_engine = engine::normalize_engine_id(&task.engine);
     let workspace = match ensure_directory_no_symlink(Path::new(&task.workspace), "Loop workspace")
     {
         Ok(path) => path.to_string_lossy().to_string(),
@@ -8486,7 +8581,10 @@ async fn run_loop_iteration(
         "[loop] '{}' iter {}: spawning {} (prompt_len={}, prev_result_len={})",
         task.name,
         task.iteration + 1,
-        engine_id,
+        resolved_engine
+            .as_ref()
+            .copied()
+            .unwrap_or(task.engine.as_str()),
         prompt.len(),
         task.last_result.as_deref().map(str::len).unwrap_or(0),
     );
@@ -8503,10 +8601,51 @@ async fn run_loop_iteration(
             "iteration": task.iteration + 1,
             "conversation_id": conversation_id,
             "workspace": workspace,
-            "engine": engine_id,
+            // The stored id when it no longer resolves, so the conversation
+            // still carries what the task asked for.
+            "engine": resolved_engine.as_ref().copied().unwrap_or(task.engine.as_str()),
             "prompt": prompt,
         }),
     );
+
+    let engine_id: &str = match resolved_engine {
+        Ok(id) => id,
+        Err(e) => {
+            // A task naming an engine that no longer exists (a removed native
+            // id with no ACP agent behind it): fail the iteration, loudly.
+            let message = format!("Unknown agent engine '{}': {e}", task.engine);
+            log::error!("[loop] '{}': {}", task.name, message);
+            let _ = app.emit(
+                "agent-error",
+                ResponseError {
+                    conversation_id: conversation_id.clone(),
+                    error: message.clone(),
+                },
+            );
+            record_loop_iteration(
+                app,
+                LoopIterationRecord {
+                    id: conversation_id,
+                    loop_task_id: task.id.clone(),
+                    iteration: task.iteration + 1,
+                    prompt: prompt.clone(),
+                    result: message,
+                    status: "error".into(),
+                    started_at: started.to_rfc3339(),
+                    finished_at: Utc::now().to_rfc3339(),
+                    exit_met: false,
+                    progress_snapshot: None,
+                },
+            );
+            return LoopIterationOutcome {
+                prompt,
+                result: String::new(),
+                status: "error".into(),
+                exit_met: false,
+                unchanged_streak: 0,
+            };
+        }
+    };
 
     if engine_id == "builtin" {
         return run_builtin_loop_iteration(app, task, &workspace, conversation_id, prompt, started)
@@ -9385,63 +9524,13 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
-            // Load the ACP agent registry from config.json (user-defined launch
-            // configs) before any engine command can reference an acp/* id.
-            match read_local_data_file_if_exists(app.handle(), APP_CONFIG_FILE, "config") {
-                Ok(Some(content)) => {
-                    let mut cfg: AppConfig = serde_json::from_str(&content).unwrap_or_default();
-                    let entries: Vec<engine::acp::AcpAgentConfig> = cfg
-                        .acp_agents
-                        .as_ref()
-                        .and_then(|v| serde_json::from_value(v.clone()).ok())
-                        .unwrap_or_default();
-                    // One-time migration: per-engine env overrides move onto
-                    // the matching registry agent's launch env.
-                    let mut entries = entries;
-                    let original_configs = cfg.engine_model_configs.clone();
-                    cfg.engine_model_configs =
-                        migrate_engine_env_into_acp_registry(cfg.engine_model_configs, &mut entries);
-                    let migrated = cfg.engine_model_configs != original_configs;
-                    if migrated {
-                        // The receiving agent entries changed too — persist
-                        // them so the moved env survives restarts.
-                        if let Ok(v) = serde_json::to_value(&entries) {
-                            cfg.acp_agents = Some(v);
-                        } else {
-                            log::warn!("[migrate] failed to serialize migrated ACP agents");
-                        }
-                    }
-                    engine::acp::load_registry(entries);
-                    log::info!(
-                        "[setup] ACP registry loaded: {} agents",
-                        engine::acp::registry_agents().len()
-                    );
-                    // Persist the migration so it runs only once.
-                    if migrated {
-                        if let Ok(json) = serde_json::to_string_pretty(&cfg) {
-                            match local_data_file_path(app.handle(), APP_CONFIG_FILE, "config") {
-                                Ok(path) => {
-                                    if let Err(e) = atomic_write(&path, &json) {
-                                        log::warn!("[migrate] failed to persist config: {e}");
-                                    }
-                                }
-                                Err(e) => log::warn!("[migrate] failed to resolve config path: {e}"),
-                            }
-                        }
-                    }
-                }
-                Ok(None) => {
-                    engine::acp::load_registry(Vec::new());
-                }
-                Err(e) => {
-                    log::warn!("[setup] failed to read config for ACP registry: {e}");
-                    engine::acp::load_registry(Vec::new());
-                }
-            }
-            // Logging: always write to a rotating file in the app data dir
-            // (alongside config.json / loop_tasks.json) so every run — including
-            // release and scheduled loops — is observable. Debug builds also
-            // mirror to stdout for the `pnpm tauri dev` terminal.
+            // Logging comes FIRST: the registry load and the legacy-env
+            // migration below report what they did (and what they refused to
+            // do) through `log`, and a logger installed later would drop it.
+            // Always write to a rotating file in the app data dir (alongside
+            // config.json / loop_tasks.json) so every run — including release
+            // and scheduled loops — is observable. Debug builds also mirror to
+            // stdout for the `pnpm tauri dev` terminal.
             {
                 let mut targets: Vec<tauri_plugin_log::Target> = Vec::new();
                 let mut log_path: Option<PathBuf> = None;
@@ -9473,6 +9562,38 @@ pub fn run() {
                     );
                     if let Some(p) = log_path {
                         log::info!("[startup] logging to {}", p.display());
+                    }
+                }
+            }
+
+            // Load the ACP agent registry from config.json (user-defined launch
+            // configs) before any engine command can reference an acp/* id.
+            let startup = match read_local_data_file_if_exists(app.handle(), APP_CONFIG_FILE, "config")
+            {
+                Ok(Some(content)) => prepare_startup_registry(
+                    serde_json::from_str(&content).unwrap_or_default(),
+                ),
+                Ok(None) => prepare_startup_registry(AppConfig::default()),
+                Err(e) => {
+                    log::warn!("[setup] failed to read config for ACP registry: {e}");
+                    prepare_startup_registry(AppConfig::default())
+                }
+            };
+            engine::acp::load_registry(startup.entries);
+            log::info!(
+                "[setup] ACP registry loaded: {} agents",
+                engine::acp::registry_agents().len()
+            );
+            // Persist a legacy-env migration so it runs only once.
+            if let Some(cfg) = startup.rewritten {
+                if let Ok(json) = serde_json::to_string_pretty(&cfg) {
+                    match local_data_file_path(app.handle(), APP_CONFIG_FILE, "config") {
+                        Ok(path) => {
+                            if let Err(e) = atomic_write(&path, &json) {
+                                log::warn!("[migrate] failed to persist config: {e}");
+                            }
+                        }
+                        Err(e) => log::warn!("[migrate] failed to resolve config path: {e}"),
                     }
                 }
             }
@@ -9826,6 +9947,159 @@ mod tests {
             &mut no_agents,
         );
         assert!(out.as_object().unwrap().contains_key("claude"));
+    }
+
+    fn agent(key: &str, env: &[(&str, &str)]) -> engine::acp::AcpAgentConfig {
+        engine::acp::AcpAgentConfig {
+            key: key.into(),
+            label: key.into(),
+            command: format!("{key}-acp"),
+            args: vec![],
+            env: env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            probe_message: "ping".into(),
+            enabled: true,
+        }
+    }
+
+    /// Keys that are neither `builtin` nor a legacy native id have nowhere to
+    /// go; they are left on disk untouched rather than silently dropped.
+    #[test]
+    fn migrate_leaves_unknown_engine_keys_alone() {
+        let engine_configs = serde_json::json!({
+            "some-old-engine": { "API_KEY": "keep-me" },
+            "gemini": { "GEMINI_API_KEY": "never-a-native-id" },
+            "claude": { "ANTHROPIC_API_KEY": "sk-move" }
+        });
+        let mut agents = vec![];
+        let out = migrate_engine_env_into_acp_registry(engine_configs, &mut agents);
+        let obj = out.as_object().unwrap();
+        assert_eq!(obj.get("some-old-engine").unwrap()["API_KEY"], "keep-me");
+        assert_eq!(
+            obj.get("gemini").unwrap()["GEMINI_API_KEY"],
+            "never-a-native-id"
+        );
+        assert!(obj.get("claude").unwrap().as_object().unwrap().is_empty());
+    }
+
+    /// No user entry for the legacy key yet: the built-in alias is cloned so
+    /// the migrated env has a persistent home.
+    #[test]
+    fn migrate_clones_the_builtin_entry_when_the_user_has_none() {
+        let mut agents = vec![];
+        let out = migrate_engine_env_into_acp_registry(
+            serde_json::json!({ "codex": { "OPENAI_BASE_URL": "https://relay" } }),
+            &mut agents,
+        );
+        assert!(out["codex"].as_object().unwrap().is_empty());
+        let codex = agents
+            .iter()
+            .find(|a| a.key == "codex")
+            .expect("codex entry cloned from the built-in list");
+        assert_eq!(
+            codex.env.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("https://relay")
+        );
+        assert_eq!(
+            codex.command, "npx",
+            "cloned from the built-in launch config"
+        );
+    }
+
+    /// Registry env is the more specific source, so it wins; the legacy value
+    /// is dropped (by name in the log) and the key is still drained.
+    #[test]
+    fn migrate_registry_env_wins_over_legacy_value() {
+        let mut agents = vec![agent(
+            "claude",
+            &[("ANTHROPIC_BASE_URL", "https://registry")],
+        )];
+        let out = migrate_engine_env_into_acp_registry(
+            serde_json::json!({ "claude": { "ANTHROPIC_BASE_URL": "https://legacy" } }),
+            &mut agents,
+        );
+        assert!(out["claude"].as_object().unwrap().is_empty());
+        assert_eq!(
+            agents[0].env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("https://registry")
+        );
+    }
+
+    fn config_with(
+        acp_agents: Option<serde_json::Value>,
+        engine_model_configs: serde_json::Value,
+    ) -> AppConfig {
+        AppConfig {
+            acp_agents,
+            engine_model_configs,
+            ..AppConfig::default()
+        }
+    }
+
+    /// Startup with no registry blob + a legacy claude key: the migration
+    /// clones the built-in entry, moves the key there and asks for a rewrite.
+    #[test]
+    fn startup_migrates_legacy_env_into_a_fresh_registry_entry() {
+        let startup = prepare_startup_registry(config_with(
+            None,
+            serde_json::json!({ "claude": { "ANTHROPIC_API_KEY": "sk-moved" } }),
+        ));
+        assert!(startup.rewritten.is_some(), "config must be rewritten");
+        let claude = startup
+            .entries
+            .iter()
+            .find(|a| a.key == "claude")
+            .expect("claude entry");
+        assert_eq!(
+            claude.env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("sk-moved")
+        );
+        let cfg = startup.rewritten.unwrap();
+        assert!(cfg.engine_model_configs["claude"]
+            .as_object()
+            .unwrap()
+            .is_empty());
+        assert_eq!(cfg.acp_agents.unwrap()[0]["key"], "claude");
+    }
+
+    /// Nothing to migrate: the config is not rewritten (so a user blob is
+    /// never re-serialized needlessly).
+    #[test]
+    fn startup_does_not_rewrite_when_nothing_moved() {
+        let blob = serde_json::json!([{ "key": "myagent", "command": "my-agent-bin" }]);
+        let startup = prepare_startup_registry(config_with(
+            Some(blob.clone()),
+            serde_json::json!({ "builtin": { "ANTHROPIC_API_KEY": "sk" } }),
+        ));
+        assert!(startup.rewritten.is_none());
+        assert!(startup.entries.iter().any(|a| a.key == "myagent"));
+    }
+
+    /// A registry this build cannot parse must not be overwritten by a list
+    /// rebuilt without its entries — the migration is skipped for that file.
+    #[test]
+    fn startup_skips_the_migration_when_the_registry_is_unreadable() {
+        let startup = prepare_startup_registry(config_with(
+            // `command` is mandatory: this entry does not deserialize.
+            Some(serde_json::json!([{ "key": "hand-edited" }])),
+            serde_json::json!({ "claude": { "ANTHROPIC_API_KEY": "sk-stays-put" } }),
+        ));
+        assert!(startup.rewritten.is_none(), "config.json must stay as is");
+        assert!(startup.entries.is_empty());
+    }
+
+    /// A hand-edited entry without a label must not make the whole blob
+    /// unreadable (`load_registry` fills the label in from the key).
+    #[test]
+    fn agent_config_label_defaults_so_a_partly_valid_registry_still_parses() {
+        let agents: Vec<engine::acp::AcpAgentConfig> = serde_json::from_value(serde_json::json!([
+            { "key": "custom", "command": "custom-acp", "args": ["--acp"] }
+        ]))
+        .expect("parses without a label");
+        assert_eq!(agents[0].label, "");
+        assert!(agents[0].enabled);
     }
 
     #[test]

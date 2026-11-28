@@ -47,7 +47,10 @@ use super::{
 pub struct AcpAgentConfig {
     /// Stable engine id used everywhere ("acp/<key>").
     pub key: String,
-    /// Human-readable display name (shown in the picker).
+    /// Human-readable display name (shown in the picker). Defaults to the key
+    /// (`load_registry` fills it in), so a hand-edited entry without a label
+    /// does not make the whole registry blob fail to parse.
+    #[serde(default)]
     pub label: String,
     /// Binary to launch. Either a bare name resolved on PATH (like the other
     /// engines do) or an absolute path.
