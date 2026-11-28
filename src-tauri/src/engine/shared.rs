@@ -15,8 +15,8 @@ pub const ENV_EXACT: &[&str] = &[
     "TMPDIR",
     "NODE_EXTRA_CA_CERTS",
     "PATH",
-    // Proxy variables (both cases): engines like codex are geo-restricted, and
-    // without these the engine child can't use the user's proxy even when the
+    // Proxy variables (both cases): agents like codex are geo-restricted, and
+    // without these the agent child can't use the user's proxy even when the
     // shell has one — the probe then 403s with a region block.
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -70,11 +70,6 @@ pub fn set_engine_model_config(engine: &str, config: HashMap<String, String>) {
     if let Ok(mut guard) = get_model_configs().lock() {
         guard.insert(engine.to_string(), config);
     }
-}
-
-/// Legacy: treat as Claude engine config.
-pub fn set_model_config_overrides(config: HashMap<String, String>) {
-    set_engine_model_config("claude", config);
 }
 
 /// Get a single config value for an engine by key.
@@ -216,13 +211,6 @@ pub fn candidate_paths() -> Vec<PathBuf> {
     let process_path = std::env::var("PATH").ok();
     let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
     resolve_candidate_dirs(process_path.as_deref(), None, &home)
-}
-
-pub fn find_binary(names: &[&str], tool_label: &str) -> anyhow::Result<PathBuf> {
-    match search_dirs(&candidate_paths(), names) {
-        Some(path) => Ok(path),
-        None => bail_not_found(names, tool_label, &candidate_paths()),
-    }
 }
 
 fn bail_not_found(names: &[&str], tool_label: &str, dirs: &[PathBuf]) -> anyhow::Result<PathBuf> {
@@ -410,7 +398,9 @@ pub fn detach_from_controlling_terminal(cmd: &mut tokio::process::Command) {
 #[cfg(not(unix))]
 pub fn detach_from_controlling_terminal(_cmd: &mut tokio::process::Command) {}
 
-/// Merge process env + login-shell env, filtered by prefix/exact keys.
+/// Merge process env + login-shell env, filtered by prefix/exact keys. This
+/// is what makes an agent CLI find the API keys and endpoints the user set in
+/// their shell profile, no matter which engine launches it.
 pub async fn collect_env(
     engine_id: &str,
     prefixes: &[&str],
@@ -438,49 +428,6 @@ pub async fn collect_env(
     extend_path(&mut merged);
     apply_engine_model_config_overrides(engine_id, &mut merged);
     merged
-}
-
-pub async fn run_with_env(
-    binary: &Path,
-    args: &[&str],
-    env: &HashMap<String, String>,
-) -> anyhow::Result<std::process::Output> {
-    let mut cmd = engine_command(binary);
-    cmd.args(args);
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-    cmd.output()
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to execute {}: {e}", binary.display()))
-}
-
-/// Spawn a one-shot agent process for a readiness/auth probe. Unlike the
-/// streaming spawns in each engine module, this **captures stderr** — auth
-/// failures typically exit non-zero with the error on stderr before any
-/// stream-json is emitted — and runs detached from the controlling terminal.
-pub async fn spawn_probe_child(
-    binary: PathBuf,
-    args: &[String],
-    message: &str,
-    cwd: Option<&str>,
-    env: &HashMap<String, String>,
-) -> anyhow::Result<tokio::process::Child> {
-    let mut cmd = engine_command(&binary);
-    cmd.args(args)
-        .arg(message)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-    detach_from_controlling_terminal(&mut cmd);
-    cmd.spawn()
-        .map_err(|e| anyhow::anyhow!("failed to spawn probe process: {e}"))
 }
 
 /// Spawn an engine command fire-and-forget (used for the one-click login flow).
@@ -556,42 +503,29 @@ pub fn truncate_text(text: &str, max: usize) -> String {
     format!("{truncated}… (truncated)")
 }
 
-/// Lines that are safe to ignore before JSON parsing (CodeBuddy emits many of these).
-pub fn is_ignorable_stream_line(line: &str) -> bool {
-    let line = line.trim();
-    line.is_empty()
-        || line.contains(r#""type":"file-history-snapshot""#)
-        || line.contains(r#""type":"system","subtype":"status""#)
-}
-
-pub fn u64_field(obj: &serde_json::Value, key: &str) -> u64 {
-    obj.get(key)
-        .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|i| i.max(0) as u64)))
-        .unwrap_or(0)
-}
-
-pub fn extract_result_text(value: Option<&serde_json::Value>) -> Option<String> {
-    match value {
-        Some(serde_json::Value::String(s)) => Some(truncate_text(s, MAX_TOOL_RESULT_CHARS)),
-        Some(serde_json::Value::Array(arr)) => {
-            let mut buf = String::new();
-            for block in arr {
-                if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
-                    if !buf.is_empty() {
-                        buf.push('\n');
-                    }
-                    buf.push_str(text);
-                }
-            }
-            if buf.is_empty() {
-                None
-            } else {
-                Some(truncate_text(&buf, MAX_TOOL_RESULT_CHARS))
-            }
-        }
-        Some(other) => Some(truncate_text(&other.to_string(), MAX_TOOL_RESULT_CHARS)),
-        None => None,
+/// Run a CLI to completion and return its stdout, failing with the child's
+/// own stderr/stdout when it exits non-zero. Used for the one-shot native
+/// CLI features that stay outside the agent turn path (plugin management).
+pub async fn run_cli_command(
+    binary: &Path,
+    args: &[String],
+    env: &HashMap<String, String>,
+) -> anyhow::Result<String> {
+    let mut cmd = engine_command(binary);
+    cmd.args(args);
+    for (k, v) in env {
+        cmd.env(k, v);
     }
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to execute {}: {e}", binary.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        anyhow::bail!("{}", if stderr.is_empty() { stdout } else { stderr });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
 #[cfg(test)]

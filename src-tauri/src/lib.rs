@@ -5,17 +5,12 @@ mod search;
 mod summarizer;
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
-use engine::acp::{AcpSession, AcpSessionMap};
+use engine::acp::{AcpSession, AcpSessionMap, TurnOutcome, IDLE_TIMEOUT, MAX_SESSIONS};
 use engine::builtin::{init_builtin_sessions, BuiltinSession, BuiltinSessionMap};
-use engine::persistent::{
-    self as ps, read_persistent_turn, PersistentSession, SessionMap, TurnOutcome, IDLE_TIMEOUT,
-    MAX_SESSIONS, MAX_TURN_RETRIES,
-};
 use engine::{
     bind_conversation_engine, check_all_engines, clear_session_id, conversation_engine_id,
-    init_conversation_engine_map, normalize_engine_id, read_child_stream, remember_session_id,
-    resolve_session_id, set_conversation_model, spawn_continue, spawn_headless, spawn_single,
-    AgentProcess, ConversationEngineMap, EngineStatus, NormalizedEvent, SharedAgentProcess,
+    init_conversation_engine_map, normalize_engine_id, remember_session_id, resolve_session_id,
+    set_conversation_model, ConversationEngineMap, EngineStatus, NormalizedEvent,
 };
 use pty::PtyMap;
 use serde::{Deserialize, Serialize};
@@ -78,10 +73,10 @@ pub struct AppConfig {
     pub acp_agents: Option<serde_json::Value>,
 }
 
-/// One-time migration: since the unified-ACP switch, every CLI engine launches
-/// through the ACP registry, so per-engine env vars belong to each registry
-/// agent's launch config — not a separate `engine_model_configs` map keyed by
-/// native engine id. Move any stored overrides onto the matching registry
+/// One-time migration: every agent CLI launches through the ACP registry, so
+/// per-engine env vars belong to each registry agent's launch config — not a
+/// separate `engine_model_configs` map keyed by a (since removed) native
+/// engine id. Move any stored overrides onto the matching registry
 /// entry (registry `env` wins on conflict: it is the more specific source) and
 /// drop the moved keys from the old map. `builtin` stays where it is: it is
 /// the one engine that never spawns a child process, so it has no registry
@@ -111,7 +106,7 @@ fn migrate_engine_env_into_acp_registry(
         if map.is_empty() {
             continue;
         }
-        let Some(key) = engine::native_engine_acp_key(engine_id) else {
+        let Some(key) = engine::legacy_engine_acp_key(engine_id) else {
             continue; // builtin / unknown: leave untouched
         };
         // Land on the existing user entry, or clone the built-in alias entry
@@ -153,7 +148,9 @@ fn migrate_engine_env_into_acp_registry(
 
 /// One line of `history.jsonl`: a conversation (full, with messages) and the
 /// workspace path it belongs to. The conversation is an opaque JSON value so the
-/// frontend stays the single source of truth for the message schema.
+/// frontend stays the single source of truth for the message schema — including
+/// its `engine` field, which the frontend maps from legacy native ids onto the
+/// matching ACP agent as it loads (see `canonicalEngineId` in `src/types.ts`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub workspace_id: String,
@@ -401,19 +398,6 @@ pub struct ResponseSession {
     pub session_id: String,
 }
 
-/// Notification that a persistent turn crashed mid-stream and the backend is
-/// transparently retrying it with `--resume` before surfacing any error. The
-/// frontend must DISCARD the partial content/tools/thinking it already
-/// accumulated for the current assistant message: the retried turn produces a
-/// fresh response, and without a reset the partial text from the failed attempt
-/// would be left prefixed to the new response (garbled, duplicated output).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ResponseRetry {
-    pub conversation_id: String,
-    /// Which retry attempt this is (1-based).
-    pub attempt: u32,
-}
-
 /// Live tool-use activity (a tool starting or its result arriving) for real-time progress.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseTool {
@@ -448,14 +432,6 @@ pub struct ResponseUsage {
     pub num_turns: Option<u64>,
     pub model: Option<String>,
     pub stop_reason: Option<String>,
-}
-
-/// Emitted when the CLI compacts the conversation (manual /compact or auto).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ResponseCompact {
-    pub conversation_id: String,
-    pub trigger: String,
-    pub pre_tokens: u64,
 }
 
 /// ACP ID-addressed compaction lifecycle transitions (`compaction_update`):
@@ -528,13 +504,6 @@ pub struct ResponseSubagentActivity {
     pub tool: Option<ResponseTool>,
 }
 
-/// Live thinking-budget token estimate.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ResponseThinking {
-    pub conversation_id: String,
-    pub tokens: u64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseError {
     pub conversation_id: String,
@@ -590,7 +559,7 @@ pub enum ScheduleSpec {
 pub struct ScheduledTask {
     pub id: String,
     pub name: String,
-    /// Workspace folder path (WorkspaceState.path). Used as the claude process CWD.
+    /// Workspace folder path (WorkspaceState.path). Used as the agent process CWD.
     pub workspace: String,
     pub prompt: String,
     pub schedule: ScheduleSpec,
@@ -668,17 +637,6 @@ pub struct ResponseStopped {
 // Loop tasks: iterative agent cycles with exit conditions
 // ---------------------------------------------------------------------------
 
-/// Agent engine discriminator, shared with the frontend.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentEngineId {
-    Claude,
-    Cursor,
-    Codebuddy,
-    Builtin,
-    Codex,
-}
-
 /// An exit condition for a loop task. When any condition is met, the loop
 /// terminates. Conditions are checked after each iteration completes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -727,8 +685,10 @@ pub struct LoopTask {
     pub name: String,
     /// Workspace folder path (same as ScheduledTask.workspace).
     pub workspace: String,
-    /// Which agent engine to use for headless execution.
-    pub engine: AgentEngineId,
+    /// Agent engine id for the iterations (`builtin`, `acp/<key>`; tasks
+    /// written before the native engines were removed may still carry
+    /// `claude` etc., which resolve onto the matching ACP agent).
+    pub engine: String,
     /// Prompt for the first iteration.
     pub initial_prompt: String,
     /// Template for subsequent iterations. Use `{{previous_result}}` as a
@@ -820,15 +780,14 @@ pub struct LoopIterationRecord {
 // Application state
 // ---------------------------------------------------------------------------
 
-type ProcessMap = Arc<Mutex<HashMap<String, SharedAgentProcess>>>;
 /// conversation_id → child pid, so stop_generation can kill the running agent
 /// process without contending for the streaming task's lock.
 type KillRegistry = Arc<Mutex<HashMap<String, u32>>>;
-/// conversation_ids whose current persistent turn was intentionally stopped
-/// (via `stop_generation` or a mid-stream model change). Lets the streaming
-/// task tell a deliberate stop apart from a crash: a stopped turn finalizes
-/// silently instead of emitting "persistent session stdout closed unexpectedly"
-/// and tearing down any session a follow-up message just respawned.
+/// conversation_ids whose current agent turn was intentionally stopped (via
+/// `stop_generation` or a session reset). Lets the streaming task tell a
+/// deliberate stop apart from a crash: a stopped turn finalizes silently
+/// instead of emitting an error and tearing down any session a follow-up
+/// message just respawned.
 type StoppedSet = Arc<Mutex<HashSet<String>>>;
 /// conversation_id → cancel token of the builtin turn currently in flight.
 /// `stop_generation` cancels through THIS map instead of taking the
@@ -839,9 +798,7 @@ type StoppedSet = Arc<Mutex<HashSet<String>>>;
 type BuiltinCancelMap = Arc<StdMutex<HashMap<String, tokio_util::sync::CancellationToken>>>;
 
 pub struct AppState {
-    /// Per-conversation agent processes for parallel execution
-    processes: ProcessMap,
-    /// conversation_id → engine binding (+ external session id for Cursor, etc.)
+    /// conversation_id → engine binding + the agent-side session id to resume.
     conversation_engines: ConversationEngineMap,
     /// User-selected workspace directory
     workspace: Arc<Mutex<Option<String>>>,
@@ -849,13 +806,11 @@ pub struct AppState {
     pty_map: PtyMap,
     /// Running agent child pids, for immediate stop without lock contention
     kill_registry: KillRegistry,
-    /// Persistent (long-lived) sessions for Claude/CodeBuddy
-    sessions: SessionMap,
-    /// Persistent ACP (Agent Client Protocol) sessions for registry agents.
+    /// Live ACP (Agent Client Protocol) sessions — one per conversation.
     acp_sessions: AcpSessionMap,
     /// Builtin engine sessions (in-process agent loop)
     builtin_sessions: BuiltinSessionMap,
-    /// Conversations whose current persistent turn was deliberately stopped.
+    /// Conversations whose current ACP turn was deliberately stopped.
     stopped_convs: StoppedSet,
     /// In-flight builtin turn cancel tokens (see BuiltinCancelMap).
     builtin_cancels: BuiltinCancelMap,
@@ -909,7 +864,6 @@ fn spawn_acp_terminal_pump(
         // when the buffer grew.
         let mut emitted: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
-        let mut last_thinking: u64 = 0;
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             let snapshot: Vec<(String, engine::acp::AcpTerminal)> = terminals
@@ -952,7 +906,7 @@ fn spawn_acp_terminal_pump(
                             },
                         })
                     };
-                    emit_agent_events(&app, &conversation_id, &[evt], &mut last_thinking);
+                    emit_agent_events(&app, &conversation_id, &[evt]);
                 }
             }
         }
@@ -973,12 +927,7 @@ fn usage_is_empty(u: &engine::UsageInfo) -> bool {
         && u.context_tokens.is_none()
 }
 
-fn emit_agent_events(
-    app: &AppHandle,
-    conversation_id: &str,
-    events: &[NormalizedEvent],
-    last_thinking: &mut u64,
-) {
+fn emit_agent_events(app: &AppHandle, conversation_id: &str, events: &[NormalizedEvent]) {
     for evt in events {
         if let Some(text) = evt.streaming_text() {
             let event_type = evt
@@ -1048,19 +997,6 @@ fn emit_agent_events(
             );
         }
 
-        if let Some(tokens) = evt.thinking_tokens() {
-            if tokens >= last_thinking.saturating_add(8) {
-                *last_thinking = tokens;
-                let _ = app.emit(
-                    "agent-thinking",
-                    ResponseThinking {
-                        conversation_id: conversation_id.to_string(),
-                        tokens,
-                    },
-                );
-            }
-        }
-
         if let Some(u) = evt.usage() {
             if u.kind == "turn" && usage_is_empty(u) {
                 continue;
@@ -1080,21 +1016,6 @@ fn emit_agent_events(
                     num_turns: u.num_turns,
                     model: u.model.clone(),
                     stop_reason: u.stop_reason.clone(),
-                },
-            );
-        }
-
-        if let NormalizedEvent::CompactBoundary {
-            trigger,
-            pre_tokens,
-        } = evt
-        {
-            let _ = app.emit(
-                "agent-compact",
-                ResponseCompact {
-                    conversation_id: conversation_id.to_string(),
-                    trigger: trigger.clone(),
-                    pre_tokens: *pre_tokens,
                 },
             );
         }
@@ -1291,61 +1212,37 @@ async fn send_message(
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     let is_continue = is_continue.unwrap_or(false);
-    // The BOUND id (what the conversation/UI remembers) stays whatever the
-    // user picked; the EXEC id may differ since native engines now route
-    // through the ACP path (resolve_exec_engine_id). Keeping them distinct
-    // preserves history, the engine badge, and per-engine config lookups.
-    let bound_engine_id = match engine.as_deref() {
+    // Legacy native ids (`claude`, …) from data written before every agent
+    // moved to ACP resolve onto their ACP agent; the binding and the exec id
+    // are the same canonical id.
+    let engine_id = match engine.as_deref() {
         Some(e) => normalize_engine_id(e).map_err(|e| e.to_string())?,
-        None => {
-            if let Some(existing) =
-                conversation_engine_id(&state.conversation_engines, &conversation_id).await
-            {
-                normalize_engine_id(&existing).map_err(|e| e.to_string())?
-            } else {
-                "claude"
-            }
-        }
+        None => match conversation_engine_id(&state.conversation_engines, &conversation_id).await {
+            Some(existing) => normalize_engine_id(&existing).map_err(|e| e.to_string())?,
+            None => "builtin",
+        },
     };
-    let engine_id = engine::resolve_exec_engine_id(bound_engine_id).map_err(|e| e.to_string())?;
 
-    bind_conversation_engine(
-        &state.conversation_engines,
-        &conversation_id,
-        bound_engine_id,
-    )
-    .await;
+    bind_conversation_engine(&state.conversation_engines, &conversation_id, engine_id).await;
     if let Some(session_id) = session_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        // Remember under the BOUND id so the stored key matches what the
-        // frontend sent and what resolve_session_id later looks up — but only
-        // when exec follows the same id. For aliased native ids the frontend's
-        // value is a LEGACY-format session id (stream-json transcript id), not
-        // an agent-side ACP id; overwriting the ACP id remembered by a prior
-        // ACP turn would corrupt resume. The ACP turn path re-remembers the
-        // real ACP session id under the bound id after handshake (remembering
-        // keyed by bound id below keeps one source of truth).
-        if bound_engine_id == engine_id {
-            remember_session_id(
-                &state.conversation_engines,
-                &conversation_id,
-                engine_id,
-                session_id,
-            )
-            .await;
-        }
+        remember_session_id(
+            &state.conversation_engines,
+            &conversation_id,
+            engine_id,
+            session_id,
+        )
+        .await;
     }
 
-    // Store per-conversation model override on the backend.
     set_conversation_model(&state.conversation_engines, &conversation_id, model.clone()).await;
 
     log::info!(
-        "[send_message] start: conv_id={}, engine={} (exec={}), is_continue={}, model={:?}, msg_len={}",
+        "[send_message] start: conv_id={}, engine={}, is_continue={}, model={:?}, msg_len={}",
         conversation_id,
-        bound_engine_id,
         engine_id,
         is_continue,
         model,
@@ -1367,15 +1264,11 @@ async fn send_message(
         "agent-turn-started",
         ResponseTurnStarted {
             conversation_id: conversation_id.clone(),
-            engine: bound_engine_id.to_string(),
+            engine: engine_id.to_string(),
             workspace: workspace.clone().unwrap_or_default(),
         },
     );
-    // Resume id for the ACP path. Remembered under the BOUND id (one source
-    // of truth for the conversation), whatever exec id the turn dispatches to.
-    let session_id = resolve_session_id(&state.conversation_engines, &conversation_id).await;
-    // Absolute paths of image attachments. Claude/CodeBuddy embed these as native
-    // image content blocks; Cursor (no stream-json stdin) gets them as @mentions.
+    // Absolute paths of image attachments, sent as native image content blocks.
     let images_owned = images.unwrap_or_default();
 
     // --- Builtin engine path (in-process agent loop) ---
@@ -1434,7 +1327,6 @@ async fn send_message(
             // appear as they arrive. The session lock is held for the turn —
             // this SERIALIZES builtin conversations, but the cancel map above
             // keeps stop immediate regardless.
-            let mut last_thinking: u64 = 0;
             let result = {
                 let session = sessions.get_mut(&conv_id).unwrap();
                 let app_h = app_handle.clone();
@@ -1445,7 +1337,7 @@ async fn send_message(
                         &images_for_builtin,
                         cancel_token.clone(),
                         |evt| {
-                            emit_agent_events(&app_h, &conv_c, &[evt], &mut last_thinking);
+                            emit_agent_events(&app_h, &conv_c, &[evt]);
                         },
                     )
                     .await
@@ -1505,6 +1397,7 @@ async fn send_message(
     // --- ACP (Agent Client Protocol) registry agents ---
     // Zed-style: one generic persistent-session path drives every registry
     // agent (launch config in the ACP registry, protocol handled by acp.rs).
+    // Registry agents run through the ACP protocol.
     if engine::acp::is_acp_engine_id(engine_id) {
         let acp_sessions = state.acp_sessions.clone();
         let kill_registry = state.kill_registry.clone();
@@ -1512,7 +1405,6 @@ async fn send_message(
         let app_handle = app.clone();
         let conv_id = conversation_id.clone();
         let engine_id_owned = engine_id.to_string();
-        let bound_id_owned = bound_engine_id.to_string();
         let message_owned = message.clone();
         let workspace_owned = workspace.clone();
         // The conversation's persisted model choice becomes the session's
@@ -1638,14 +1530,12 @@ async fn send_message(
                             kill_registry.lock().await.insert(conv_id.clone(), pid);
                         }
                         if let Some(sid) = session.acp_session_id.clone() {
-                            // Remember under the BOUND engine id: the ACP session
-                            // id belongs to the conversation the user sees, and
-                            // for aliased native ids `engine_id_owned`
-                            // ("acp/<key>") must not overwrite the badge binding.
+                            // Remembered under the BOUND id so the stored key
+                            // matches what resolve_session_id looks up.
                             remember_session_id(
                                 &conversation_engines,
                                 &conv_id,
-                                &bound_id_owned,
+                                &engine_id_owned,
                                 &sid,
                             )
                             .await;
@@ -1696,10 +1586,7 @@ async fn send_message(
 
             let engines_after = conversation_engines.clone();
             let conv_id_after = conv_id.clone();
-            // Session-id events during streaming are remembered under the
-            // BOUND id (see the spawn-path comment above).
-            let engine_for_stream = bound_id_owned.clone();
-            let mut last_thinking_ref: u64 = 0;
+            let engine_for_stream = engine_id_owned.clone();
 
             // Clear any "stopped" marker left over from a PRIOR turn.
             {
@@ -1737,7 +1624,7 @@ async fn send_message(
                                 });
                             }
                         }
-                        emit_agent_events(&app_inner, &conv_inner, events, &mut last_thinking_ref);
+                        emit_agent_events(&app_inner, &conv_inner, events);
                     },
                     move || {
                         stopped_for_read
@@ -1826,593 +1713,13 @@ async fn send_message(
         return Ok(());
     }
 
-    // --- Persistent session path (Claude / CodeBuddy) ---
-    if engine_id == "claude" || engine_id == "codebuddy" {
-        let sessions = state.sessions.clone();
-        let kill_registry = state.kill_registry.clone();
-        let conversation_engines = state.conversation_engines.clone();
-        let app_handle = app.clone();
-        let conv_id = conversation_id.clone();
-        let engine_id_owned = engine_id.to_string();
-        let message_owned = message.clone();
-        let session_id_owned = session_id.clone();
-        let workspace_owned = workspace.clone();
-        let model_owned = model.clone();
-
-        tokio::spawn(async move {
-            let mut sessions = sessions.lock().await;
-
-            // Try to reuse an existing live session. Kill and respawn if the
-            // per-conversation model override has changed since the session was
-            // created — the persistent session's model is baked in at spawn time.
-            let needs_spawn = match sessions.get_mut(&conv_id) {
-                Some(session) => {
-                    if session.is_alive() {
-                        let model_changed =
-                            model_owned.as_deref() != session.model_override.as_deref();
-                        if model_changed {
-                            log::info!(
-                                "[send_message] model changed ({:?} → {:?}), killing session for {}",
-                                session.model_override, model_owned, conv_id
-                            );
-                            session.kill().await;
-                            sessions.remove(&conv_id);
-                            true
-                        } else {
-                            log::info!("[send_message] reusing persistent session for {}", conv_id);
-                            // Write message to the existing session's stdin.
-                            if let Err(e) =
-                                session.send_message(&message_owned, &images_owned).await
-                            {
-                                log::warn!(
-                                    "[send_message] stdin write failed, will respawn: {}",
-                                    e
-                                );
-                                session.kill().await;
-                                sessions.remove(&conv_id);
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                    } else {
-                        log::info!("[send_message] persistent session dead, will respawn");
-                        sessions.remove(&conv_id);
-                        true
-                    }
-                }
-                None => true,
-            };
-
-            // Spawn a new persistent session if needed.
-            if needs_spawn {
-                let resume = is_continue;
-                log::info!(
-                    "[send_message] spawning persistent session: engine={}, resume={}",
-                    engine_id_owned,
-                    resume
-                );
-                match PersistentSession::spawn(
-                    &engine_id_owned,
-                    &session_id_owned,
-                    resume,
-                    workspace_owned.as_deref(),
-                    model_owned.as_deref(),
-                )
-                .await
-                {
-                    Ok(mut session) => {
-                        // Send the first message via stdin.
-                        if let Err(e) = session.send_message(&message_owned, &images_owned).await {
-                            log::error!("[send_message] failed to write first message: {}", e);
-                            let _ = app_handle.emit(
-                                "agent-error",
-                                ResponseError {
-                                    conversation_id: conv_id.clone(),
-                                    error: format!("Failed to send message: {}", e),
-                                },
-                            );
-                            return;
-                        }
-                        if let Some(pid) = session.pid() {
-                            log::info!(
-                                "[send_message] persistent pid {} for conv {}",
-                                pid,
-                                conv_id
-                            );
-                            kill_registry.lock().await.insert(conv_id.clone(), pid);
-                        }
-                        sessions.insert(conv_id.clone(), session);
-                    }
-                    Err(e) => {
-                        log::error!("[send_message] persistent spawn failed: {}", e);
-                        let _ = app_handle.emit(
-                            "agent-error",
-                            ResponseError {
-                                conversation_id: conv_id.clone(),
-                                error: format!("Failed to start {}: {}", engine_id_owned, e),
-                            },
-                        );
-                        return;
-                    }
-                }
-            }
-
-            // Get the stdout reader from the session.
-            let stdout = sessions.get(&conv_id).map(|s| s.stdout()).unwrap();
-
-            // We must release the sessions lock before reading, so the
-            // read_persistent_turn can proceed without deadlock.
-            drop(sessions);
-
-            let engines_after = conversation_engines.clone();
-            let conv_id_after = conv_id.clone();
-            let engine_for_stream = engine_id_owned.clone();
-            let mut last_thinking: u64 = 0;
-
-            // Clear any "stopped" marker left over from a PRIOR turn for this
-            // conversation — only a stop issued during this read window counts
-            // as "this turn was stopped". (Bounded cleanup: a stop that arrives
-            // after the previous turn already finished leaves a marker here that
-            // no task drained; we drop it now.)
-            {
-                let stopped = state_stopped_ref(&app_handle);
-                stopped.lock().await.remove(&conv_id);
-            }
-
-            // -----------------------------------------------------------------
-            // Turn read loop with automatic crash recovery.
-            //
-            // Long-running CLI turns can die mid-stream (OOM, network drop to
-            // the model API, OS suspend/resume, CLI bug). Instead of surfacing
-            // the opaque "persistent session stdout closed unexpectedly" error
-            // to the user, we transparently respawn the session with --resume
-            // and re-issue the message, up to MAX_TURN_RETRIES times. The
-            // resumed session replays the conversation history so the agent
-            // continues from where it left off.
-            // -----------------------------------------------------------------
-            let stopped_set = state_stopped_ref(&app_handle);
-            let stopped_for_read = stopped_set.clone();
-            let conv_id_for_stop_check = conv_id.clone();
-
-            // Whether ANY stdout event was received during this turn. A crash
-            // with this still false means the CLI died at startup (before the
-            // first line), which is deterministic and not worth blind retries.
-            let received_any_output = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-            let mut attempt = 0usize;
-            let mut current_stdout = stdout;
-            let outcome: TurnOutcome = loop {
-                // The stop check closure must be synchronous (it's polled
-                // inside read_persistent_turn before each read). We rely on
-                // try_lock; if contended we conservatively report not-stopped
-                // so the read keeps going — the marker is drained on the next
-                // iteration once the lock frees, or by the crash path below.
-                let stopped_clone = stopped_for_read.clone();
-                let conv_for_closure = conv_id_for_stop_check.clone();
-                let mut last_thinking_ref = last_thinking;
-                let engines_inner = engines_after.clone();
-                let conv_inner = conv_id.clone();
-                let eng_inner = engine_id_owned.clone();
-                let app_inner = app_handle.clone();
-                // Shared activity timestamp: every stdout line refreshes it, so
-                // the idle reaper sees a streaming turn as active and doesn't
-                // kill it IDLE_TIMEOUT after the turn started.
-                let activity = {
-                    let sm = state_sessions_ref(&app_handle);
-                    let sm = sm.lock().await;
-                    sm.get(&conv_id).map(|s| s.activity())
-                };
-                let got_output = Arc::clone(&received_any_output);
-
-                let result = read_persistent_turn(
-                    &engine_for_stream,
-                    current_stdout.clone(),
-                    |events: &[NormalizedEvent]| {
-                        got_output.store(true, std::sync::atomic::Ordering::Relaxed);
-                        for evt in events {
-                            if let Some(sid) = evt.session_id() {
-                                let engines = engines_inner.clone();
-                                let conv = conv_inner.clone();
-                                let eng = eng_inner.clone();
-                                tokio::spawn(async move {
-                                    remember_session_id(&engines, &conv, &eng, &sid).await;
-                                });
-                            }
-                        }
-                        emit_agent_events(&app_inner, &conv_inner, events, &mut last_thinking_ref);
-                    },
-                    move || {
-                        stopped_clone
-                            .try_lock()
-                            .map(|g| g.contains(&conv_for_closure))
-                            .unwrap_or(false)
-                    },
-                    move || {
-                        if let Some(act) = activity.as_ref() {
-                            if let Ok(mut t) = act.lock() {
-                                *t = std::time::Instant::now();
-                            }
-                        }
-                    },
-                )
-                .await;
-
-                // Fold per-attempt bookkeeping back into outer state.
-                last_thinking = last_thinking_ref;
-
-                match result {
-                    TurnOutcome::Done(text) => break TurnOutcome::Done(text),
-                    TurnOutcome::Errored(text) => break TurnOutcome::Errored(text),
-                    TurnOutcome::Stopped { partial } => break TurnOutcome::Stopped { partial },
-                    TurnOutcome::Crashed { reason, .. } => {
-                        // Diagnose the dead child for a better log/error message,
-                        // and tear down the dead session so the respawn below
-                        // inserts cleanly.
-                        let diagnosis = {
-                            let sm = state_sessions_ref(&app_handle);
-                            let mut sm = sm.lock().await;
-                            match sm.get_mut(&conv_id_after) {
-                                Some(s) => {
-                                    let d = s.diagnose_exit().await;
-                                    s.kill().await;
-                                    sm.remove(&conv_id_after);
-                                    d
-                                }
-                                None => "session already removed".to_string(),
-                            }
-                        };
-                        // Drop the stale PID so a concurrent stop doesn't target it.
-                        kill_registry.lock().await.remove(&conv_id_after);
-
-                        // Was this crash actually triggered by a user stop? The
-                        // stop path kills the process, which manifests as EOF
-                        // here. Drain the marker and finalize silently.
-                        let was_stopped = stopped_set.lock().await.remove(&conv_id_after);
-                        if was_stopped {
-                            log::info!(
-                                "[send_message] persistent turn stopped by user for conv {}",
-                                conv_id_after
-                            );
-                            break TurnOutcome::Stopped {
-                                partial: String::new(),
-                            };
-                        }
-
-                        if attempt >= MAX_TURN_RETRIES {
-                            log::error!(
-                                "[send_message] persistent turn crashed after {} retries: {} ({})",
-                                attempt,
-                                reason,
-                                diagnosis
-                            );
-                            break TurnOutcome::Crashed {
-                                partial: String::new(),
-                                reason: format!(
-                                    "Agent stopped unexpectedly: {diagnosis}. {reason}."
-                                ),
-                            };
-                        }
-
-                        // A spawn that died before producing a SINGLE stdout
-                        // line failed at startup — deterministic, not
-                        // transient (e.g. invalid flag, bad session id). The
-                        // one exception worth retrying is "already in use"
-                        // (handled below); everything else just burns the
-                        // retry budget re-dying identically.
-                        let died_instantly =
-                            !received_any_output.load(std::sync::atomic::Ordering::Relaxed);
-                        if died_instantly && !diagnosis.contains("already in use") {
-                            log::error!(
-                                "[send_message] session died at startup without any output ({}); not retrying",
-                                diagnosis
-                            );
-                            break TurnOutcome::Crashed {
-                                partial: String::new(),
-                                reason: format!("Agent failed to start: {diagnosis}. {reason}."),
-                            };
-                        }
-
-                        attempt += 1;
-                        log::warn!(
-                            "[send_message] persistent turn crashed (attempt {}): {} ({}); reconnecting with --resume...",
-                            attempt, reason, diagnosis
-                        );
-
-                        // Tell the frontend to DISCARD the partial content it
-                        // already streamed for this turn. The retried session
-                        // produces a FRESH response (a `--resume` + re-sent
-                        // message does not replay the crashed turn's partial
-                        // text — it answers the message anew), so without a
-                        // reset the old partial text/tools/thinking would be
-                        // left prepended to the new response and the user would
-                        // see garbled, duplicated output.
-                        let _ = app_handle.emit(
-                            "agent-retry",
-                            ResponseRetry {
-                                conversation_id: conv_id_after.clone(),
-                                attempt: attempt as u32,
-                            },
-                        );
-
-                        // Respawn with --resume and re-send the SAME message.
-                        // The resumed session restores prior conversation context
-                        // and answers the message with a fresh response.
-                        let resume_sid = resolve_session_id(&conversation_engines, &conv_id).await;
-                        match PersistentSession::spawn(
-                            &engine_id_owned,
-                            &resume_sid,
-                            true, // resume
-                            workspace_owned.as_deref(),
-                            model_owned.as_deref(),
-                        )
-                        .await
-                        {
-                            Ok(mut s) => {
-                                if let Err(e) = s.send_message(&message_owned, &images_owned).await
-                                {
-                                    log::error!(
-                                        "[send_message] failed to re-send message after reconnect: {}",
-                                        e
-                                    );
-                                    break TurnOutcome::Crashed {
-                                        partial: String::new(),
-                                        reason: format!(
-                                            "Agent crashed ({diagnosis}) and the automatic reconnect failed to resend the message: {e}."
-                                        ),
-                                    };
-                                }
-                                if let Some(pid) = s.pid() {
-                                    kill_registry.lock().await.insert(conv_id.clone(), pid);
-                                }
-                                current_stdout = s.stdout();
-                                {
-                                    let sm = state_sessions_ref(&app_handle);
-                                    sm.lock().await.insert(conv_id.clone(), s);
-                                }
-                                // Loop and read again from the fresh session.
-                                continue;
-                            }
-                            Err(e) => {
-                                log::error!("[send_message] reconnect spawn failed: {}", e);
-                                break TurnOutcome::Crashed {
-                                    partial: String::new(),
-                                    reason: format!(
-                                        "Agent crashed ({diagnosis}) and the automatic reconnect failed: {e}."
-                                    ),
-                                };
-                            }
-                        }
-                    }
-                }
-            };
-
-            // Remove PID from kill registry (the session process stays alive
-            // but we don't want stop_generation to kill it now that the turn
-            // is complete).
-            kill_registry.lock().await.remove(&conv_id_after);
-
-            match outcome {
-                TurnOutcome::Done(full_text) => {
-                    log::info!(
-                        "[send_message] persistent done, total_len={}, retries={}",
-                        full_text.len(),
-                        attempt
-                    );
-                    let _ = app_handle.emit(
-                        "agent-done",
-                        ResponseDone {
-                            conversation_id: conv_id_after,
-                            full_text,
-                        },
-                    );
-                }
-                TurnOutcome::Errored(_) => {
-                    // The CLI emitted an explicit error event during streaming;
-                    // `emit_agent_events` already forwarded it to the frontend
-                    // as `agent-error` (which set the message status to "error"
-                    // and cleared the generating flag). We must NOT emit
-                    // `agent-done` here — that would flip the message back to
-                    // "done" and mask the error. The session may still be alive
-                    // (the CLI ended the turn cleanly with an error), so we
-                    // leave it in the map for reuse on the next message.
-                    log::info!(
-                        "[send_message] persistent turn ended with an error event for conv {}",
-                        conv_id_after
-                    );
-                }
-                TurnOutcome::Stopped { .. } => {
-                    // Finalize silently — the frontend already marked the
-                    // message done when the user hit stop. But the companion
-                    // observer only closes records on agent-done/-error, so
-                    // emit the dedicated stop signal or the pet stays white.
-                    let _ = app_handle.emit(
-                        "agent-stopped",
-                        ResponseStopped {
-                            conversation_id: conv_id_after.clone(),
-                        },
-                    );
-                    log::info!(
-                        "[send_message] persistent turn finalized as stopped for conv {}",
-                        conv_id_after
-                    );
-                }
-                TurnOutcome::Crashed { reason, .. } => {
-                    // Clean up any dead session entry left behind. A LIVE entry
-                    // here is a *different* session (the user already sent a
-                    // follow-up that respawned) which we must never kill.
-                    {
-                        let sessions_map = state_sessions_ref(&app_handle);
-                        let mut sessions = sessions_map.lock().await;
-                        if let Some(s) = sessions.get_mut(&conv_id_after) {
-                            if !s.is_alive() {
-                                if let Some(mut s) = sessions.remove(&conv_id_after) {
-                                    s.kill().await;
-                                }
-                            }
-                        }
-                    }
-                    log::error!("[send_message] persistent stream failed: {}", reason);
-                    let _ = app_handle.emit(
-                        "agent-error",
-                        ResponseError {
-                            conversation_id: conv_id_after,
-                            error: reason,
-                        },
-                    );
-                }
-            }
-        });
-
-        return Ok(());
-    }
-
-    // --- Legacy path (Cursor) ---
-    {
-        let mut processes = state.processes.lock().await;
-        if !processes.contains_key(&conversation_id) {
-            processes.insert(
-                conversation_id.clone(),
-                Arc::new(Mutex::new(AgentProcess::new())),
-            );
-        }
-    }
-
-    let kill_registry = state.kill_registry.clone();
-    let conversation_engines = state.conversation_engines.clone();
-    let app_handle = app.clone();
-    let conv_id = conversation_id.clone();
-    let engine_id_owned = engine_id.to_string();
-    // Cursor takes the message as a CLI arg, so it can't accept native image
-    // blocks — append image attachments as absolute @mention lines instead.
-    let mut message_owned = message.clone();
-    if !images_owned.is_empty() {
-        let mentions = images_owned
-            .iter()
-            .map(|p| format!("@{p}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        message_owned = if message_owned.trim().is_empty() {
-            mentions
-        } else {
-            format!("{}\n\n{}", message_owned.trim_end(), mentions)
-        };
-    }
-    let model_owned = model.clone();
-
-    tokio::spawn(async move {
-        let spawn_result = if is_continue {
-            spawn_continue(
-                &engine_id_owned,
-                &session_id,
-                &message_owned,
-                workspace.as_deref(),
-                model_owned.as_deref(),
-            )
-            .await
-        } else {
-            spawn_single(
-                &engine_id_owned,
-                &session_id,
-                &message_owned,
-                workspace.as_deref(),
-                model_owned.as_deref(),
-            )
-            .await
-        };
-
-        let child = match spawn_result {
-            Err(e) => {
-                log::error!("[send_message] spawn failed: {}", e);
-                let _ = app_handle.emit(
-                    "agent-error",
-                    ResponseError {
-                        conversation_id: conv_id.clone(),
-                        error: format!("Failed to start {}: {}", engine_id_owned, e),
-                    },
-                );
-                return;
-            }
-            Ok(child) => child,
-        };
-
-        if let Some(pid) = child.id() {
-            log::info!("[send_message] registered pid {} for conv {}", pid, conv_id);
-            kill_registry.lock().await.insert(conv_id.clone(), pid);
-        }
-
-        log::info!("[send_message] process spawned, reading stream...");
-
-        let app_after = app_handle.clone();
-        let conv_id_after = conv_id.clone();
-        let engines_after = conversation_engines.clone();
-        let engine_for_stream = engine_id_owned.clone();
-        let mut last_thinking: u64 = 0;
-        let mut stream_had_error = false;
-
-        let result = read_child_stream(&engine_for_stream, child, |events| {
-            for evt in events {
-                if matches!(evt, NormalizedEvent::Error { .. }) {
-                    stream_had_error = true;
-                }
-                if let Some(sid) = evt.session_id() {
-                    let engines = engines_after.clone();
-                    let conv = conv_id.clone();
-                    let eng = engine_id_owned.clone();
-                    tokio::spawn(async move {
-                        remember_session_id(&engines, &conv, &eng, &sid).await;
-                    });
-                }
-            }
-            emit_agent_events(&app_handle, &conv_id, events, &mut last_thinking);
-        })
-        .await;
-
-        kill_registry.lock().await.remove(&conv_id_after);
-
-        if stream_had_error {
-            log::info!(
-                "[send_message] stream ended with error event for conv {}",
-                conv_id_after
-            );
-            return;
-        }
-
-        match result {
-            Ok(full_text) => {
-                log::info!("[send_message] done, total_len={}", full_text.len());
-                let _ = app_after.emit(
-                    "agent-done",
-                    ResponseDone {
-                        conversation_id: conv_id_after,
-                        full_text,
-                    },
-                );
-            }
-            Err(e) => {
-                log::error!("[send_message] stream error: {}", e);
-                let _ = app_after.emit(
-                    "agent-error",
-                    ResponseError {
-                        conversation_id: conv_id_after,
-                        error: e.to_string(),
-                    },
-                );
-            }
-        }
-    });
-
-    Ok(())
+    Err(format!(
+        "engine {engine_id} does not run agent turns (unknown engine)"
+    ))
 }
 
-/// Helper to get a reference to the SessionMap from the AppHandle.
-/// This is needed inside spawned tasks where `state` is not available.
-fn state_sessions_ref(app: &AppHandle) -> SessionMap {
-    app.state::<AppState>().sessions.clone()
-}
-
-/// Helper to get the stopped-conversation set from the AppHandle, for the same
-/// reason as `state_sessions_ref` (spawned tasks have no `state` parameter).
+/// Helper to get the stopped-conversation set from the AppHandle (spawned
+/// tasks have no `state` parameter).
 fn state_stopped_ref(app: &AppHandle) -> StoppedSet {
     app.state::<AppState>().stopped_convs.clone()
 }
@@ -3145,13 +2452,28 @@ fn list_skills(workspace: Option<String>, force: Option<bool>) -> Result<Vec<Ski
 
 // ---------------------------------------------------------------------------
 // Plugin / marketplace management (thin wrappers around `claude plugin ...`)
+//
+// Skills and marketplaces follow the Claude agent plugin standard, so these
+// drive the `claude` CLI directly — a one-shot tool feature, not an agent
+// turn. The binary is found on the login shell's PATH and given the Claude
+// agent's environment (same prefixes as its ACP registry entry).
 // ---------------------------------------------------------------------------
+
+/// Run a `claude <args>` subcommand to completion and return its stdout.
+async fn run_claude_plugin_command(args: Vec<String>) -> anyhow::Result<String> {
+    let env_prefixes = engine::acp::env_prefixes_for("claude");
+    let binary =
+        engine::shared::find_binary_with_shell(&["claude"], "Claude Code CLI (claude plugin …)")
+            .await?;
+    let env = engine::shared::collect_env("claude", env_prefixes, engine::shared::ENV_EXACT).await;
+    engine::shared::run_cli_command(&binary, &args, &env).await
+}
 
 /// `claude plugin marketplace list --json` — configured marketplaces, as the
 /// raw JSON string for the frontend to parse.
 #[tauri::command]
 async fn plugin_marketplace_list() -> Result<String, String> {
-    engine::claude::run_claude_command(vec![
+    run_claude_plugin_command(vec![
         "plugin".into(),
         "marketplace".into(),
         "list".into(),
@@ -3165,7 +2487,7 @@ async fn plugin_marketplace_list() -> Result<String, String> {
 /// all added marketplaces, as the raw JSON string for the frontend to parse.
 #[tauri::command]
 async fn plugin_available() -> Result<String, String> {
-    engine::claude::run_claude_command(vec![
+    run_claude_plugin_command(vec![
         "plugin".into(),
         "list".into(),
         "--json".into(),
@@ -3183,7 +2505,7 @@ async fn plugin_marketplace_add(source: String, scope: Option<String>) -> Result
         args.push("--scope".into());
         args.push(s);
     }
-    engine::claude::run_claude_command(args)
+    run_claude_plugin_command(args)
         .await
         .map_err(|e| e.to_string())
 }
@@ -3191,7 +2513,7 @@ async fn plugin_marketplace_add(source: String, scope: Option<String>) -> Result
 /// Remove a configured marketplace by name.
 #[tauri::command]
 async fn plugin_marketplace_remove(name: String) -> Result<String, String> {
-    engine::claude::run_claude_command(vec![
+    run_claude_plugin_command(vec![
         "plugin".into(),
         "marketplace".into(),
         "remove".into(),
@@ -3204,7 +2526,7 @@ async fn plugin_marketplace_remove(name: String) -> Result<String, String> {
 /// Install a plugin; `plugin_id` is `name@marketplace`.
 #[tauri::command]
 async fn plugin_install(plugin_id: String) -> Result<String, String> {
-    engine::claude::run_claude_command(vec!["plugin".into(), "install".into(), plugin_id])
+    run_claude_plugin_command(vec!["plugin".into(), "install".into(), plugin_id])
         .await
         .map_err(|e| e.to_string())
 }
@@ -3212,7 +2534,7 @@ async fn plugin_install(plugin_id: String) -> Result<String, String> {
 /// Uninstall an installed plugin by name.
 #[tauri::command]
 async fn plugin_uninstall(name: String) -> Result<String, String> {
-    engine::claude::run_claude_command(vec!["plugin".into(), "uninstall".into(), name])
+    run_claude_plugin_command(vec!["plugin".into(), "uninstall".into(), name])
         .await
         .map_err(|e| e.to_string())
 }
@@ -5795,16 +5117,6 @@ async fn run_application_action(
     let engine_id = normalize_engine_id(engine.as_deref().unwrap_or("builtin"))
         .map_err(|e| e.to_string())?
         .to_string();
-    // Native ids are aliases now: execution goes through the ACP registry.
-    let exec_engine_id = engine::resolve_exec_engine_id(&engine_id)
-        .map_err(|e| e.to_string())?
-        .to_string();
-    if engine_id != exec_engine_id {
-        log::warn!(
-            "[applications] engine {engine_id} has no read-only headless mode through ACP; \
-             running with default permissions confined to the app data directory"
-        );
-    }
     let model_override = model.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let data_path =
         ensure_application_data_child_dir(&application_data_root(&app)?, &id, "storage")?;
@@ -5882,16 +5194,20 @@ async fn run_application_action(
                 Err(e) => Err(e.to_string()),
             }
         }
-    } else if engine::acp::is_acp_engine_id(&exec_engine_id) {
-        // Aliased native id or direct acp/<key>: run through the shared ACP
-        // session path. Read-only enforcement isn't available over ACP — the
-        // warning above covers it; the cwd is the app data directory.
+    } else if engine::acp::is_acp_engine_id(&engine_id) {
+        // ACP agent: run through the shared ACP session path. Read-only
+        // enforcement isn't available over ACP; the cwd is the app data
+        // directory, so the app's own files can't be rewritten.
+        log::warn!(
+            "[applications] engine {engine_id} has no read-only headless mode through ACP; \
+             running with default permissions confined to the app data directory"
+        );
         let app_for_stream = app.clone();
         let run_id_for_stream = run_id.clone();
         let mut stream_text = String::new();
         match run_acp_headless_turn(
             &app,
-            &exec_engine_id,
+            &engine_id,
             &format!("application:{run_id}"),
             &prompt,
             Some(data_path_string.as_str()),
@@ -5932,19 +5248,9 @@ async fn run_application_action(
             AcpHeadlessOutcome::Stopped => Err("Application agent turn was cancelled".to_string()),
         }
     } else {
-        let child = spawn_headless(
-            &engine_id,
-            &run_id,
-            &prompt,
-            Some(&data_path_string),
-            model_override,
-            true,
-        )
-        .await
-        .map_err(|e| format!("Failed to start application agent: {e}"))?;
-        read_child_stream(&engine_id, child, |_events| {})
-            .await
-            .map_err(|e| e.to_string())
+        Err(format!(
+            "Application agent engine '{engine_id}' is not an available agent"
+        ))
     };
 
     let finished = Utc::now();
@@ -6134,12 +5440,10 @@ async fn set_engine_model_config(
 }
 
 /// Called by the frontend when the user changes the per-conversation model
-/// override in the InputBar dropdown. Updates the backend model state and
-/// kills any existing persistent session so the next `send_message` will
-/// respawn it with the new model.
+/// override in the InputBar dropdown. Updates the backend model state and, for
+/// an ACP agent with a live session, switches the model on it in place.
 #[tauri::command]
 async fn update_conversation_model(
-    app: AppHandle,
     conversation_id: String,
     model: Option<String>,
     engine: Option<String>,
@@ -6147,9 +5451,12 @@ async fn update_conversation_model(
 ) -> Result<(), String> {
     let engine_id = match engine.as_deref() {
         Some(e) => engine::normalize_engine_id(e).map_err(|e| e.to_string())?,
-        None => &conversation_engine_id(&state.conversation_engines, &conversation_id)
-            .await
-            .unwrap_or_else(|| "claude".to_string()),
+        None => normalize_engine_id(
+            &conversation_engine_id(&state.conversation_engines, &conversation_id)
+                .await
+                .unwrap_or_else(|| "builtin".to_string()),
+        )
+        .map_err(|e| e.to_string())?,
     };
 
     // Update the engine binding first (ensures entry exists).
@@ -6166,15 +5473,14 @@ async fn update_conversation_model(
         model
     );
 
-    // ACP path: apply the model on the LIVE session via
+    // ACP agents: apply the model on the LIVE session via
     // `session/set_config_option` — the ACP-native equivalent of typing /model
     // in the CLI. No kill/respawn: ACP sessions survive model switches. A
     // session that isn't up yet just persists the choice; the next
     // send_message applies it as the initial config option. If the live
     // application fails (agent rejected the value), keep the persisted choice
     // and let the respawn path retry, but surface the error.
-    let exec_engine = engine::resolve_exec_engine_id(engine_id).unwrap_or(engine_id);
-    if engine::acp::is_acp_engine_id(exec_engine) {
+    if engine::acp::is_acp_engine_id(engine_id) {
         if let Some(value) = model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
             let mut sessions = state.acp_sessions.lock().await;
             if let Some(session) = sessions.get_mut(&conversation_id) {
@@ -6207,48 +5513,8 @@ async fn update_conversation_model(
         return Ok(());
     }
 
-    // Kill any existing persistent session so the next send_message will
-    // respawn with the new model. Only Claude/CodeBuddy use persistent
-    // sessions; Cursor spawns per-message so no cleanup needed.
-    if engine_id == "claude" || engine_id == "codebuddy" {
-        let had_session = state.sessions.lock().await.contains_key(&conversation_id);
-        if had_session {
-            // The kill below finalizes the in-flight turn silently; observers
-            // (companion) need the dedicated stop signal to close the record.
-            let _ = app.emit(
-                "agent-stopped",
-                ResponseStopped {
-                    conversation_id: conversation_id.clone(),
-                },
-            );
-        }
-        let mut sessions = state.sessions.lock().await;
-        if let Some(session) = sessions.get_mut(&conversation_id) {
-            log::info!(
-                "[set_conversation_model] killing persistent session for conv {} (model changed)",
-                conversation_id
-            );
-            // Same rationale as stop_generation: if a turn is mid-stream when
-            // the model changes, mark it stopped so the streaming task
-            // finalizes silently on the kill-induced EOF instead of erroring.
-            state
-                .stopped_convs
-                .lock()
-                .await
-                .insert(conversation_id.clone());
-            session.kill().await;
-            sessions.remove(&conversation_id);
-        }
-        // Also remove from kill registry (the old PID is stale).
-        state.kill_registry.lock().await.remove(&conversation_id);
-    }
-
-    Ok(())
-}
-
-#[tauri::command]
-async fn set_model_config(config: HashMap<String, String>) -> Result<(), String> {
-    engine::set_model_config_overrides(config);
+    // Builtin: nothing to tear down — the next turn creates/uses a session
+    // with the stored model.
     Ok(())
 }
 
@@ -6281,34 +5547,6 @@ async fn stop_generation(
         }
     }
 
-    // Then, check if this is a persistent session (Claude/CodeBuddy).
-    {
-        let mut sessions = state.sessions.lock().await;
-        if let Some(session) = sessions.get_mut(&conversation_id) {
-            log::info!(
-                "[stop_generation] killing persistent session for conv {}",
-                conversation_id
-            );
-            // Mark this turn as intentionally stopped BEFORE killing. The kill
-            // closes stdout, so the still-running streaming task's read returns
-            // EOF; without this marker it can't tell a deliberate stop from a
-            // crash and would emit "persistent session stdout closed
-            // unexpectedly" and tear down any session a follow-up message just
-            // respawned. Flag-first guarantees the marker is set before the EOF.
-            state
-                .stopped_convs
-                .lock()
-                .await
-                .insert(conversation_id.clone());
-            // Kill the persistent process. The next message will respawn via --resume.
-            session.kill().await;
-            sessions.remove(&conversation_id);
-            // The PID is now stale; drop it so a later stop targets a respawn.
-            state.kill_registry.lock().await.remove(&conversation_id);
-            return Ok(());
-        }
-    }
-
     // ACP agents: cancel the in-flight prompt turn via session/cancel, then
     // answer any pending permission requests with `cancelled` (spec-required).
     {
@@ -6320,7 +5558,7 @@ async fn stop_generation(
                 conversation_id
             );
             // Mark the turn stopped BEFORE cancelling so the reader's EOF/crash
-            // path finalizes silently (same contract as the persistent path).
+            // path finalizes silently.
             state
                 .stopped_convs
                 .lock()
@@ -6336,49 +5574,20 @@ async fn stop_generation(
         }
     }
 
-    // Legacy path (Cursor / fallback).
-    let pid = {
-        let registry = state.kill_registry.lock().await;
-        registry.get(&conversation_id).copied()
-    };
-
-    if let Some(pid) = pid {
-        log::info!(
-            "[stop_generation] killing claude pid {} for conv {}",
-            pid,
-            conversation_id
-        );
-        // Send SIGTERM to the claude process; its stdout closes, read_stream returns,
-        // and the streaming task emits claude-done with whatever was streamed so far.
-        let _ = tokio::process::Command::new("kill")
-            .arg(pid.to_string())
-            .kill_on_drop(true)
-            .output()
-            .await;
-    } else {
-        // Fallback: nothing in the registry (e.g. not streaming) — try the old path.
-        let proc_arc = {
-            let processes = state.processes.lock().await;
-            processes.get(&conversation_id).cloned()
-        };
-        if let Some(proc_arc) = proc_arc {
-            let mut proc = proc_arc.lock().await;
-            proc.kill().await;
-        }
-    }
-
     Ok(())
 }
 
 /// Respond to a permission request from the agent.
 /// When the agent emits a `permission_request` event, the frontend shows
-/// a confirmation dialog. This command writes the user's response back
-/// to the persistent session's stdin.
+/// a confirmation dialog. This command answers the agent's pending
+/// `session/request_permission` request over the live ACP session.
 #[tauri::command]
 async fn respond_permission(
     conversation_id: String,
     allow: bool,
-    message: Option<String>,
+    // Kept for IPC compatibility with older frontends; ACP permission
+    // answers carry only the chosen option, no free-text message.
+    _message: Option<String>,
     app: AppHandle,
 ) -> Result<(), String> {
     // ACP agents: answer the oldest pending session/request_permission with
@@ -6396,171 +5605,38 @@ async fn respond_permission(
             .await
             .map_err(|e| format!("Failed to send ACP permission response: {}", e));
     }
-
-    let sessions = state_sessions_ref(&app);
-    let mut sessions = sessions.lock().await;
-
-    match sessions.get_mut(&conversation_id) {
-        Some(session) => {
-            if !session.is_alive() {
-                return Err("Session is no longer alive".to_string());
-            }
-            session
-                .respond_permission(allow, message.as_deref())
-                .await
-                .map_err(|e| format!("Failed to send permission response: {}", e))
-        }
-        None => Err(format!(
-            "No persistent session found for conversation {}",
-            conversation_id
-        )),
-    }
+    Err(format!(
+        "No live agent session found for conversation {conversation_id}"
+    ))
 }
 
-/// Run /compact on the conversation's live persistent session (Claude /
-/// CodeBuddy only). The compaction turn's events stream to the frontend like
-/// a normal turn; `agent-compact` marks the boundary in the UI. Compaction
-/// rewrites the CLI-side session file, so later `--resume` spawns replay the
-/// smaller transcript.
-#[tauri::command]
-async fn compact_session(
-    app: AppHandle,
-    conversation_id: String,
-    state: tauri::State<'_, AppState>,
-) -> Result<(), String> {
-    let engine_id = conversation_engine_id(&state.conversation_engines, &conversation_id)
-        .await
-        .unwrap_or_else(|| "claude".to_string());
-    if engine_id != "claude" && engine_id != "codebuddy" {
-        return Err(format!("engine {} does not support compaction", engine_id));
-    }
-
-    // Busy guard: a turn in flight holds the conversation's PID in the kill
-    // registry from spawn until the read loop finishes.
-    if state
-        .kill_registry
-        .lock()
-        .await
-        .contains_key(&conversation_id)
-    {
-        return Err("agent is busy".to_string());
-    }
-
-    let sessions = state_sessions_ref(&app);
-    let stdout = {
-        let mut sessions = sessions.lock().await;
-        let session = sessions
-            .get_mut(&conversation_id)
-            .ok_or_else(|| "no live session".to_string())?;
-        if !session.is_alive() {
-            return Err("no live session".to_string());
-        }
-        session
-            .send_command("/compact")
-            .await
-            .map_err(|e| e.to_string())?;
-        session.stdout()
-    };
-    // Drop the sessions lock before reading: read_persistent_turn polls the
-    // stdout mutex that the idle reaper / send_message also touch.
-    drop(sessions);
-
-    log::info!(
-        "[compact_session] reading compaction turn for {}",
-        conversation_id
-    );
-
-    let mut last_thinking: u64 = 0;
-    let stopped = state_stopped_ref(&app);
-    let stopped_for_read = stopped.clone();
-    let conv_for_stop = conversation_id.clone();
-    let outcome = read_persistent_turn(
-        &engine_id,
-        stdout,
-        |events: &[NormalizedEvent]| {
-            emit_agent_events(&app, &conversation_id, events, &mut last_thinking);
-        },
-        move || {
-            stopped_for_read
-                .try_lock()
-                .map(|g| g.contains(&conv_for_stop))
-                .unwrap_or(false)
-        },
-        || {},
-    )
-    .await;
-
-    match outcome {
-        TurnOutcome::Done(_) | TurnOutcome::Stopped { .. } => Ok(()),
-        TurnOutcome::Errored(e) => Err(e),
-        TurnOutcome::Crashed { reason, .. } => {
-            // Dead session: remove so the next send_message respawns cleanly.
-            let sessions = state_sessions_ref(&app);
-            sessions.lock().await.remove(&conversation_id);
-            state.kill_registry.lock().await.remove(&conversation_id);
-            Err(reason)
-        }
-    }
-}
-
-/// Kill the conversation's live session and rebind it to a fresh external
-/// session id, so the next message starts with empty context. Returns the new
-/// session id (claude/codebuddy) or None (cursor/codex re-establish their own
-/// binding on the next spawn via SessionEstablished). Covers both the native
-/// persistent-session map and the ACP session map (native engines aliased
-/// through the registry live there).
+/// Kill the conversation's live ACP session and drop its remembered
+/// agent-side session id, so the next message starts with empty context while
+/// the chat display/history stays intact. Returns None — the agent assigns a
+/// new session id on the next spawn.
 #[tauri::command]
 async fn reset_session(
     app: AppHandle,
     conversation_id: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<String>, String> {
-    let engine_id = conversation_engine_id(&state.conversation_engines, &conversation_id)
-        .await
-        .unwrap_or_else(|| "claude".to_string());
-
-    // Mirror update_conversation_model's teardown: mark any in-flight turn
-    // stopped so it finalizes silently on the kill-induced EOF.
-    let had_session = state.sessions.lock().await.contains_key(&conversation_id)
-        || state
-            .acp_sessions
-            .lock()
-            .await
-            .contains_key(&conversation_id);
-    if had_session {
-        let _ = app.emit(
-            "agent-stopped",
-            ResponseStopped {
-                conversation_id: conversation_id.clone(),
-            },
-        );
-    }
+    // Kill the ACP session (if any) and drop the entry so the next
+    // send_message spawns fresh. The remembered agent-side ACP session id is
+    // cleared too — resuming it would restore the very context the user asked
+    // to discard. Mark any in-flight turn stopped so it finalizes silently on
+    // the kill-induced EOF.
     {
-        let mut sessions = state.sessions.lock().await;
-        if let Some(session) = sessions.get_mut(&conversation_id) {
-            log::info!(
-                "[reset_session] killing persistent session for conv {}",
-                conversation_id
-            );
-            state
-                .stopped_convs
-                .lock()
-                .await
-                .insert(conversation_id.clone());
-            session.kill().await;
-            sessions.remove(&conversation_id);
-        }
-    }
-    {
-        // ACP sessions (registry agents + aliased native ids): kill the
-        // process and drop the entry so the next send_message spawns fresh.
-        // The remembered agent-side ACP session id is cleared too — resuming
-        // it would restore the very context the user asked to discard.
         let mut acp_sessions = state.acp_sessions.lock().await;
         if let Some(session) = acp_sessions.get_mut(&conversation_id) {
             log::info!(
                 "[reset_session] killing ACP session for conv {}",
                 conversation_id
+            );
+            let _ = app.emit(
+                "agent-stopped",
+                ResponseStopped {
+                    conversation_id: conversation_id.clone(),
+                },
             );
             state
                 .stopped_convs
@@ -6572,56 +5648,8 @@ async fn reset_session(
         }
     }
     state.kill_registry.lock().await.remove(&conversation_id);
-    if engine::acp::is_acp_engine_id(
-        engine::resolve_exec_engine_id(&engine_id).unwrap_or(&engine_id),
-    ) {
-        clear_session_id(&state.conversation_engines, &conversation_id).await;
-        return Ok(None);
-    }
-
-    if engine_id == "claude" || engine_id == "codebuddy" {
-        let new_id = uuid::Uuid::new_v4().to_string();
-        remember_session_id(
-            &state.conversation_engines,
-            &conversation_id,
-            &engine_id,
-            &new_id,
-        )
-        .await;
-        log::info!(
-            "[reset_session] conv {} rebound to fresh session {}",
-            conversation_id,
-            new_id
-        );
-        Ok(Some(new_id))
-    } else {
-        clear_session_id(&state.conversation_engines, &conversation_id).await;
-        Ok(None)
-    }
-}
-
-/// Whether a live persistent session exists for the conversation (drives the
-/// compact button's enabled state in the UI). Checks both the native
-/// persistent-session map and the ACP session map (native engines aliased
-/// through the registry live there).
-#[tauri::command]
-async fn has_live_session(app: AppHandle, conversation_id: String) -> Result<bool, String> {
-    let sessions = state_sessions_ref(&app);
-    let mut sessions = sessions.lock().await;
-    if sessions
-        .get_mut(&conversation_id)
-        .map(|s| s.is_alive())
-        .unwrap_or(false)
-    {
-        return Ok(true);
-    }
-    drop(sessions);
-    let acp_sessions = state_acp_sessions_ref(&app);
-    let mut acp_sessions = acp_sessions.lock().await;
-    Ok(acp_sessions
-        .get_mut(&conversation_id)
-        .map(|s| s.is_alive())
-        .unwrap_or(false))
+    clear_session_id(&state.conversation_engines, &conversation_id).await;
+    Ok(None)
 }
 
 #[tauri::command]
@@ -6957,7 +5985,7 @@ async fn backfill_list(
                 let _engine = conv
                     .get("engine")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("claude");
+                    .unwrap_or("builtin");
 
                 if conv_id.is_empty() || existing_ids.contains(conv_id) {
                     continue;
@@ -8135,7 +7163,7 @@ where
 }
 
 /// Run a task's prompt against its workspace headlessly: fire a notification on start,
-/// spawn a standalone ClaudeProcess (isolated from interactive chat state), read the
+/// spawn a standalone BuiltinSession (isolated from interactive chat state), read the
 /// full result, record it, fire a completion notification, and emit a `task-run-complete`
 /// event so an open window can refresh. Does NOT advance the schedule (the scheduler loop
 /// does that before spawning, and manual run-now must not advance).
@@ -8378,10 +7406,10 @@ async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation
         return;
     }
 
-    // ACP path: native engines are aliased through the ACP registry, and
-    // acp/* ids never had a spawn_headless path — both route here.
-    let exec_engine = engine::resolve_exec_engine_id(&task.engine).unwrap_or(task.engine.as_str());
-    if engine::acp::is_acp_engine_id(exec_engine) {
+    // ACP agents (including legacy native ids mapped onto theirs) run through
+    // the shared headless ACP turn.
+    let exec_engine = engine::normalize_engine_id(&task.engine).ok();
+    if let Some(exec_engine) = exec_engine.filter(|e| engine::acp::is_acp_engine_id(e)) {
         let engine_id_owned = exec_engine.to_string();
         let conv = conversation_id.clone();
         let workspace_owned = task.workspace.clone();
@@ -8485,113 +7513,38 @@ async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation
         return;
     }
 
-    let child = match spawn_headless(
-        &task.engine,
-        &conversation_id,
-        &task.prompt,
-        Some(&task.workspace),
-        None,
-        false,
-    )
-    .await
-    {
-        Ok(child) => child,
-        Err(e) => {
-            log::error!("[scheduled] spawn failed for '{}': {}", task.name, e);
-            let _ = app
-                .notification()
-                .builder()
-                .title(&title)
-                .body(format!("Failed to start: {}", e))
-                .show();
-            record_task_run(
-                &app,
-                TaskRunRecord {
-                    id: conversation_id.clone(),
-                    task_id: task.id.clone(),
-                    task_name: task.name.clone(),
-                    workspace: task.workspace.clone(),
-                    prompt: task.prompt.clone(),
-                    result: String::new(),
-                    status: "error".into(),
-                    started_at: started.to_rfc3339(),
-                    finished_at: Utc::now().to_rfc3339(),
-                },
-            );
-            let _ = app.emit(
-                "task-run-complete",
-                serde_json::json!({ "task_id": task.id, "conversation_id": conversation_id, "status": "error" }),
-            );
-            return;
-        }
-    };
-
-    // Read the stream to completion. The on_event closure is intentionally a no-op:
-    // we surface scheduled runs via the recorded result + notification rather than
-    // streaming into an interactive chat keyed by the same conversation_id.
-    let result = read_child_stream(&task.engine, child, |_events| {}).await;
-    let finished = Utc::now();
-
-    match result {
-        Ok(full_text) => {
-            let preview = if full_text.is_empty() {
-                "Completed (no output).".to_string()
-            } else {
-                full_text.chars().take(160).collect::<String>()
-            };
-            let _ = app
-                .notification()
-                .builder()
-                .title(&title)
-                .body(preview)
-                .show();
-            record_task_run(
-                &app,
-                TaskRunRecord {
-                    id: conversation_id.clone(),
-                    task_id: task.id.clone(),
-                    task_name: task.name.clone(),
-                    workspace: task.workspace.clone(),
-                    prompt: task.prompt.clone(),
-                    result: full_text,
-                    status: "ok".into(),
-                    started_at: started.to_rfc3339(),
-                    finished_at: finished.to_rfc3339(),
-                },
-            );
-            let _ = app.emit(
-                "task-run-complete",
-                serde_json::json!({ "task_id": task.id, "conversation_id": conversation_id, "status": "ok" }),
-            );
-        }
-        Err(e) => {
-            log::error!("[scheduled] stream error for '{}': {}", task.name, e);
-            let _ = app
-                .notification()
-                .builder()
-                .title(&title)
-                .body(format!("Error: {}", e))
-                .show();
-            record_task_run(
-                &app,
-                TaskRunRecord {
-                    id: conversation_id.clone(),
-                    task_id: task.id.clone(),
-                    task_name: task.name.clone(),
-                    workspace: task.workspace.clone(),
-                    prompt: task.prompt.clone(),
-                    result: String::new(),
-                    status: "error".into(),
-                    started_at: started.to_rfc3339(),
-                    finished_at: finished.to_rfc3339(),
-                },
-            );
-            let _ = app.emit(
-                "task-run-complete",
-                serde_json::json!({ "task_id": task.id, "conversation_id": conversation_id, "status": "error" }),
-            );
-        }
-    }
+    // Not builtin and not a registry agent: the task names an engine that no
+    // longer exists (removed native id with no ACP agent behind it).
+    log::error!(
+        "[scheduled] unknown engine '{}' for task '{}'",
+        task.engine,
+        task.name
+    );
+    let message = format!("Unknown agent engine '{}'", task.engine);
+    let _ = app
+        .notification()
+        .builder()
+        .title(&title)
+        .body(&message)
+        .show();
+    record_task_run(
+        &app,
+        TaskRunRecord {
+            id: conversation_id.clone(),
+            task_id: task.id.clone(),
+            task_name: task.name.clone(),
+            workspace: task.workspace.clone(),
+            prompt: task.prompt.clone(),
+            result: String::new(),
+            status: "error".into(),
+            started_at: started.to_rfc3339(),
+            finished_at: Utc::now().to_rfc3339(),
+        },
+    );
+    let _ = app.emit(
+        "task-run-complete",
+        serde_json::json!({ "task_id": task.id, "conversation_id": conversation_id, "status": "error" }),
+    );
 }
 
 /// One scheduler tick: find enabled tasks whose next_run is due and fire them.
@@ -9450,13 +8403,44 @@ async fn run_loop_iteration(
         task.result_template.replace("{{previous_result}}", prev)
     };
 
-    // Spawn headless execution via the appropriate engine.
-    let engine_id = match task.engine {
-        AgentEngineId::Claude => "claude",
-        AgentEngineId::Cursor => "cursor",
-        AgentEngineId::Codebuddy => "codebuddy",
-        AgentEngineId::Builtin => "builtin",
-        AgentEngineId::Codex => "codex",
+    // Resolve the task's engine: legacy native ids map onto their ACP agent.
+    let engine_id: &str = match engine::normalize_engine_id(&task.engine) {
+        Ok(id) => id,
+        Err(e) => {
+            // A task naming an engine that no longer exists (a removed native
+            // id with no ACP agent behind it): fail the iteration, loudly.
+            let message = format!("Unknown agent engine '{}': {e}", task.engine);
+            log::error!("[loop] '{}': {}", task.name, message);
+            let _ = app.emit(
+                "agent-error",
+                ResponseError {
+                    conversation_id: conversation_id.clone(),
+                    error: message.clone(),
+                },
+            );
+            record_loop_iteration(
+                app,
+                LoopIterationRecord {
+                    id: conversation_id,
+                    loop_task_id: task.id.clone(),
+                    iteration: task.iteration + 1,
+                    prompt: prompt.clone(),
+                    result: message,
+                    status: "error".into(),
+                    started_at: started.to_rfc3339(),
+                    finished_at: Utc::now().to_rfc3339(),
+                    exit_met: false,
+                    progress_snapshot: None,
+                },
+            );
+            return LoopIterationOutcome {
+                prompt,
+                result: String::new(),
+                status: "error".into(),
+                exit_met: false,
+                unchanged_streak: 0,
+            };
+        }
     };
     let workspace = match ensure_directory_no_symlink(Path::new(&task.workspace), "Loop workspace")
     {
@@ -9531,17 +8515,13 @@ async fn run_loop_iteration(
             .await;
     }
 
-    // ACP path: native engines are aliased through the ACP registry, and
-    // acp/* ids never had a spawn_headless path — both route here. Events
-    // stream live into the iteration's conversation, like the child-process
-    // path below.
-    let exec_engine = engine::resolve_exec_engine_id(engine_id).unwrap_or(engine_id);
-    if engine::acp::is_acp_engine_id(exec_engine) {
-        let engine_id_owned = exec_engine.to_string();
+    // ACP agents: events stream live into the iteration's conversation, like
+    // an interactive turn.
+    if engine::acp::is_acp_engine_id(engine_id) {
+        let engine_id_owned = engine_id.to_string();
         let app_for_stream = app.clone();
         let conv_id_for_stream = conversation_id.clone();
         let mut stream_had_error = false;
-        let mut last_thinking: u64 = 0;
         let result = run_acp_headless_turn(
             &app_for_stream,
             &engine_id_owned,
@@ -9555,12 +8535,7 @@ async fn run_loop_iteration(
                         stream_had_error = true;
                     }
                 }
-                emit_agent_events(
-                    &app_for_stream,
-                    &conv_id_for_stream,
-                    events,
-                    &mut last_thinking,
-                );
+                emit_agent_events(&app_for_stream, &conv_id_for_stream, events);
             },
         )
         .await;
@@ -9648,192 +8623,14 @@ async fn run_loop_iteration(
         };
     }
 
-    let child = match spawn_headless(
-        engine_id,
-        &conversation_id,
-        &prompt,
-        Some(&workspace),
-        None,
-        false,
-    )
-    .await
-    {
-        Ok(child) => child,
-        Err(e) => {
-            log::error!("[loop] spawn failed for '{}': {}", task.name, e);
-            // Finalize the conversation so it isn't stuck "generating" and
-            // unclickable in the sidebar.
-            let _ = app.emit(
-                "agent-error",
-                ResponseError {
-                    conversation_id: conversation_id.clone(),
-                    error: format!("Failed to start agent: {}", e),
-                },
-            );
-            record_loop_iteration(
-                app,
-                LoopIterationRecord {
-                    id: conversation_id,
-                    loop_task_id: task.id.clone(),
-                    iteration: task.iteration + 1,
-                    prompt: prompt.clone(),
-                    result: String::new(),
-                    status: "error".into(),
-                    started_at: started.to_rfc3339(),
-                    finished_at: Utc::now().to_rfc3339(),
-                    exit_met: false,
-                    progress_snapshot: None,
-                },
-            );
-            if let Ok(mut active) = active_loop_conversations().lock() {
-                active.remove(&task.id);
-            }
-            return LoopIterationOutcome {
-                prompt,
-                result: String::new(),
-                status: "error".into(),
-                exit_met: false,
-                unchanged_streak: 0,
-            };
-        }
-    };
-
-    if let Some(pid) = child.id() {
-        log::info!(
-            "[loop] '{}' iter {}: registered pid {} for conv {}",
-            task.name,
-            task.iteration + 1,
-            pid,
-            conversation_id
-        );
-        app.state::<AppState>()
-            .kill_registry
-            .lock()
-            .await
-            .insert(conversation_id.clone(), pid);
-    }
-
-    // Stream the iteration's events into its chat conversation (keyed by
-    // conversation_id), exactly like send_message — tool calls, thinking and
-    // text render live, folded under the loop in the sidebar.
-    let conv_id_for_stream = conversation_id.clone();
-    let app_for_stream = app.clone();
-    let mut last_thinking: u64 = 0;
-    let mut stream_had_error = false;
-    let result = read_child_stream(engine_id, child, |events| {
-        for evt in events {
-            if matches!(evt, NormalizedEvent::Error { .. }) {
-                stream_had_error = true;
-            }
-        }
-        emit_agent_events(
-            &app_for_stream,
-            &conv_id_for_stream,
-            events,
-            &mut last_thinking,
-        );
-    })
-    .await;
-
-    app.state::<AppState>()
-        .kill_registry
-        .lock()
-        .await
-        .remove(&conversation_id);
-    if let Ok(mut active) = active_loop_conversations().lock() {
-        active.remove(&task.id);
-    }
-
-    // Finalize the conversation. An in-stream Error event already fired
-    // agent-error (and finalized the frontend), so don't double-finalize.
-    if !stream_had_error {
-        match &result {
-            Ok(text) => {
-                let _ = app.emit(
-                    "agent-done",
-                    ResponseDone {
-                        conversation_id: conversation_id.clone(),
-                        full_text: text.clone(),
-                    },
-                );
-            }
-            Err(e) => {
-                let _ = app.emit(
-                    "agent-error",
-                    ResponseError {
-                        conversation_id: conversation_id.clone(),
-                        error: e.to_string(),
-                    },
-                );
-            }
-        }
-    }
-
-    let finished = Utc::now();
-
-    let (full_text, status) = match result {
-        Ok(text) if !stream_had_error => (text, "ok"),
-        Ok(text) => (text, "error"),
-        Err(e) => {
-            log::error!("[loop] stream error for '{}': {}", task.name, e);
-            (String::new(), "error")
-        }
-    };
-
-    // Convergence: did this iteration's output match the previous one? The loop
-    // feeds last_result into the next prompt, so an unchanged output means the
-    // agent made no progress ("no new findings").
-    let prev = normalize_for_compare(task.last_result.as_deref().unwrap_or(""));
-    let new_streak: u32 =
-        if status == "ok" && !prev.is_empty() && prev == normalize_for_compare(&full_text) {
-            task.unchanged_streak.saturating_add(1)
-        } else {
-            0
-        };
-
-    let exit_met = check_exit_conditions(
-        &task.exit_conditions,
-        task.iteration + 1,
-        &full_text,
-        new_streak,
-    );
-    log::info!(
-        "[loop] '{}' iter {}: status={}, result_len={}, unchanged_streak={}, exit_met={} — preview: {:?}",
-        task.name,
-        task.iteration + 1,
-        status,
-        full_text.len(),
-        new_streak,
-        exit_met,
-        full_text.chars().take(200).collect::<String>(),
-    );
-    let progress_snapshot = read_progress_md(&workspace);
-
-    // Truncate result to 50KB for storage.
-    let truncated: String = full_text.chars().take(50_000).collect();
-
-    record_loop_iteration(
-        app,
-        LoopIterationRecord {
-            id: conversation_id,
-            loop_task_id: task.id.clone(),
-            iteration: task.iteration + 1,
-            prompt: prompt.clone(),
-            result: truncated.clone(),
-            status: status.into(),
-            started_at: started.to_rfc3339(),
-            finished_at: finished.to_rfc3339(),
-            exit_met,
-            progress_snapshot,
-        },
-    );
-
+    // Not builtin and not a registry agent — unreachable after the engine
+    // resolution above (normalize_engine_id already rejected unknown ids).
     LoopIterationOutcome {
         prompt,
-        result: truncated,
-        status: status.into(),
-        exit_met,
-        unchanged_streak: new_streak,
+        result: String::new(),
+        status: "error".into(),
+        exit_met: false,
+        unchanged_streak: 0,
     }
 }
 
@@ -9896,7 +8693,6 @@ async fn run_builtin_loop_iteration(
         &api_key,
         base_url.as_deref(),
     );
-    let mut last_thinking: u64 = 0;
     let app_for_stream = app.clone();
     let conv_id_for_stream = conversation_id.clone();
     let mut stream_had_error = false;
@@ -9905,12 +8701,7 @@ async fn run_builtin_loop_iteration(
             if matches!(evt, NormalizedEvent::Error { .. }) {
                 stream_had_error = true;
             }
-            emit_agent_events(
-                &app_for_stream,
-                &conv_id_for_stream,
-                &[evt],
-                &mut last_thinking,
-            );
+            emit_agent_events(&app_for_stream, &conv_id_for_stream, &[evt]);
         })
         .await;
 
@@ -10728,68 +9519,9 @@ pub fn run() {
                 }
             });
 
-            // --- Idle persistent session cleanup ---
-            // Kill sessions that have been idle too long, and enforce the
-            // maximum concurrent session limit.
-            {
-                let sessions: SessionMap = app.state::<AppState>().sessions.clone();
-                tauri::async_runtime::spawn(async move {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-                    loop {
-                        interval.tick().await;
-                        let mut sessions = sessions.lock().await;
-                        // Snapshot each session's activity (an Arc refreshed by
-                        // the stream reader on every stdout line — a session
-                        // actively streaming a long turn must NOT look idle).
-                        let idle_keys: Vec<String> = sessions
-                            .iter()
-                            .filter(|(_, s)| {
-                                let active = s
-                                    .activity()
-                                    .lock()
-                                    .map(|t| *t)
-                                    .unwrap_or_else(|_| std::time::Instant::now());
-                                active.elapsed() > IDLE_TIMEOUT
-                            })
-                            .map(|(k, _)| k.clone())
-                            .collect();
-                        for key in idle_keys {
-                            log::info!("[cleanup] idle timeout: closing persistent session for {key}");
-                            if let Some(mut s) = sessions.remove(&key) {
-                                s.kill().await;
-                            }
-                        }
-                        // Enforce MAX_SESSIONS: evict the least recently used.
-                        if sessions.len() > MAX_SESSIONS {
-                            let mut entries: Vec<(String, std::time::Instant)> = sessions
-                                .iter()
-                                .map(|(k, s)| {
-                                    let active = s
-                                        .activity()
-                                        .lock()
-                                        .map(|t| *t)
-                                        .unwrap_or_else(|_| std::time::Instant::now());
-                                    (k.clone(), active)
-                                })
-                                .collect();
-                            entries.sort_by_key(|(_, t)| *t);
-                            while sessions.len() > MAX_SESSIONS {
-                                if let Some((oldest_id, _)) = entries.first() {
-                                    if let Some(mut s) = sessions.remove(oldest_id) {
-                                        log::info!(
-                                            "[cleanup] evicting LRU session for {}",
-                                            oldest_id
-                                        );
-                                        s.kill().await;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-
-            // --- Idle ACP session cleanup (same policy as persistent sessions) ---
+            // --- Idle ACP session cleanup ---
+            // Kill agent sessions idle too long, and enforce the maximum
+            // concurrent session limit (least recently used first).
             {
                 let acp_sessions: engine::acp::AcpSessionMap = app
                     .state::<AppState>()
@@ -10901,12 +9633,10 @@ pub fn run() {
             Ok(())
         })
         .manage(AppState {
-            processes: Arc::new(Mutex::new(HashMap::new())),
             conversation_engines: init_conversation_engine_map(),
             workspace: Arc::new(Mutex::new(None)),
             pty_map: pty::init_pty_map(),
             kill_registry: Arc::new(Mutex::new(HashMap::new())),
-            sessions: ps::init_session_map(),
             acp_sessions: engine::acp::init_acp_session_map(),
             builtin_sessions: init_builtin_sessions(),
             stopped_convs: Arc::new(Mutex::new(HashSet::new())),
@@ -10922,7 +9652,6 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             send_message,
             set_engine_model_config,
-            set_model_config,
             list_directory,
             read_file_content,
             open_external,
@@ -10955,9 +9684,7 @@ pub fn run() {
             pty_kill,
             stop_generation,
             respond_permission,
-            compact_session,
             reset_session,
-            has_live_session,
             get_default_workspace_path,
             set_default_workspace_path,
             pick_folder,
@@ -12480,7 +11207,7 @@ mod tests {
             id: id.to_string(),
             name: "Test loop".to_string(),
             workspace: std::env::temp_dir().to_string_lossy().to_string(),
-            engine: AgentEngineId::Builtin,
+            engine: "builtin".to_string(),
             initial_prompt: "Run the first pass".to_string(),
             result_template: "Continue from:\n{{previous_result}}".to_string(),
             exit_conditions: vec![LoopExitCondition::MaxIterations { max: 5 }],

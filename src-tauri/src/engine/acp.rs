@@ -15,9 +15,9 @@
 //! - `session/request_permission` (agent -> client request) -> interactive approval
 //! - `session/cancel` notification -> graceful turn cancellation
 //!
-//! Unlike the CLIs parsed in `claude.rs` / `cursor.rs`, ACP is **bidirectional**,
-//! so this engine does not go through `parse_line` (which only sees one stream);
-//! the turn reader in this file handles both directions.
+//! This is the only agent execution path besides the in-process `builtin`
+//! engine: the per-CLI stream-json adapters (claude/codex/cursor/codebuddy and
+//! their persistent sessions) were removed once every agent ran through ACP.
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,6 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 
-use super::persistent::{TurnOutcome, MAX_HEARTBEAT_TIMEOUTS, READ_HEARTBEAT_TIMEOUT};
 use super::shared::{self, detach_from_controlling_terminal, truncate_text, MAX_TOOL_RESULT_CHARS};
 use super::{
     AuthState, EngineStatus, NormalizedEvent, PlanEntryEvent, ProbeOutcome, ToolEvent,
@@ -78,19 +77,18 @@ fn default_enabled() -> bool {
     true
 }
 
-/// Built-in registry entries. These wrap the well-known community adapters so
-/// the feature works out of the box; users can add more via `acp_agents` in
-/// `config.json` (frontend settings UI edits the same blob).
+/// Built-in registry entries — the agents Pixie offers out of the box. These
+/// wrap the well-known community adapters so the feature works with no setup;
+/// users can add more via `acp_agents` in `config.json` (the Settings UI
+/// edits the same blob).
 ///
-/// Since the unified-ACP switch, the legacy native engine ids (`claude`,
-/// `codex`, `codebuddy`, `cursor`) are *aliases* resolved through this
-/// registry — their dispatch maps engine id → `acp/<key>` before spawning, so
-/// their entries here are the launch configs for those aliases. `gemini`
-/// remains a standalone registry agent. Keep keys in sync with
-/// `native_engine_acp_key` in `engine/mod.rs`.
+/// The first four keys (`claude`, `codex`, `codebuddy`, `cursor`) are also the
+/// targets of the legacy-id mapping: conversations, tasks and config written
+/// before the native engines were removed store `claude` etc. as the engine
+/// id, and `engine::legacy_engine_acp_key` resolves those onto `acp/<key>`
+/// here. Keep the keys in sync with that function.
 pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
     vec![
-        // Aliases for the legacy native engine ids.
         AcpAgentConfig {
             key: "claude".into(),
             label: "Claude Code".into(),
@@ -134,7 +132,6 @@ pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
             probe_message: "ping".into(),
             enabled: true,
         },
-        // Standalone registry agent.
         AcpAgentConfig {
             key: "gemini".into(),
             label: "Gemini CLI".into(),
@@ -168,13 +165,10 @@ pub fn acp_engine_id(key: &str) -> String {
     format!("{ACP_PREFIX}{key}")
 }
 
-/// Env-prefix sets mirroring the native engines' collectors (claude.rs etc.).
-/// Since native engine ids are aliases routed through the ACP path, their
-/// launch configs must inherit the same environment variables the native
-/// spawn path used to forward — per-engine API keys and model overrides live
-/// in these (`ANTHROPIC_API_KEY`, `OPENAI_BASE_URL`, …). Keyed by registry
-/// key; `gemini` (no native twin) forwards everything with a GEMINI/ GOOGLE_
-/// prefix.
+/// Env-prefix sets naming which process/login-shell variables an agent's
+/// launch inherits — per-agent API keys and endpoints live in these
+/// (`ANTHROPIC_API_KEY`, `OPENAI_BASE_URL`, …). Keyed by registry key;
+/// `gemini` forwards everything with a GEMINI_/GOOGLE_ prefix.
 pub fn env_prefixes_for(key: &str) -> &'static [&'static str] {
     match key {
         "claude" => &[
@@ -322,10 +316,10 @@ impl TurnState {
 // AcpSession — the persistent, bidirectional agent connection
 // ---------------------------------------------------------------------------
 
-/// One long-lived ACP agent subprocess. Mirrors `PersistentSession`'s role in
-/// `send_message` (kept alive across turns, killed on idle), but speaks
-/// JSON-RPC: writes are requests/notifications, reads interleave `session/update`
-/// notifications with responses and agent->client requests.
+/// One long-lived ACP agent subprocess (kept alive across turns, killed on
+/// idle by the session-reaper loop). It speaks JSON-RPC: writes are
+/// requests/notifications, reads interleave `session/update` notifications
+/// with responses and agent->client requests.
 pub struct AcpSession {
     /// Engine id ("acp/<key>"); used for logs and diagnostics.
     pub engine_id: String,
@@ -703,9 +697,9 @@ impl AcpSession {
             .cloned()
     }
 
-    /// Send the user turn. Content blocks mirror `format_user_message`'s
-    /// behavior in persistent.rs: native image blocks when the agent
-    /// advertised the `image` prompt capability, `@<path>` mentions otherwise.
+    /// Send the user turn. Content blocks: native image blocks when the
+    /// agent advertised the `image` prompt capability, `@<path>` mentions
+    /// otherwise.
     pub async fn send_message(&mut self, message: &str, images: &[String]) -> Result<i64> {
         let session_id = self
             .acp_session_id
@@ -889,7 +883,7 @@ impl Drop for AcpSession {
 }
 
 /// Drain agent stderr into a bounded tail (startup failures are usually only
-/// visible there — same rationale as PersistentSession).
+/// visible there).
 fn spawn_stderr_drain(stderr: tokio::process::ChildStderr, tail: Arc<StdMutex<String>>) {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stderr);
@@ -1356,8 +1350,7 @@ fn record_terminal_links(
 
 /// The subset of an [`AcpSession`] the turn reader needs. The session is owned
 /// by the sessions map while a turn is being read, so the reader borrows this
-/// lightweight view (cloned Arcs) instead of the session itself — same trick
-/// as `PersistentSession::stdout()`.
+/// lightweight view (cloned Arcs) instead of the session itself.
 #[derive(Clone)]
 pub struct AcpTurnCtx {
     pub engine_id: String,
@@ -1449,13 +1442,64 @@ impl AcpSession {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Turn outcome + session policy
+//
+// Shared by the interactive turn reader, the headless (scheduled task / loop)
+// turns and the readiness probe.
+// ---------------------------------------------------------------------------
+
+/// How long a single `read_line` may block before we consider the stream
+/// stalled. A healthy agent emits updates frequently, so a silence longer than
+/// this strongly implies the process is wedged (OOM, network partition, OS
+/// suspend/resume, etc.). On timeout we re-check whether the child is still
+/// alive before treating it as a crash.
+pub const READ_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How many consecutive heartbeat timeouts (each `READ_HEARTBEAT_TIMEOUT` long)
+/// we tolerate before declaring an alive-but-silent process wedged and
+/// treating it as a crash. With the defaults (180s x 3) a genuinely-thinking
+/// agent gets ~9 minutes of silence before we give up — far beyond any normal
+/// tool/think duration — while a truly stuck process is recovered in bounded
+/// time.
+pub const MAX_HEARTBEAT_TIMEOUTS: usize = 3;
+
+/// Idle sessions are shut down after this duration.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(1800); // 30 minutes
+
+/// Maximum number of agent sessions kept alive simultaneously.
+pub const MAX_SESSIONS: usize = 10;
+
+/// A structured outcome of one turn read, so the caller can distinguish a
+/// clean final result from an explicit error, a user stop, and a crash.
+#[derive(Debug)]
+#[allow(dead_code)]
+pub enum TurnOutcome {
+    /// The turn completed normally (the prompt response arrived).
+    Done(String),
+    /// The agent emitted an explicit error event and then ended the turn. This
+    /// is a *terminal* outcome (the model/agent gave up — e.g. rate limit,
+    /// content filter, upstream API error) — it must NOT emit `agent-done`,
+    /// because the error event was already forwarded to the frontend via
+    /// `on_events` (which emitted `agent-error` and marked the message as
+    /// errored). The streamed partial text is preserved for callers that
+    /// want to surface it.
+    Errored(String),
+    /// The user deliberately stopped this turn (session/cancel). The streamed
+    /// partial output is preserved in `partial`.
+    Stopped { partial: String },
+    /// The agent process died unexpectedly mid-turn. `partial` holds whatever
+    /// was streamed before the crash; `reason` is a human-readable diagnosis
+    /// (exit code / EOF / read error) suitable for logs and the UI.
+    Crashed { partial: String, reason: String },
+}
+
 /// Read one ACP turn: consumes stdout until the `session/prompt` response for
 /// `prompt_id` arrives, forwarding `session/update` notifications as
 /// [`NormalizedEvent`]s and answering/discharging agent->client requests.
 ///
-/// Structure mirrors `read_persistent_turn` (heartbeat timeout, stop polling,
-/// activity refresh) but the terminal condition is the prompt *response*
-/// rather than a `result` line, and the prompt response's `stopReason`
+/// Heartbeat timeout, stop polling and activity refresh guard the read loop;
+/// the terminal condition is the prompt *response*, whose `stopReason`
 /// classifies the outcome:
 /// - `end_turn` / `max_tokens` / `max_turn_requests` / `refusal` → Done
 ///   (refusal text is surfaced via the final text, not an error — the turn
@@ -2102,8 +2146,8 @@ fn tool_result_text(content: Option<&Value>) -> Option<String> {
     }
 }
 
-/// conversation_id -> live ACP agent subprocess (persistent-style, mirrors
-/// `SessionMap`). Lives in AppState; reaped by the same idle-reaper loop.
+/// conversation_id -> live ACP agent subprocess. Lives in AppState; reaped
+/// by the idle-reaper loop.
 pub type AcpSessionMap = Arc<Mutex<HashMap<String, AcpSession>>>;
 
 pub fn init_acp_session_map() -> AcpSessionMap {
@@ -2484,10 +2528,12 @@ pub async fn auto_enable_installed(catalog: &[AcpCatalogEntry]) -> Vec<AcpAgentC
 // and which agent to recommend when nothing is installed yet.
 // ---------------------------------------------------------------------------
 
-/// The native engine id whose CLI an ACP registry key stands for. Covers the
-/// built-in aliases and the official catalog's ids for the same agents, so
-/// `acp/claude-acp` (enabled from the catalog) gets the same install/login
-/// guidance as the `claude` alias. `None` for every other agent.
+/// The native CLI an ACP registry key stands for (`claude` for the Claude
+/// Agent SDK adapter, `codex` for Codex ACP, …). Covers the built-in entries
+/// and the official catalog's ids for the same agents, so `acp/claude-acp`
+/// (enabled from the catalog) gets the same install/login guidance as
+/// `acp/claude`. `None` for every other agent. The returned name keys the
+/// install command, the login command and the binary names below.
 pub fn native_cli_key(key: &str) -> Option<&'static str> {
     match key {
         "claude" | "claude-acp" => Some("claude"),
@@ -2498,9 +2544,7 @@ pub fn native_cli_key(key: &str) -> Option<&'static str> {
     }
 }
 
-/// Binary names that resolve to a native engine's CLI — the same name lists
-/// the native engine modules use (`claude.rs` etc.), so "installed" means the
-/// same thing on both paths.
+/// Binary names that resolve to a native agent CLI (see [`native_cli_key`]).
 pub fn native_cli_binary_names(engine_id: &str) -> &'static [&'static str] {
     match engine_id {
         "claude" => &["claude"],
@@ -2512,11 +2556,9 @@ pub fn native_cli_binary_names(engine_id: &str) -> &'static [&'static str] {
 }
 
 /// One-click install command for an agent's CLI, or `None` when Pixie has no
-/// convention for it (the agent's own docs then say how). Follows exactly
-/// what `engine::install_command` has always run for the native engines —
-/// npm global for the npm-distributed CLIs, the vendor's installer script
-/// for Cursor. Gemini has no prior convention in this repo; it is
-/// npm-distributed, so it takes the Claude Code convention (npm global).
+/// convention for it (the agent's own docs then say how): npm global for the
+/// npm-distributed CLIs, the vendor's installer script for Cursor. Gemini is
+/// npm-distributed too, so it takes the npm global convention.
 pub fn install_command_for(key: &str) -> Option<&'static str> {
     match native_cli_key(key) {
         Some("claude") => Some("npm install -g @anthropic-ai/claude-code"),
@@ -2531,8 +2573,9 @@ pub fn install_command_for(key: &str) -> Option<&'static str> {
 }
 
 /// The command the user runs to authenticate the CLI after install. For the
-/// native agents `engine::login` spawns it detached (it opens a browser);
-/// every other agent gets it as a hint to run in a terminal.
+/// agents with a native CLI ([`native_cli_key`]) [`spawn_login`] spawns it
+/// detached (it opens a browser); every other agent gets it as a hint to run
+/// in a terminal.
 pub fn login_command_for(key: &str) -> Option<&'static str> {
     match native_cli_key(key) {
         Some("claude") => Some("claude auth login"),
@@ -2552,14 +2595,9 @@ pub fn is_recommended_key(key: &str) -> bool {
     native_cli_key(key) == Some("claude")
 }
 
-/// [`is_recommended_key`] for a full engine id — `acp/<key>` or a native
-/// alias (`claude`).
+/// [`is_recommended_key`] for a full engine id (`acp/claude`).
 pub fn is_recommended_engine_id(engine_id: &str) -> bool {
-    let key = match acp_key_of(engine_id) {
-        Some(key) => Some(key),
-        None => super::native_engine_acp_key(engine_id),
-    };
-    key.is_some_and(is_recommended_key)
+    acp_key_of(engine_id).is_some_and(is_recommended_key)
 }
 
 /// Recommended entries first; everything else keeps its relative order
@@ -2570,9 +2608,9 @@ pub fn sort_recommended_first<T>(items: &mut [T], is_recommended: impl Fn(&T) ->
 
 /// Groups of binary names, every group of which must resolve before the agent
 /// can run: its launch `command` first (that's the path a status reports),
-/// plus — for adapter-launched native agents — the native CLI the adapter
-/// drives and the user logs in with (`claude` for the Claude Agent SDK
-/// adapter, `codex` for Codex ACP, …). Without that CLI the agent may still
+/// plus — for adapter-launched agents — the native CLI the adapter drives and
+/// the user logs in with (`claude` for the Claude Agent SDK adapter, `codex`
+/// for Codex ACP, …). Without that CLI the agent may still
 /// *launch* through `npx`, but it cannot be logged into from Pixie, so it is
 /// reported as not installed rather than as "installed, not ready".
 pub fn required_binary_groups(key: &str, command: &str) -> Vec<Vec<String>> {
@@ -2592,14 +2630,12 @@ pub fn required_binary_groups(key: &str, command: &str) -> Vec<Vec<String>> {
 /// Which agent the "nothing installed yet" reminder should point to, given
 /// the full engine grid.
 ///
-/// `Some(status)` only while **no** ACP-capable agent (native alias or
-/// `acp/*`) is installed — once any CLI is there the reminder is noise.
+/// `Some(status)` only while **no** ACP agent is installed — once any CLI is there the reminder is noise.
 /// Among the not-installed, installable agents the recommended one (Claude
 /// Code) wins, then the first in list order. Disabled agents are never
 /// picked: their owner opted out in Settings.
 pub fn install_reminder_target(statuses: &[EngineStatus]) -> Option<&EngineStatus> {
-    let acp_capable =
-        |s: &EngineStatus| is_acp_engine_id(&s.id) || super::native_engine_acp_key(&s.id).is_some();
+    let acp_capable = |s: &EngineStatus| is_acp_engine_id(&s.id);
     if statuses.iter().any(|s| acp_capable(s) && s.available) {
         return None;
     }
@@ -2618,6 +2654,43 @@ pub fn install_reminder_target(statuses: &[EngineStatus]) -> Option<&EngineStatu
 pub fn login_hint(key: &str, display_name: &str) -> String {
     let login = login_command_for(key).unwrap_or("its login command");
     format!("{display_name} signs in interactively — run `{login}` in a terminal, then re-detect.")
+}
+
+/// Spawn an ACP agent's login command detached so it can open the browser for
+/// OAuth (`claude auth login`, `codex login`, …). Fire-and-forget: the
+/// frontend re-probes once the user finishes in the browser.
+///
+/// Runs the native CLI the agent's adapter drives, found on the login-shell
+/// PATH and given the same environment as an agent turn (login-shell vars +
+/// the registry entry's env, where migrated API keys and base URLs live).
+/// Agents whose login only works in an interactive TUI are a hard error
+/// carrying the instruction the UI shows — nothing is spawned.
+pub async fn spawn_login(engine_id: &str) -> Result<()> {
+    let key = acp_key_of(engine_id).context("not an ACP agent id")?;
+    let config = agent_by_key(key);
+    let display_name = config.as_ref().map(|c| c.label.as_str()).unwrap_or(key);
+    let Some(cli) = native_cli_key(key) else {
+        anyhow::bail!("{}", login_hint(key, display_name));
+    };
+    let names = native_cli_binary_names(cli);
+    let binary = shared::find_binary_with_shell(names, cli).await?;
+    let mut env = shared::collect_env(key, env_prefixes_for(key), shared::ENV_EXACT).await;
+    if let Some(config) = &config {
+        for (k, v) in &config.env {
+            if !v.is_empty() {
+                env.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    // The command's own word is the program (resolved above); the rest are
+    // its arguments — e.g. "claude auth login" → `claude` + ["auth", "login"].
+    let args: Vec<String> = login_command_for(cli)
+        .unwrap_or("login")
+        .split_whitespace()
+        .skip(1)
+        .map(str::to_string)
+        .collect();
+    shared::spawn_detached(binary, &args, &env).await
 }
 
 // ---------------------------------------------------------------------------
@@ -3063,25 +3136,24 @@ mod tests {
     }
 
     #[test]
-    fn maps_compaction_in_progress_without_boundary() {
+    fn maps_compaction_in_progress() {
         let env = envelope(json!({"update": {
             "sessionUpdate": "compaction_update",
             "compactionId": "c1",
             "status": "in_progress",
         }}));
         let events = map_session_update(&env).expect("events");
+        assert_eq!(
+            events.len(),
+            1,
+            "in_progress carries no boundary: {events:?}"
+        );
         match &events[0] {
             NormalizedEvent::CompactionStatus { status, .. } => {
                 assert_eq!(status, "in_progress");
             }
             other => panic!("expected CompactionStatus, got {other:?}"),
         }
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, NormalizedEvent::CompactBoundary { .. })),
-            "in_progress must not mark the chat boundary"
-        );
     }
 
     #[test]
@@ -3414,10 +3486,10 @@ mod tests {
     }
 
     #[test]
-    fn recommended_is_claude_code_under_both_ids() {
-        assert!(is_recommended_engine_id("claude"));
+    fn recommended_is_claude_code() {
+        assert!(is_recommended_engine_id("acp/claude"));
         assert!(is_recommended_engine_id("acp/claude-acp"));
-        assert!(!is_recommended_engine_id("codex"));
+        assert!(!is_recommended_engine_id("acp/codex"));
         assert!(!is_recommended_engine_id("acp/gemini"));
         assert!(!is_recommended_engine_id("builtin"));
     }
@@ -3440,13 +3512,13 @@ mod tests {
     fn reminder_points_to_claude_when_nothing_is_installed() {
         let grid = vec![
             row("builtin", true, false),
-            row("claude", false, true),
-            row("gemini", false, true),
-            row("codex", false, true),
+            row("acp/gemini", false, true),
+            row("acp/codex", false, true),
+            row("acp/claude", false, true),
         ];
         let target = install_reminder_target(&grid).expect("a reminder is due");
         assert_eq!(
-            target.id, "claude",
+            target.id, "acp/claude",
             "Claude Code is the recommended install"
         );
     }
@@ -3458,7 +3530,7 @@ mod tests {
         let grid = vec![
             row("builtin", true, false),
             row("acp/gemini", true, false),
-            row("claude", false, true),
+            row("acp/claude", false, true),
         ];
         assert!(install_reminder_target(&grid).is_none());
     }
@@ -3467,7 +3539,7 @@ mod tests {
     fn reminder_skips_disabled_agents_and_falls_back_to_first_installable() {
         // The owner switched Claude off: never nudge them back to it; point
         // at the next installable agent instead.
-        let mut claude = row("claude", false, true);
+        let mut claude = row("acp/claude", false, true);
         claude.disabled = true;
         let grid = vec![
             row("builtin", true, false),
@@ -3516,7 +3588,6 @@ mod tests {
     #[cfg(test)]
     mod acp_e2e {
         use super::*;
-        use crate::engine::persistent::TurnOutcome;
         use std::sync::Arc;
         use tokio::sync::Mutex as TokioMutex;
 
@@ -3610,19 +3681,12 @@ mod tests {
             // Thinking is model-behavior dependent — the agent may skip it on a
             // trivial prompt. Absence is not a failure (the offline mapping
             // tests already cover thought-chunk → ThinkingText); just report
-            // what arrived, and require that thinking, when present, is text
-            // (non-empty), since the mapping never emits ThinkingTokens for ACP.
+            // what arrived.
             let thinking_chunks = events
                 .iter()
                 .filter(|e| matches!(e, NormalizedEvent::ThinkingText { .. }))
                 .count();
             println!("thinking chunks seen: {thinking_chunks}");
-            assert!(
-                !events
-                    .iter()
-                    .any(|e| matches!(e, NormalizedEvent::ThinkingTokens { .. })),
-                "ACP mapping should never emit ThinkingTokens"
-            );
             let usage = events
                 .iter()
                 .filter_map(|e| match e {

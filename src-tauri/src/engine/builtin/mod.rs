@@ -1,9 +1,10 @@
 //! Builtin engine — an in-process agent loop powered by the `pixie-pi` library.
 //!
-//! The other engines (claude, cursor, codebuddy) spawn an external CLI process
-//! and parse its NDJSON. The builtin engine instead runs the agent loop directly
-//! in Rust, driving [`pixie_pi::AgentSession`] and mapping its [`AgentEvent`]s
-//! onto pixie's engine-agnostic [`NormalizedEvent`]s over an mpsc channel.
+//! The other engines are ACP agents (`engine::acp`) that spawn an external CLI
+//! process and speak the Agent Client Protocol over stdio. The builtin engine
+//! instead runs the agent loop directly in Rust, driving [`pixie_pi::AgentSession`]
+//! and mapping its [`AgentEvent`]s onto pixie's engine-agnostic
+//! [`NormalizedEvent`]s over an mpsc channel.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
