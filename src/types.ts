@@ -425,6 +425,12 @@ export interface ResponseThinkingText {
 export interface ResponseError {
   conversation_id: string;
   error: string;
+  /** `"not_installed"` when the backend's own detection says the agent's CLI
+   *  is missing and the turn could not start; `agent` then names it (the
+   *  registry label) so the message can be localized in the frontend. */
+  reason?: "not_installed";
+  agent?: string;
+  install_command?: string;
 }
 
 /** Permission request from the agent (it wants to run a tool and needs user approval). */

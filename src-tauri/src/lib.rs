@@ -1590,13 +1590,13 @@ async fn send_message(
                                 e,
                                 diagnosis
                             );
-                            let _ = app_handle.emit(
-                                "agent-error",
-                                ResponseError {
-                                    conversation_id: conv_id.clone(),
-                                    error: acp_setup_failure_message(&config, e, &diagnosis).await,
-                                },
-                            );
+                            emit_acp_start_error(
+                                &app_handle,
+                                &conv_id,
+                                &config,
+                                format!("Failed to establish ACP session: {e}. {diagnosis}"),
+                            )
+                            .await;
                             return;
                         }
                         if let Err(e) = session.send_message(&message_owned, &images_owned).await {
@@ -1630,13 +1630,13 @@ async fn send_message(
                     }
                     Err(e) => {
                         log::error!("[send_message] ACP spawn failed: {}", e);
-                        let _ = app_handle.emit(
-                            "agent-error",
-                            ResponseError {
-                                conversation_id: conv_id.clone(),
-                                error: format!("Failed to start {engine_id_owned}: {e}"),
-                            },
-                        );
+                        emit_acp_start_error(
+                            &app_handle,
+                            &conv_id,
+                            &config,
+                            format!("Failed to start {engine_id_owned}: {e}"),
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -7096,33 +7096,105 @@ enum AcpHeadlessOutcome {
 ///
 /// `on_events` receives every normalized event live (loop iterations stream
 /// into their conversation; scheduled tasks pass a no-op).
-/// The user-facing message for a failed ACP session setup. When the agent's
-/// own detection says its CLI is missing (an adapter can launch through `npx`
-/// while the `claude` it drives is absent), say so and point at the install
-/// command — the protocol error alone ("ACP session/new failed: …") does not
-/// tell the user what to do. Detection is only consulted on this failure path,
-/// so a working setup is never blocked by a false negative.
-async fn acp_setup_failure_message(
-    config: &engine::acp::AcpAgentConfig,
-    err: &anyhow::Error,
-    diagnosis: &str,
+/// `reason` carried by [`AcpStartError`] when the agent's CLI is missing.
+const NOT_INSTALLED: &str = "not_installed";
+
+/// Why an agent turn could not start, as the `agent-error` payload tells the
+/// frontend. `reason: "not_installed"` with the agent's label and install
+/// command lets the frontend show a localized "X is not installed" message
+/// (the composer shows its install hint) instead of a generic crash message —
+/// the frontend otherwise rewrites every backend error into one of its fixed
+/// texts, so an explanation phrased in English here would never be seen.
+#[derive(Debug, Clone, Serialize)]
+struct AcpStartError {
+    conversation_id: String,
+    /// Full text: the not-installed explanation first, the raw failure (with
+    /// its diagnosis) last.
+    error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install_command: Option<String>,
+}
+
+/// "X is not installed (…). Install it with `…` or from the agent's own docs,
+/// then try again. (`base`)", with the agent's one-click install command.
+/// An adapter can launch through `npx` while the `claude` it drives is absent —
+/// the protocol error alone ("ACP session/new failed: …") does not tell the
+/// user what to do. Pure, so the wording is unit-tested.
+fn not_installed_message(
+    label: &str,
+    reason: &str,
+    install_command: Option<&str>,
+    base: &str,
 ) -> String {
-    let base = format!("Failed to establish ACP session: {err}. {diagnosis}");
-    let status = engine::acp::check_available(config).await;
-    if status.available || status.disabled {
-        return base;
-    }
-    let reason = status.error.unwrap_or_default();
-    let hint = match status.install_command {
+    let hint = match install_command {
         Some(cmd) => {
             format!("Install it with `{cmd}` or from the agent's own docs, then try again.")
         }
         None => "Install it from the agent's own docs, then try again.".to_string(),
     };
-    format!(
-        "{} is not installed ({reason}). {hint} ({base})",
-        config.label
-    )
+    format!("{label} is not installed ({reason}). {hint} ({base})")
+}
+
+/// Detection says the agent's CLI is missing: the reason it reports. `None`
+/// when every required binary resolves (the turn failed for another reason) or
+/// the agent is switched off in Settings (then "not installed" would be wrong).
+/// Only ever consulted on a failure path, so a working setup is never blocked
+/// by a false negative.
+async fn missing_cli_reason(config: &engine::acp::AcpAgentConfig) -> Option<String> {
+    let status = engine::acp::check_available(config).await;
+    if status.available || status.disabled {
+        return None;
+    }
+    Some(status.error.unwrap_or_default())
+}
+
+fn install_command_of(config: &engine::acp::AcpAgentConfig) -> Option<&'static str> {
+    engine::acp::install_command_for(&config.key)
+}
+
+/// `agent-error` for an ACP turn that could not start (the process failed to
+/// spawn, or session setup failed). When the agent's CLI is missing the
+/// payload explains that and is flagged `not_installed`; otherwise it is the
+/// plain `base` failure.
+async fn emit_acp_start_error(
+    app: &AppHandle,
+    conversation_id: &str,
+    config: &engine::acp::AcpAgentConfig,
+    base: String,
+) {
+    let payload = match missing_cli_reason(config).await {
+        Some(reason) => AcpStartError {
+            conversation_id: conversation_id.to_string(),
+            error: not_installed_message(&config.label, &reason, install_command_of(config), &base),
+            reason: Some(NOT_INSTALLED),
+            agent: Some(config.label.clone()),
+            install_command: install_command_of(config).map(str::to_string),
+        },
+        None => AcpStartError {
+            conversation_id: conversation_id.to_string(),
+            error: base,
+            reason: None,
+            agent: None,
+            install_command: None,
+        },
+    };
+    let _ = app.emit("agent-error", payload);
+}
+
+/// The user-facing message for a failed ACP launch in the headless paths
+/// (scheduled tasks, loop iterations), which carry it as a string: the same
+/// explanation [`emit_acp_start_error`] gives the interactive path.
+async fn acp_start_failure_message(config: &engine::acp::AcpAgentConfig, base: &str) -> String {
+    match missing_cli_reason(config).await {
+        Some(reason) => {
+            not_installed_message(&config.label, &reason, install_command_of(config), base)
+        }
+        None => base.to_string(),
+    }
 }
 
 async fn run_acp_headless_turn<F>(
@@ -7199,8 +7271,14 @@ where
                     }
                     if let Err(ref e) = setup_result {
                         let diagnosis = session.stderr_tail();
+                        // Same explanation the interactive path shows: a
+                        // missing CLI reads as "not installed", with the fix.
                         return AcpHeadlessOutcome::Errored(
-                            acp_setup_failure_message(&config, e, &diagnosis).await,
+                            acp_start_failure_message(
+                                &config,
+                                &format!("Failed to establish ACP session: {e}. {diagnosis}"),
+                            )
+                            .await,
                         );
                     }
                     if let Err(e) = session.send_message(prompt, &[]).await {
@@ -7224,9 +7302,13 @@ where
                     sessions.insert(conversation_id.to_string(), session);
                 }
                 Err(e) => {
-                    return AcpHeadlessOutcome::Errored(format!(
-                        "Failed to start {engine_id}: {e}"
-                    ));
+                    return AcpHeadlessOutcome::Errored(
+                        acp_start_failure_message(
+                            &config,
+                            &format!("Failed to start {engine_id}: {e}"),
+                        )
+                        .await,
+                    );
                 }
             }
         } else if let Err(e) = sessions
@@ -9908,6 +9990,58 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_installed_message_names_the_agent_the_reason_and_the_fix() {
+        let msg = not_installed_message(
+            "Gemini CLI",
+            "gemini not found (looked for gemini)",
+            Some("npm install -g @google/gemini-cli"),
+            "Failed to start acp/gemini: spawn failed",
+        );
+        assert!(
+            msg.starts_with(
+                "Gemini CLI is not installed (gemini not found (looked for gemini)). \
+                 Install it with `npm install -g @google/gemini-cli` or from the agent's own docs, \
+                 then try again."
+            ),
+            "{msg}"
+        );
+        // The raw failure is kept last, so the diagnosis is not lost.
+        assert!(
+            msg.ends_with("(Failed to start acp/gemini: spawn failed)"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn not_installed_message_without_a_known_install_command() {
+        let msg = not_installed_message("pi ACP", "pi-acp not found", None, "base");
+        assert!(
+            msg.starts_with(
+                "pi ACP is not installed (pi-acp not found). \
+                 Install it from the agent's own docs, then try again."
+            ),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn acp_start_error_serializes_the_reason_only_when_not_installed() {
+        let plain = AcpStartError {
+            conversation_id: "c1".into(),
+            error: "Failed to start acp/claude: x".into(),
+            reason: None,
+            agent: None,
+            install_command: None,
+        };
+        let json = serde_json::to_value(&plain).unwrap();
+        // Same shape as every other `agent-error` payload: no extra keys.
+        assert_eq!(json["error"], "Failed to start acp/claude: x");
+        assert!(json.get("reason").is_none());
+        assert!(json.get("agent").is_none());
+        assert!(json.get("install_command").is_none());
+    }
 
     #[test]
     fn migrate_moves_env_vars_into_matching_registry_agents() {

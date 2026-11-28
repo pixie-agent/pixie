@@ -550,6 +550,17 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   const [engineProbeFailures, setEngineProbeFailures] = useState<EngineProbeFailures>(
     () => getConfig().engineProbeFailures,
   );
+
+  /** Engine ids that are usable right now (installed + ready). Engine/model
+   *  selectors filter to this so a not-ready engine can't be picked. */
+  const readyEngineIds = useMemo(
+    () =>
+      (engineStatuses ?? [])
+        .filter((s) => s.available && (s.auth_state === "ready" || knownReadyEngines.includes(s.id)))
+        .map((s) => s.id as AgentEngineId),
+    [engineStatuses, knownReadyEngines],
+  );
+
   const [defaultEngine, setDefaultEngine] = useState<AgentEngineId>(
     () => getConfig().defaultEngine,
   );
@@ -1119,6 +1130,12 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         // friendly message regardless of how the backend phrases the failure.
         const friendly = (raw: string): string => {
           const s = raw.toLowerCase();
+          // The backend's detection says the agent's CLI is missing: say so,
+          // in the UI language, instead of a generic crash message (the
+          // composer shows its install hint for this conversation).
+          if (err.reason === "not_installed" && err.agent) {
+            return i18n.t("chat.errors.agentNotInstalled", { name: err.agent }) || raw;
+          }
           // Startup failure: the CLI process exited before producing any
           // output (bad flags, session-id collision, version mismatch...).
           if (s.includes("failed to start") || s.includes("agent failed to start"))
@@ -1642,10 +1659,13 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         wsId = resolveTargetWorkspace();
         if (!wsId) return;
         convId = generateId();
+        // Same rule as the sidebar's "new" button: the preferred engine when it
+        // is usable right now, else the first ready one, so a first message
+        // never opens on an agent whose CLI is gone.
         const conv: Conversation = {
           id: convId, title: generateTitle(content), messages: [],
           createdAt: Date.now(), updatedAt: Date.now(),
-          engine: defaultEngine,
+          engine: readyEngineIds.includes(defaultEngine) ? defaultEngine : (readyEngineIds[0] ?? defaultEngine),
         };
         // Sync index immediately so `activeConversation` resolves on the next render.
         convIndexRef.current.set(convId, wsId);
@@ -1775,7 +1795,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         clearQueue(convId!);
       }
     },
-    [activeId, resolveTargetWorkspace, defaultEngine, clearQueue],
+    [activeId, resolveTargetWorkspace, clearQueue, defaultEngine, readyEngineIds],
   );
 
   /** Retry after a failed turn: drops the failed assistant reply and the user
@@ -2178,16 +2198,6 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
    *  an installed-but-not-logged-in user is kept on the setup screen. */
   const anyEngineReady = (engineStatuses ?? []).some(
     (s) => s.available && (s.auth_state === "ready" || knownReadyEngines.includes(s.id)),
-  );
-
-  /** Engine ids that are usable right now (installed + ready). Engine/model
-   *  selectors filter to this so a not-ready engine can't be picked. */
-  const readyEngineIds = useMemo(
-    () =>
-      (engineStatuses ?? [])
-        .filter((s) => s.available && (s.auth_state === "ready" || knownReadyEngines.includes(s.id)))
-        .map((s) => s.id as AgentEngineId),
-    [engineStatuses, knownReadyEngines],
   );
 
   return {
