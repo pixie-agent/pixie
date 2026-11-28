@@ -960,13 +960,6 @@ body.companion-body {
   font-weight: 500;
 }
 
-.thinking-card-tokens {
-  flex-shrink: 0;
-  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-  font-size: 0.9em;
-  opacity: 0.8;
-}
-
 .thinking-card-body {
   margin: 0;
   padding: 8px 10px;

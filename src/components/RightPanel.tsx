@@ -27,8 +27,9 @@ interface RightPanelProps {
   previewTarget: PreviewTarget | null;
   applicationMode?: boolean;
   defaultEngine?: AgentEngineId;
-  /** Engines that are installed + ready; limits the application run picker. */
-  readyEngineIds?: AgentEngineId[];
+  /** Engine ids selectable right now (installed + builtin); limits the
+   *  application run picker. */
+  installedEngineIds?: AgentEngineId[];
   engineModelConfigs?: EngineModelConfigs;
   onApplicationInstalled?: (id: string) => void;
   /** Reports the studio app the system floating chat should attach to (null
@@ -400,7 +401,7 @@ function PanelTabIcon({ tab }: { tab: Tab }) {
   );
 }
 
-function RightPanelImpl({ workspacePath, previewTarget, applicationMode = false, defaultEngine, readyEngineIds, engineModelConfigs, onApplicationInstalled, onAppChatTargetChange }: RightPanelProps) {
+function RightPanelImpl({ workspacePath, previewTarget, applicationMode = false, defaultEngine, installedEngineIds, engineModelConfigs, onApplicationInstalled, onAppChatTargetChange }: RightPanelProps) {
   const { t } = useTranslation();
   const [tab, setTab] = useState<Tab>("files");
   const [contentTab, setContentTab] = useState<Tab>("files");
@@ -610,10 +611,11 @@ function RightPanelImpl({ workspacePath, previewTarget, applicationMode = false,
       if (!applicationMode || !isApplicationRunMessage(event.data)) return;
       if (event.source !== appPreviewFrameRef.current?.contentWindow) return;
       const { requestId, actionId, inputs } = event.data;
-      // Resolve engine at run time: picked (if still ready) → default (if
-      // ready) → builtin. Falling back to an unready engine would just fail
-      // at spawn time; builtin always works (it needs ANTHROPIC_API_KEY).
-      const ready = readyEngineIds ?? [];
+      // Resolve engine at run time: picked (if still installed) → default
+      // (if installed) → first installed agent → builtin. Readiness is not a
+      // gate; an agent that is not logged in fails at run time with that
+      // explanation, which beats silently running another agent.
+      const ready = installedEngineIds ?? [];
       const picked = appRunEngineRef.current;
       const engine =
         picked && ready.includes(picked)
@@ -643,7 +645,7 @@ function RightPanelImpl({ workspacePath, previewTarget, applicationMode = false,
     };
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, [applicationMode, defaultEngine, readyEngineIds, workspacePath]);
+  }, [applicationMode, defaultEngine, installedEngineIds, workspacePath]);
 
   const handleTerminalExit = useCallback(
     (ws: string, id: string) => {
@@ -1383,17 +1385,17 @@ function RightPanelImpl({ workspacePath, previewTarget, applicationMode = false,
               <span className="min-w-0 flex-1 truncate text-[11px] text-[var(--text-secondary)]" title={appValidationError ?? undefined}>
                 {appValidation === "ready" ? t("rightPanel.applicationReady") : appValidation === "invalid" ? t("rightPanel.applicationInvalid") : t("rightPanel.applicationChecking")}
               </span>
-              {readyEngineIds && readyEngineIds.length > 0 && engineModelConfigs && defaultEngine && (
+              {installedEngineIds && installedEngineIds.length > 0 && engineModelConfigs && defaultEngine && (
                 <Suspense fallback={null}>
                   <EngineModelPicker
-                    readyEngineIds={readyEngineIds}
+                    installedEngineIds={installedEngineIds}
                     engineModelConfigs={engineModelConfigs}
                     engine={
-                      appRunEngine && readyEngineIds.includes(appRunEngine)
+                      appRunEngine && installedEngineIds.includes(appRunEngine)
                         ? appRunEngine
-                        : readyEngineIds.includes(defaultEngine)
+                        : installedEngineIds.includes(defaultEngine)
                           ? defaultEngine
-                          : readyEngineIds[0]
+                          : installedEngineIds[0]
                     }
                     onEngineChange={setAppRunEngine}
                     model={appRunModel}

@@ -31,9 +31,10 @@ See the [README](README.md#project-structure) for the full map. In short:
 
 - `src/` — React frontend. Components in `src/components/`, state in `src/hooks/`,
   shared types in `src/types.ts`.
-- `src-tauri/src/` — Rust backend. `claude.rs` owns CLI process + stream parsing,
-  `pty.rs` owns terminals, `lib.rs` wires up Tauri commands, the scheduler, and the
-  system tray.
+- `src-tauri/src/` — Rust backend. `engine/acp.rs` owns the ACP agent registry and
+  the JSON-RPC sessions every CLI agent runs through, `engine/builtin/` the
+  in-process engine, `pty.rs` owns terminals, `lib.rs` wires up Tauri commands,
+  the scheduler, and the system tray.
 
 ## Code style
 

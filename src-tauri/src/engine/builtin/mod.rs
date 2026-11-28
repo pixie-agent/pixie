@@ -1,9 +1,10 @@
 //! Builtin engine — an in-process agent loop powered by the `pixie-pi` library.
 //!
-//! The other engines (claude, cursor, codebuddy) spawn an external CLI process
-//! and parse its NDJSON. The builtin engine instead runs the agent loop directly
-//! in Rust, driving [`pixie_pi::AgentSession`] and mapping its [`AgentEvent`]s
-//! onto pixie's engine-agnostic [`NormalizedEvent`]s over an mpsc channel.
+//! The other engines are ACP agents (`engine::acp`) that spawn an external CLI
+//! process and speak the Agent Client Protocol over stdio. The builtin engine
+//! instead runs the agent loop directly in Rust, driving [`pixie_pi::AgentSession`]
+//! and mapping its [`AgentEvent`]s onto pixie's engine-agnostic
+//! [`NormalizedEvent`]s over an mpsc channel.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -215,7 +216,13 @@ pub fn init_builtin_sessions() -> BuiltinSessionMap {
 // Engine check / probe / models
 // ---------------------------------------------------------------------------
 
-/// "Available" means an API key is configured — there is no external binary.
+/// Why the engine is unavailable when no API key is set. Shown in status
+/// tooltips and as the turn error, so it names the engine the way the UI does.
+pub const NO_API_KEY_ERROR: &str =
+    "No Anthropic API key configured for Pixie — set ANTHROPIC_API_KEY in Settings";
+
+/// "Available" means an API key is configured — there is no external binary
+///  to install, so an unavailable Pixie is "not configured", never "missing".
 pub async fn check_available() -> EngineStatus {
     let api_key = get_api_key();
     let available = !api_key.is_empty();
@@ -228,7 +235,7 @@ pub async fn check_available() -> EngineStatus {
         if available {
             None
         } else {
-            Some("No ANTHROPIC_API_KEY configured".to_string())
+            Some(NO_API_KEY_ERROR.to_string())
         },
     )
 }
@@ -243,8 +250,10 @@ pub async fn list_models() -> Vec<(String, String)> {
     )]
 }
 
+/// User-facing name of the in-process engine. The engine id stays `builtin`
+///  (persisted data, config keys); only this display name is "Pixie".
 pub fn engine_display_name() -> &'static str {
-    "Builtin"
+    "Pixie"
 }
 
 // ---------------------------------------------------------------------------
@@ -463,5 +472,12 @@ mod tests {
     #[test]
     fn default_model_is_a_real_model_id_not_ui_placeholder() {
         assert_ne!(DEFAULT_MODEL, "builtin");
+    }
+
+    #[test]
+    fn not_configured_error_names_the_engine_and_the_setting() {
+        assert!(NO_API_KEY_ERROR.contains(engine_display_name()));
+        assert!(NO_API_KEY_ERROR.contains("ANTHROPIC_API_KEY"));
+        assert!(NO_API_KEY_ERROR.contains("Settings"));
     }
 }

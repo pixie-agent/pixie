@@ -1,44 +1,28 @@
 pub mod acp;
 pub mod builtin;
-pub mod claude;
-pub mod codebuddy;
-pub mod codex;
-pub mod cursor;
-pub mod persistent;
 pub(crate) mod shared;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::Child;
 use tokio::sync::Mutex;
 
-pub use shared::{
-    set_engine_model_config, set_model_config_overrides, truncate_text, MAX_TOOL_RESULT_CHARS,
-};
+pub use shared::{set_engine_model_config, truncate_text, MAX_TOOL_RESULT_CHARS};
 
-/// Registered agent engine identifiers.
+/// Engines compiled into the app.
 ///
-/// `acp/*` ids are NOT listed here — they come from the ACP agent registry
-/// (`engine/acp.rs`), which is data-driven (config.json `acp_agents`), and are
-/// validated dynamically by `normalize_engine_id`.
-///
-/// To add a new native engine:
-/// 1. Add its id here and in `engine_display_name`.
-/// 2. Create `engine/<name>.rs` with `check_available`, `spawn_*`, `parse_line`.
-/// 3. Wire dispatch in `check_engine`, `spawn_single`, `spawn_continue`, `parse_line`.
-pub const ENGINE_IDS: &[&str] = &["claude", "cursor", "codebuddy", "builtin", "codex"];
+/// Every agent CLI runs through the ACP registry (`engine/acp.rs`) — those ids
+/// are `acp/<key>`, data-driven, and validated by `normalize_engine_id` — so
+/// the only id listed here is the in-process `builtin` engine.
+pub const ENGINE_IDS: &[&str] = &["builtin"];
 
-/// The native engine ids that now execute through the ACP path, mapped to
-/// their registry launch-config key ("全用 ACP" unification). `builtin` is
-/// in-process and stays native; ids absent here keep their legacy dispatch.
-/// Callers treat `Some(key)` as: rewrite the exec engine id to
-/// `acp/<key>` before dispatching, while conversation bindings keep the
-/// original native id for display/history compatibility.
-pub fn native_engine_acp_key(id: &str) -> Option<&'static str> {
+/// The registry key of the ACP agent that replaced a legacy native engine id
+/// (`claude` → `acp/claude`, …). The native engines themselves are gone; this
+/// exists so ids persisted before the switch — a conversation's `engine`
+/// field, a scheduled or loop task, `config.json` — still resolve to the agent
+/// that now runs them.
+pub fn legacy_engine_acp_key(id: &str) -> Option<&'static str> {
     match id {
         "claude" => Some("claude"),
         "codex" => Some("codex"),
@@ -48,37 +32,28 @@ pub fn native_engine_acp_key(id: &str) -> Option<&'static str> {
     }
 }
 
-/// Resolve an engine id to its EXECUTION id: native aliases whose registry
-/// launch config exists are rewritten to `acp/<key>`; everything else
-/// passes through unchanged. Returns the resolved static id or an error.
-pub fn resolve_exec_engine_id(id: &str) -> Result<&'static str> {
-    let normalized = normalize_engine_id(id)?;
-    if let Some(key) = native_engine_acp_key(normalized) {
+/// Resolve an engine id to the one the backend executes: `builtin`, an
+/// `acp/<key>` registry id, or a legacy native id mapped onto its ACP agent
+/// (only when that agent is in the registry — `load_registry` always re-adds
+/// the built-in ones). Unknown ids fail fast at the IPC boundary.
+pub fn normalize_engine_id(id: &str) -> Result<&'static str> {
+    if let Some(key) = legacy_engine_acp_key(id) {
         if acp::agent_by_key(key).is_some() {
-            // SAFETY: same interning contract as normalize_engine_id's
-            // registry branch — the string lives for the process lifetime.
+            // SAFETY: registry keys are interned for the process lifetime
+            // (same contract as the `acp/*` branch below).
             return Ok(Box::leak(acp::acp_engine_id(key).into_boxed_str()));
         }
-        // No registry entry (e.g. user deleted it): fall through to the
-        // legacy native engine rather than failing the turn.
+        anyhow::bail!("engine {id} has no ACP agent in the registry");
     }
-    Ok(normalized)
-}
-
-pub fn normalize_engine_id(id: &str) -> Result<&'static str> {
     match id {
-        "claude" => Ok("claude"),
-        "cursor" => Ok("cursor"),
-        "codebuddy" => Ok("codebuddy"),
         "builtin" => Ok("builtin"),
-        "codex" => Ok("codex"),
         other if acp::is_acp_engine_id(other) => {
             // Validate the registry key so typos fail fast at the IPC boundary.
             let key = acp::acp_key_of(other).context("invalid ACP engine id")?;
             if acp::agent_by_key(key).is_some() {
-                // SAFETY: ids leaking from &'static ENGINE_IDS or interned by
-                // the registry are static; registry entries live for the
-                // process lifetime (leaked on first use per key).
+                // SAFETY: ids interned by the registry are static; registry
+                // entries live for the process lifetime (leaked on first use
+                // per key).
                 Ok(Box::leak(other.to_string().into_boxed_str()))
             } else {
                 anyhow::bail!("unknown ACP agent: {other}")
@@ -90,11 +65,7 @@ pub fn normalize_engine_id(id: &str) -> Result<&'static str> {
 
 pub fn engine_display_name(id: &str) -> String {
     match id {
-        "claude" => "Claude Code".to_string(),
-        "cursor" => "Cursor Agent".to_string(),
-        "codebuddy" => "CodeBuddy".to_string(),
         "builtin" => builtin::engine_display_name().to_string(),
-        "codex" => "OpenAI Codex".to_string(),
         other if acp::is_acp_engine_id(other) => acp::display_name_for(other),
         _ => "Unknown".to_string(),
     }
@@ -102,9 +73,9 @@ pub fn engine_display_name(id: &str) -> String {
 
 /// How far an engine has been verified, beyond the cheap binary check.
 ///
-/// `check_available` only confirms the binary exists and runs `--version`; it
-/// leaves `auth_state` at `Unknown`. A real readiness probe (`probe_engine`)
-/// sends a tiny "ping" turn and classifies the outcome:
+/// `check_available` only confirms the agent's CLI is installed; it leaves
+/// `auth_state` at `Unknown`. A real readiness probe (`probe_engine`) sends a
+/// tiny "ping" turn and classifies the outcome:
 /// - `Ready` — the ping returned a result; the engine is logged in and usable.
 /// - `NotAuthenticated` — the ping failed with an auth-shaped error (heuristic
 ///   string match; not exact — see `classify_probe_error`).
@@ -115,7 +86,9 @@ pub fn engine_display_name(id: &str) -> String {
 ///   supported-region network/proxy.
 /// - `Error` — the ping failed for some other reason (the raw text is in
 ///   `EngineStatus::probe_error`).
-/// - `NoResponse` — the probe produced no terminal event before the timeout.
+/// - `NoResponse` — reserved for a probe that produced no terminal event
+///   before its timeout (the ACP probe reports a timed-out handshake as
+///   `Error` instead).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthState {
@@ -127,12 +100,6 @@ pub enum AuthState {
     Error,
     NoResponse,
 }
-
-/// Wall-clock budget for a readiness probe before we give up as `NoResponse`.
-/// Generous on purpose: the first call right after a fresh login (token
-/// refresh + model/telemetry fetch) can be slow, and we'd rather wait than
-/// wrongly report "not ready".
-pub const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineStatus {
@@ -148,10 +115,31 @@ pub struct EngineStatus {
     /// Raw engine message accompanying a non-`Ready` probe outcome.
     #[serde(default)]
     pub probe_error: Option<String>,
-    /// Verbatim probe transcript (stdout + stderr) for the raw-output viewer.
-    /// `None` if no child probe ran (binary missing / never probed).
+    /// Verbatim probe transcript for the raw-output viewer.
+    /// `None` if no probe ran (binary missing / never probed).
     #[serde(default)]
     pub probe_raw_output: Option<String>,
+    /// One-click install command for the engine's CLI, when Pixie has a
+    /// convention for it (npm global / vendor installer). Absent for agents
+    /// the user installs from their own docs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_command: Option<String>,
+    /// Command the user authenticates with after install (`engine_login`
+    /// runs it detached where it can).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_command: Option<String>,
+    /// Claude Code — the recommended agent: badged in Settings and the one
+    /// the "nothing installed yet" reminder points to (not a list position).
+    #[serde(default)]
+    pub recommended: bool,
+    /// The owner switched this agent off in Settings. Distinct from "not
+    /// installed": never triggers an install reminder.
+    #[serde(default)]
+    pub disabled: bool,
+    /// Where the registry entry came from (`builtin` / `catalog` / `custom`),
+    /// for the Settings rows. Absent for the in-process `builtin` engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl EngineStatus {
@@ -176,6 +164,11 @@ impl EngineStatus {
             auth_state: AuthState::Unknown,
             probe_error: None,
             probe_raw_output: None,
+            install_command: None,
+            login_command: None,
+            recommended: false,
+            disabled: false,
+            source: None,
         }
     }
 }
@@ -233,19 +226,12 @@ pub enum NormalizedEvent {
     ThinkingText {
         content: String,
     },
-    ThinkingTokens {
-        tokens: u64,
-    },
     Tool(ToolEvent),
     Usage(UsageInfo),
-    /// Emitted when the CLI assigns its own session id (e.g. Cursor init).
+    /// Emitted when an engine assigns its own session id (the builtin engine
+    /// hands out its conversation id this way).
     SessionEstablished {
         session_id: String,
-    },
-    /// The CLI compacted the conversation (stream-json `system`/`compact_boundary`).
-    CompactBoundary {
-        trigger: String,
-        pre_tokens: u64,
     },
     /// ACP ID-addressed compaction lifecycle (`compaction_update`): status
     /// transitions and the post-compaction summary the model retained.
@@ -340,13 +326,6 @@ impl NormalizedEvent {
         }
     }
 
-    pub fn thinking_tokens(&self) -> Option<u64> {
-        match self {
-            NormalizedEvent::ThinkingTokens { tokens } => Some(*tokens),
-            _ => None,
-        }
-    }
-
     pub fn usage(&self) -> Option<&UsageInfo> {
         match self {
             NormalizedEvent::Usage(u) => Some(u),
@@ -371,51 +350,23 @@ impl NormalizedEvent {
     }
 }
 
-pub fn parse_line(engine_id: &str, line: &str) -> Vec<NormalizedEvent> {
-    match engine_id {
-        "claude" => claude::parse_line(line),
-        "codebuddy" => codebuddy::parse_line(line),
-        "cursor" => cursor::parse_line(line),
-        "codex" => codex::parse_line(line),
-        // Builtin engine doesn't use NDJSON — it emits events directly via channel
-        "builtin" => vec![],
-        _ => vec![],
-    }
-}
-
 pub async fn check_engine(id: &str) -> EngineStatus {
-    // Native alias ids report the ACP launch config they now execute
-    // through, so the status grid reflects what a turn will actually run.
-    if let Some(key) = native_engine_acp_key(id) {
-        if let Some(config) = acp::agent_by_key(key) {
-            let mut status = acp::check_available(&config).await;
-            status.id = id.to_string();
-            status.display_name = engine_display_name(id);
-            return status;
-        }
-        // Registry entry missing (user-edited config): fall through to the
-        // native engine's own status.
+    if acp::is_acp_engine_id(id) {
+        let key = acp::acp_key_of(id).unwrap_or("");
+        return match acp::agent_by_key(key) {
+            Some(config) => acp::check_available(&config).await,
+            None => EngineStatus::basic(
+                id,
+                &engine_display_name(id),
+                false,
+                None,
+                None,
+                Some(format!("unknown ACP agent: {id}")),
+            ),
+        };
     }
     match id {
-        "claude" => claude::check_available().await,
-        "codebuddy" => codebuddy::check_available().await,
-        "cursor" => cursor::check_available().await,
         "builtin" => builtin::check_available().await,
-        "codex" => codex::check_available().await,
-        other if acp::is_acp_engine_id(other) => {
-            let key = acp::acp_key_of(other).unwrap_or("");
-            match acp::agent_by_key(key) {
-                Some(config) => acp::check_available(&config).await,
-                None => EngineStatus::basic(
-                    id,
-                    &engine_display_name(id),
-                    false,
-                    None,
-                    None,
-                    Some(format!("unknown ACP agent: {other}")),
-                ),
-            }
-        }
         _ => EngineStatus::basic(
             id,
             &engine_display_name(id),
@@ -427,18 +378,18 @@ pub async fn check_engine(id: &str) -> EngineStatus {
     }
 }
 
+/// The engine grid: the in-process builtin engine, then every enabled or
+/// disabled registry agent (Settings lists disabled ones so the owner can
+/// re-enable them), in registry order — the owner's own agents first, the
+/// bundled entries last (see `acp::registry_agents`). The grid's order is
+/// what Settings renders; it is decided without regard to probe results so
+/// it never shifts under the user while probes settle.
 pub async fn check_all_engines() -> Vec<EngineStatus> {
-    // Native engines first, then every registry ACP agent. Registry keys that
-    // alias a native engine are skipped: the native row already reports the
-    // ACP-backed status those aliases execute through.
-    let mut out = Vec::with_capacity(ENGINE_IDS.len());
+    let mut out = Vec::with_capacity(ENGINE_IDS.len() + 4);
     for id in ENGINE_IDS {
         out.push(check_engine(id).await);
     }
     for agent in acp::registry_agents() {
-        if native_engine_acp_key(&agent.key).is_some() {
-            continue;
-        }
         out.push(check_engine(&acp::acp_engine_id(&agent.key)).await);
     }
     out
@@ -447,7 +398,7 @@ pub async fn check_all_engines() -> Vec<EngineStatus> {
 // ---------------------------------------------------------------------------
 // Readiness / auth probe
 //
-// Beyond the cheap binary check, we verify an engine actually works by sending
+// Beyond the cheap binary check, we verify an agent actually works by sending
 // a one-shot "ping" turn and classifying the result. This is the only reliable,
 // engine-agnostic way to tell "logged in" from "not logged in": the credential
 // stores differ per engine (Claude hides them in the macOS Keychain and may not
@@ -479,28 +430,12 @@ impl ProbeOutcome {
     /// captured stderr) into `NotAuthenticated` / `RegionBlocked` / `Error`,
     /// keeping a summarized text (HTML noise collapsed — see
     /// `summarize_probe_error`).
-    fn from_message(msg: &str) -> Self {
+    pub(crate) fn from_message(msg: &str) -> Self {
         let cleaned = shared::strip_ansi_and_controls(msg);
         let trimmed = cleaned.trim();
         Self {
             state: classify_probe_error(trimmed),
             error: Some(summarize_probe_error(trimmed)),
-            raw_output: None,
-        }
-    }
-
-    fn error(msg: impl Into<String>) -> Self {
-        Self {
-            state: AuthState::Error,
-            error: Some(msg.into()),
-            raw_output: None,
-        }
-    }
-
-    fn no_response() -> Self {
-        Self {
-            state: AuthState::NoResponse,
-            error: Some("engine produced no response within the timeout".to_string()),
             raw_output: None,
         }
     }
@@ -517,7 +452,7 @@ impl ProbeOutcome {
 /// Region-block errors (403 + Cloudflare HTML, or OpenAI's explicit
 /// `unsupported_country_region_territory`) are checked FIRST and separately:
 /// they also contain "403"/"forbidden", but the fix is a proxy, not a re-login.
-fn classify_probe_error(message: &str) -> AuthState {
+pub(crate) fn classify_probe_error(message: &str) -> AuthState {
     let lower = message.to_lowercase();
 
     // Geo/network rejection — checked before the auth list so a 403 block page
@@ -627,179 +562,16 @@ pub fn summarize_probe_error(message: &str) -> String {
     }
 }
 
-/// Read a probe child's stream until a terminal event (`Final`/`Error`) is seen,
-/// the process exits, or the timeout elapses — then classify the outcome.
-///
-/// stderr is captured concurrently because auth failures often exit non-zero
-/// with the error on stderr *before* emitting any stream-json.
-pub async fn run_probe(engine_id: &str, mut child: Child) -> ProbeOutcome {
-    let start = Instant::now();
-    log::info!("[probe] {engine_id}: starting (pid {:?})", child.id());
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let stdout = match stdout {
-        Some(s) => s,
-        None => {
-            log::warn!("[probe] {engine_id}: no stdout on child");
-            return ProbeOutcome::error("probe produced no stdout");
-        }
-    };
-
-    let stderr_task = tokio::spawn(async move {
-        let Some(stderr) = stderr else {
-            return String::new();
-        };
-        let mut reader = BufReader::new(stderr);
-        let mut buf = String::new();
-        let _ = reader.read_to_string(&mut buf).await;
-        buf
-    });
-
-    let reader = BufReader::new(stdout);
-    let mut lines = reader.lines();
-
-    // Raw transcript of everything the engine printed on stdout (kept verbatim
-    // for the "view raw output" UI; the classified/summarized error is separate).
-    let mut raw_stdout = String::new();
-
-    // Scan stdout for the first terminal event. Bounded by PROBE_TIMEOUT.
-    let scanned = tokio::time::timeout(PROBE_TIMEOUT, async {
-        while let Some(line) = lines.next_line().await? {
-            raw_stdout.push_str(&line);
-            raw_stdout.push('\n');
-            if shared::is_ignorable_stream_line(&line) {
-                continue;
-            }
-            for evt in parse_line(engine_id, &line) {
-                match evt {
-                    NormalizedEvent::Final { .. } => return Ok(Some(ProbeOutcome::ready())),
-                    NormalizedEvent::Error { message } => {
-                        return Ok(Some(ProbeOutcome::from_message(&message)));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Ok::<_, std::io::Error>(None) // EOF with no terminal event
-    })
-    .await;
-
-    // Reap the child regardless of outcome (we may have broken out early).
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-
-    let stderr_buf = match tokio::time::timeout(Duration::from_millis(500), stderr_task).await {
-        Ok(Ok(s)) => s,
-        _ => String::new(),
-    };
-
-    let mut outcome = match scanned {
-        // A terminal event was seen on stdout.
-        Ok(Ok(Some(outcome))) => outcome,
-        // EOF with no terminal event: fall back to captured stderr (auth exits).
-        Ok(Ok(None)) => {
-            let msg = stderr_buf.trim();
-            if !msg.is_empty() {
-                ProbeOutcome::from_message(msg)
-            } else {
-                ProbeOutcome::error("engine produced no response")
-            }
-        }
-        // stdout read error: fall back to stderr if we have it.
-        Ok(Err(_io)) => {
-            let msg = stderr_buf.trim();
-            if !msg.is_empty() {
-                ProbeOutcome::from_message(msg)
-            } else {
-                ProbeOutcome::error("failed to read engine output")
-            }
-        }
-        // Timed out before any terminal event.
-        Err(_elapsed) => ProbeOutcome::no_response(),
-    };
-
-    // Attach the raw transcript (stdout + captured stderr) so the UI can show
-    // exactly what the engine printed. Bounded so a pathological engine can't
-    // push megabytes through IPC; the head of the output carries the error.
-    const MAX_RAW_OUTPUT_CHARS: usize = 24_000;
-    let mut raw = raw_stdout;
-    if !stderr_buf.trim().is_empty() {
-        raw.push_str("\n--- stderr ---\n");
-        raw.push_str(&stderr_buf);
-    }
-    if raw.len() > MAX_RAW_OUTPUT_CHARS {
-        raw.truncate(MAX_RAW_OUTPUT_CHARS);
-        raw.push_str("\n--- truncated ---\n");
-    }
-    if !raw.trim().is_empty() {
-        outcome.raw_output = Some(raw);
-    }
-
-    log::info!(
-        "[probe] {engine_id}: {:?} after {}ms (stderr {} bytes, error: {:?})",
-        outcome.state,
-        start.elapsed().as_millis(),
-        stderr_buf.len(),
-        outcome.error
-    );
-    outcome
-}
-
-/// Default probe args per engine — the single source of truth shared by each
-/// engine's `spawn_probe()`, so per-engine copies can't drift apart. Model
-/// flags are appended at spawn time and deliberately NOT included here.
-pub fn default_probe_args(id: &str) -> Result<Vec<&'static str>> {
-    Ok(match id {
-        "claude" => vec![
-            "--print",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--permission-mode",
-            "bypassPermissions",
-        ],
-        "codebuddy" => vec![
-            "--print",
-            "--output-format",
-            "stream-json",
-            "--include-partial-messages",
-            "--permission-mode",
-            "bypassPermissions",
-        ],
-        "cursor" => vec![
-            "-p",
-            "--force",
-            "--output-format",
-            "stream-json",
-            "--stream-partial-output",
-        ],
-        "codex" => vec![
-            "exec",
-            "--json",
-            "--ephemeral",
-            "--dangerously-bypass-approvals-and-sandbox",
-        ],
-        other => anyhow::bail!("no default probe command for engine: {other}"),
-    })
-}
-
-/// Probe a single engine's readiness: cheap-check first, and only if the binary
-/// is present, send a real "ping" turn and classify the response.
+/// Probe a single engine's readiness: cheap-check first, and only if it is
+/// available, send a real "ping" turn and classify the response.
 pub async fn probe_engine(id: &str) -> EngineStatus {
     let mut status = check_engine(id).await;
     if !status.available {
-        // Binary missing — nothing to probe; auth_state stays Unknown.
+        // CLI missing — nothing to probe; auth_state stays Unknown.
         return status;
     }
-    // ACP agents probe through a real initialize/session/prompt handshake.
-    // Native alias ids execute through ACP now, so they probe the same way;
-    // if their registry entry is missing, fall through to the native probe.
-    let acp_key = if acp::is_acp_engine_id(id) {
-        acp::acp_key_of(id)
-    } else {
-        native_engine_acp_key(id).filter(|k| acp::agent_by_key(k).is_some())
-    };
-    if let Some(key) = acp_key {
+    if acp::is_acp_engine_id(id) {
+        let key = acp::acp_key_of(id).unwrap_or("");
         let outcome = match acp::agent_by_key(key) {
             Some(config) => {
                 let cwd = std::env::var("HOME").ok();
@@ -816,62 +588,25 @@ pub async fn probe_engine(id: &str) -> EngineStatus {
         status.probe_raw_output = outcome.raw_output;
         return status;
     }
-    let child = match id {
-        "claude" => claude::spawn_probe().await,
-        "codebuddy" => codebuddy::spawn_probe().await,
-        "cursor" => cursor::spawn_probe().await,
-        "codex" => codex::spawn_probe().await,
-        // Builtin engine probe is handled differently (no child process)
-        "builtin" => return builtin_probe(id).await,
-        other => Err(anyhow::anyhow!("unknown engine: {other}")),
-    };
-    let outcome = match child {
-        Ok(c) => run_probe(id, c).await,
-        Err(e) => ProbeOutcome {
-            state: AuthState::Error,
-            error: Some(format!("failed to start probe: {e}")),
-            raw_output: None,
-        },
-    };
-    status.auth_state = outcome.state;
-    status.probe_error = outcome.error;
-    status.probe_raw_output = outcome.raw_output;
-    status
-}
-
-/// Probe the builtin engine by making a minimal API call to Anthropic.
-async fn builtin_probe(id: &str) -> EngineStatus {
-    let mut status = check_engine(id).await;
-    if !status.available {
-        return status;
+    if id == "builtin" {
+        // For the builtin engine, "available" means the API key is set.
+        status.auth_state = AuthState::Ready;
     }
-    // For the builtin engine, "available" means the API key is set.
-    // A real probe would make a tiny API call, but for now we just
-    // mark it as Ready since we already checked the API key exists.
-    status.auth_state = AuthState::Ready;
     status
 }
 
-/// Spawn the one-click login flow for an engine (opens a browser). Fire-and-
-/// forget — the caller re-probes after the user completes login in the browser.
+/// Spawn the agent's one-click login (opens a browser). Fire-and-forget —
+/// the caller re-probes after the user completes login in the browser.
+/// ACP agents log in through the native CLI their adapter drives
+/// (`acp::spawn_login`); agents Pixie cannot drive are instructed instead.
 pub async fn login(id: &str) -> Result<()> {
-    match id {
-        "claude" => claude::spawn_login().await,
-        "codebuddy" => codebuddy::spawn_login().await,
-        "cursor" => cursor::spawn_login().await,
-        "codex" => codex::spawn_login().await,
-        // ACP agents log in interactively (the probe surfaces `auth_required`
-        // and the agent's own TUI login runs in a user terminal). Pixie has no
-        // ACP terminal-auth client capability, so instruct rather than spawn.
-        other if acp::is_acp_engine_id(other) => anyhow::bail!(
-            "{} authenticates in its own CLI — run `{}` interactively in a terminal, then re-probe.",
-            engine_display_name(other),
-            acp::acp_key_of(other)
-                .and_then(acp::agent_by_key)
-                .map(|a| a.command)
-                .unwrap_or_default(),
-        ),
-        other => anyhow::bail!("unknown engine: {other}"),
+    match normalize_engine_id(id)? {
+        "builtin" => {
+            anyhow::bail!(
+                "Pixie (the built-in engine) needs no login — set ANTHROPIC_API_KEY in Settings"
+            )
+        }
+        other => acp::spawn_login(other).await,
     }
 }
 
@@ -879,21 +614,27 @@ pub async fn login(id: &str) -> Result<()> {
 // One-click install
 // ---------------------------------------------------------------------------
 
-/// The shell command that installs an engine CLI globally. Run via `sh -c` so
-/// the cursor pipe (`curl ... | bash`) works. These mirror the commands shown
-/// in the setup UI.
+/// The shell command that installs an agent's CLI globally. Run via `sh -c` so
+/// the cursor pipe (`curl ... | bash`) works. `acp::install_command_for` is
+/// the single source; agents with no known install method are a hard "no" so
+/// the UI never offers a button that cannot work.
+///
+/// Accepts `acp/<key>` ids and the legacy native ids (`claude`, …), like
+/// [`login`] does — a stored task or old conversation naming `claude` installs
+/// the same CLI as `acp/claude`.
 pub fn install_command(id: &str) -> Result<&'static str> {
-    Ok(match id {
-        "claude" => "npm install -g @anthropic-ai/claude-code",
-        "codebuddy" => "npm install -g @tencent-ai/codebuddy-code",
-        "cursor" => "curl https://cursor.com/install -fsS | bash",
-        "codex" => "npm install -g @openai/codex",
+    let key = match id {
         // Builtin engine is built-in, no install needed
-        "builtin" => "(built-in, no installation required)",
-        // ACP agents come from the user's registry; their install command is
-        // whatever installed the `command` binary (npm/npx/brew) — not ours.
-        other if acp::is_acp_engine_id(other) => "(installed separately — see the agent's docs)",
-        other => anyhow::bail!("unknown engine: {other}"),
+        "builtin" => anyhow::bail!("built-in, no installation required"),
+        other => acp::acp_key_of(other)
+            .or_else(|| legacy_engine_acp_key(other))
+            .with_context(|| format!("{other} is not an agent with an installable CLI"))?,
+    };
+    acp::install_command_for(key).with_context(|| {
+        format!(
+            "No one-click install for {} — install it from the agent's own docs, then re-detect.",
+            acp::display_name_for(&acp::acp_engine_id(key))
+        )
     })
 }
 
@@ -948,6 +689,12 @@ pub async fn install(id: &str) -> Result<InstallOutcome> {
         "[install] {id}: success={success}, {} output bytes",
         combined.len()
     );
+    if success {
+        // The installer may have added a bin dir to the shell profile; drop
+        // the cached (pre-install) login-shell PATH so the re-detection that
+        // follows sees the new CLI instead of the 10 s-old negative.
+        shared::invalidate_login_shell_path();
+    }
     Ok(InstallOutcome {
         success,
         output: combined,
@@ -957,197 +704,16 @@ pub async fn install(id: &str) -> Result<InstallOutcome> {
 /// Fetch available models for a given engine.
 /// Returns a list of (model_id, display_label) pairs.
 pub async fn list_models(engine_id: &str) -> Vec<(String, String)> {
-    // ACP agents (and the native ids aliased onto them) expose the REAL model
-    // list through `configOptions` — same choices the CLI itself offers. The
-    // native static lists below are only reachable when an alias's registry
-    // entry was deleted (resolve_exec_engine_id falls back to legacy native).
-    if acp::is_acp_engine_id(engine_id) {
-        if let Some(config) = acp::agent_by_engine_id(engine_id) {
-            return acp::list_models_for_agent(config, None).await;
-        }
-        return vec![];
-    }
-    if let Some(key) = native_engine_acp_key(engine_id) {
-        if let Some(config) = acp::agent_by_key(key) {
-            return acp::list_models_for_agent(config, None).await;
-        }
+    if let Some(config) = acp::agent_by_engine_id(engine_id) {
+        return acp::list_models_for_agent(config, None).await;
     }
     match engine_id {
-        "claude" => claude::list_models().await,
-        "codebuddy" => codebuddy::list_models().await,
-        "cursor" => cursor::list_models().await,
-        "codex" => codex::list_models().await,
         "builtin" => builtin::list_models().await,
         _ => vec![],
     }
 }
 
-pub async fn spawn_single(
-    engine_id: &str,
-    session_id: &str,
-    message: &str,
-    cwd: Option<&str>,
-    model: Option<&str>,
-) -> Result<Child> {
-    match engine_id {
-        "claude" => claude::spawn_single(session_id, message, cwd, model).await,
-        "codebuddy" => codebuddy::spawn_single(session_id, message, cwd, model).await,
-        "cursor" => cursor::spawn_single(session_id, message, cwd, model).await,
-        "codex" => codex::spawn_single(session_id, message, cwd, model).await,
-        // Builtin engine doesn't spawn child processes. ACP engines are driven
-        // through AcpSession (persistent-style), not the per-message spawn path.
-        other if other == "builtin" || acp::is_acp_engine_id(other) => {
-            anyhow::bail!("engine {engine_id} does not use the per-message spawn path")
-        }
-        other => anyhow::bail!("unknown engine: {other}"),
-    }
-}
-
-/// Spawn a headless (auto-approved) agent process for scheduled tasks.
-/// Uses `--dangerously-skip-permissions` because there is no user to approve.
-///
-/// `readonly` restricts the run to read-only tools (tool allowlist / native
-/// sandbox) — used when running an application for its user. Note: engines
-/// without a CLI allowlist mechanism (CodeBuddy, Cursor) fall back to their
-/// regular spawn and do NOT enforce read-only; callers relying on the
-/// guarantee must confine the cwd accordingly.
-pub async fn spawn_headless(
-    engine_id: &str,
-    session_id: &str,
-    message: &str,
-    cwd: Option<&str>,
-    model: Option<&str>,
-    readonly: bool,
-) -> Result<Child> {
-    match engine_id {
-        "claude" => claude::spawn_headless(session_id, message, cwd, model, readonly).await,
-        "codex" => codex::spawn_headless(session_id, message, cwd, model, readonly).await,
-        // ACP engines don't have a headless per-message mode; scheduled tasks
-        // on an ACP engine fall through to the persistent interactive path in
-        // send_message, so bail here to route through the caller's fallback.
-        other if acp::is_acp_engine_id(other) => {
-            if readonly {
-                log::warn!(
-                    "[engine] {other} does not support read-only headless runs; \
-                     spawning with default permissions"
-                );
-            }
-            anyhow::bail!("ACP engines use the persistent session path, not spawn_headless")
-        }
-        // CodeBuddy/Cursor fall back to their regular spawn_single for now.
-        // Builtin engine doesn't spawn child processes (handled separately)
-        other => {
-            if readonly {
-                log::warn!(
-                    "[engine] {other} does not support read-only headless runs; \
-                     spawning with default permissions"
-                );
-            }
-            spawn_single(other, session_id, message, cwd, model).await
-        }
-    }
-}
-
-pub async fn spawn_continue(
-    engine_id: &str,
-    session_id: &str,
-    message: &str,
-    cwd: Option<&str>,
-    model: Option<&str>,
-) -> Result<Child> {
-    match engine_id {
-        "claude" => claude::spawn_continue(session_id, message, cwd, model).await,
-        "codebuddy" => codebuddy::spawn_continue(session_id, message, cwd, model).await,
-        "cursor" => cursor::spawn_continue(session_id, message, cwd, model).await,
-        "codex" => codex::spawn_continue(session_id, message, cwd, model).await,
-        // Same as spawn_single: builtin and ACP engines don't use this path.
-        other if other == "builtin" || acp::is_acp_engine_id(other) => {
-            anyhow::bail!("engine {engine_id} does not use the per-message spawn path")
-        }
-        other => anyhow::bail!("unknown engine: {other}"),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Generic subprocess + stream reader
-// ---------------------------------------------------------------------------
-
-pub struct AgentProcess {
-    child: Option<Child>,
-}
-
-impl AgentProcess {
-    pub fn new() -> Self {
-        Self { child: None }
-    }
-
-    #[allow(dead_code)]
-    pub fn set_child(&mut self, child: Child) {
-        self.child = Some(child);
-    }
-
-    #[allow(dead_code)]
-    pub async fn read_stream<F>(&mut self, engine_id: &str, on_events: F) -> Result<String>
-    where
-        F: FnMut(&[NormalizedEvent]),
-    {
-        let child = self.child.take().context("no running agent process")?;
-        read_child_stream(engine_id, child, on_events).await
-    }
-
-    pub async fn kill(&mut self) {
-        if let Some(ref mut child) = self.child {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
-        self.child = None;
-    }
-
-    #[allow(dead_code)]
-    pub fn child_pid(&self) -> Option<u32> {
-        self.child.as_ref().and_then(|c| c.id())
-    }
-}
-
-/// Read NDJSON from a child process stdout until EOF, then wait for exit.
-/// Callers should not hold per-conversation locks while this runs.
-pub async fn read_child_stream<F>(
-    engine_id: &str,
-    mut child: Child,
-    mut on_events: F,
-) -> Result<String>
-where
-    F: FnMut(&[NormalizedEvent]),
-{
-    let stdout = child.stdout.take().context("stdout not captured")?;
-
-    let reader = BufReader::new(stdout);
-    let mut lines = reader.lines();
-    let mut final_text = String::new();
-
-    while let Some(line) = lines.next_line().await? {
-        if shared::is_ignorable_stream_line(&line) {
-            continue;
-        }
-        let events = parse_line(engine_id, &line);
-        if events.is_empty() {
-            continue;
-        }
-        for evt in &events {
-            if let NormalizedEvent::Final { text } = evt {
-                final_text = text.clone();
-            }
-        }
-        on_events(&events);
-    }
-
-    let _ = child.wait().await;
-    Ok(final_text)
-}
-
-pub type SharedAgentProcess = Arc<Mutex<AgentProcess>>;
-
-/// Per-conversation engine binding + optional external session id (Cursor).
+/// Per-conversation engine binding + the agent-side session id to resume.
 #[derive(Debug, Clone)]
 pub struct ConversationEngineState {
     pub engine_id: String,
@@ -1276,5 +842,92 @@ mod tests {
     #[test]
     fn summarize_keeps_plain_errors_verbatim() {
         assert_eq!(summarize_probe_error("plain failure"), "plain failure");
+    }
+
+    #[test]
+    fn install_command_covers_every_registry_agent() {
+        assert_eq!(
+            install_command("acp/claude").unwrap(),
+            "npm install -g @anthropic-ai/claude-code"
+        );
+        assert_eq!(
+            install_command("acp/claude-acp").unwrap(),
+            install_command("acp/claude").unwrap(),
+            "the catalog id installs the same CLI as the built-in entry"
+        );
+        assert_eq!(
+            install_command("acp/gemini").unwrap(),
+            "npm install -g @google/gemini-cli"
+        );
+        // No known install method: a hard error, never a placeholder string
+        // the UI could mistake for a runnable command.
+        let err = install_command("acp/opencode").unwrap_err().to_string();
+        assert!(err.contains("No one-click install"), "{err}");
+        // Nothing to install: the in-process engine and unknown ids.
+        assert!(install_command("builtin").is_err());
+        assert!(install_command("nonsense").is_err());
+    }
+
+    /// A stored task or old conversation may still name the legacy id; it
+    /// installs the same CLI as its ACP agent (same contract as `login`).
+    #[test]
+    fn install_command_resolves_legacy_native_ids() {
+        for legacy in ["claude", "codex", "codebuddy", "cursor"] {
+            assert_eq!(
+                install_command(legacy).unwrap(),
+                install_command(&acp::acp_engine_id(legacy)).unwrap(),
+                "{legacy} must install the same CLI as acp/{legacy}"
+            );
+        }
+    }
+
+    /// Every former native engine id resolves to the ACP agent that now runs
+    /// it — the ids persisted in old conversations, tasks and config keep
+    /// working instead of turning into "unknown engine".
+    #[test]
+    fn legacy_native_ids_resolve_to_their_acp_agents() {
+        for (legacy, key) in [
+            ("claude", "claude"),
+            ("codex", "codex"),
+            ("codebuddy", "codebuddy"),
+            ("cursor", "cursor"),
+        ] {
+            assert_eq!(legacy_engine_acp_key(legacy), Some(key));
+            assert_eq!(
+                normalize_engine_id(legacy).unwrap(),
+                acp::acp_engine_id(key),
+                "{legacy} must execute through acp/{key}"
+            );
+        }
+        assert_eq!(legacy_engine_acp_key("builtin"), None);
+        assert_eq!(
+            legacy_engine_acp_key("gemini"),
+            None,
+            "never a native engine id"
+        );
+    }
+
+    #[test]
+    fn normalize_keeps_canonical_ids_and_rejects_unknown_ones() {
+        assert_eq!(normalize_engine_id("builtin").unwrap(), "builtin");
+        assert_eq!(normalize_engine_id("acp/gemini").unwrap(), "acp/gemini");
+        // Idempotent: a canonical id maps to itself.
+        assert_eq!(normalize_engine_id("acp/claude").unwrap(), "acp/claude");
+        assert!(normalize_engine_id("nonsense").is_err());
+        assert!(normalize_engine_id("acp/nope").is_err());
+    }
+
+    #[test]
+    fn display_name_prefers_the_registry_label() {
+        assert_eq!(engine_display_name("acp/gemini"), "Gemini");
+        assert_eq!(engine_display_name("builtin"), "Pixie");
+        assert_eq!(engine_display_name("nonsense"), "Unknown");
+    }
+
+    #[tokio::test]
+    async fn builtin_login_error_names_pixie() {
+        let err = login("builtin").await.unwrap_err().to_string();
+        assert!(err.contains("Pixie"), "{err}");
+        assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
     }
 }

@@ -1,3 +1,5 @@
+import { tidyAgentName } from "./lib/agentName";
+
 export interface ToolStep {
   id: string;
   name: string;
@@ -49,7 +51,6 @@ export interface Message {
   errorText?: string;
   tools?: ToolStep[];
   usage?: MessageUsage;
-  thinkingTokens?: number;
   thinking?: string;
   /** Pending permission requests from the agent (tool calls needing user approval). */
   pendingPermissions?: PendingPermission[];
@@ -143,7 +144,12 @@ export interface Conversation {
   compacting?: boolean;
 }
 
-export type AgentEngineId = "claude" | "cursor" | "codebuddy" | "builtin" | "codex" | `acp/${string}`;
+/** Engine ids are the in-process `builtin` engine plus `acp/<key>` for every
+ *  ACP (Agent Client Protocol) registry agent. The former native engines
+ *  (claude/cursor/codebuddy/codex) were removed: each now runs as the ACP agent
+ *  with the same key. Old ids still surface in persisted data and are mapped by
+ *  `canonicalEngineId` (frontend) / `normalize_engine_id` (backend). */
+export type AgentEngineId = "builtin" | `acp/${string}`;
 
 /** True for ACP (Agent Client Protocol) registry agents ("acp/<key>"). They are
  *  data-driven launch configs, not compiled engines, so every per-engine switch
@@ -152,8 +158,28 @@ export function isAcpEngineId(id: string): id is Extract<AgentEngineId, `acp/${s
   return id.startsWith("acp/");
 }
 
-/** Native engines only (excludes acp/*). */
-export const NATIVE_ENGINE_IDS = ["claude", "cursor", "codebuddy", "builtin", "codex"] as const;
+/** Registry key of the ACP agent that replaced a removed native engine id
+ *  (same key, so `claude` → `acp/claude`). Mirrors the backend's
+ *  `engine::legacy_engine_acp_key`. */
+export function legacyNativeEngineAcpKey(id: string): string | null {
+  switch (id) {
+    case "claude":
+    case "cursor":
+    case "codebuddy":
+    case "codex":
+      return id;
+    default:
+      return null;
+  }
+}
+
+/** Canonical engine id for anything persisted or received: a removed native
+ *  id becomes its ACP agent id, everything else is returned unchanged (the
+ *  caller validates). */
+export function canonicalEngineId(id: string): string {
+  const key = legacyNativeEngineAcpKey(id);
+  return key ? acpEngineId(key) : id;
+}
 
 /** A model entry returned by the backend's list_models command. */
 export interface ModelEntry {
@@ -161,12 +187,10 @@ export interface ModelEntry {
   label: string;
 }
 
+/** Engines compiled into the app (not registry-driven): only `builtin`, shown
+ *  to the user as "Pixie" (id unchanged — it is in persisted data). */
 export const AGENT_ENGINES: { id: AgentEngineId; label: string }[] = [
-  { id: "claude", label: "Claude Code" },
-  { id: "cursor", label: "Cursor Agent" },
-  { id: "codebuddy", label: "CodeBuddy" },
-  { id: "builtin", label: "Builtin" },
-  { id: "codex", label: "OpenAI Codex" },
+  { id: "builtin", label: "Pixie" },
 ];
 
 /** An ACP registry entry — mirrors the Rust `AcpAgentConfig` (snake_case wire
@@ -178,7 +202,17 @@ export interface AcpAgentConfig {
   args: string[];
   env: Record<string, string>;
   probe_message: string;
+  /** Whether the agent is selectable. `false` is an explicit user disable
+   *  (from Settings) that startup auto-enable never overrides. */
+  enabled: boolean;
+  /** Where the entry came from. Absent on entries persisted before the
+   *  field existed; the backend derives it for the status rows. */
+  source?: AcpAgentSource;
 }
+
+/** Origin of a registry entry — presentation only, every source launches
+ *  the same way. `builtin` entries are the agents Pixie ships. */
+export type AcpAgentSource = "builtin" | "catalog" | "custom";
 
 /** Engine id for an ACP registry entry. */
 export const acpEngineId = (key: string): `acp/${string}` => `acp/${key}`;
@@ -195,19 +229,20 @@ export interface AcpCatalogEntry {
   command: string;
   args: string[];
   launchable: boolean;
+  /** Claude Code — listed first and badged as the recommended install. */
+  recommended: boolean;
 }
 
-/** Build the full engine list: native engines + ACP registry entries.
- *  Registry keys that alias a native engine are skipped — since the
- *  unified-ACP switch the native id itself executes through ACP, so listing
- *  both would render the same agent twice in pickers. */
+/** Build the full engine list: the builtin engine + every enabled ACP
+ *  registry entry, under their display names ([`tidyAgentName`]). Disabled
+ *  agents stay out of engine pickers; the Settings editor still lists them so
+ *  the owner can re-enable. */
 export function allEngines(acpAgents: AcpAgentConfig[]): { id: AgentEngineId; label: string }[] {
-  const nativeIds = new Set(AGENT_ENGINES.map((e) => e.id));
   return [
     ...AGENT_ENGINES,
     ...acpAgents
-      .filter((a) => !nativeIds.has(a.key as AgentEngineId))
-      .map((a) => ({ id: acpEngineId(a.key), label: a.label })),
+      .filter((a) => a.enabled !== false)
+      .map((a) => ({ id: acpEngineId(a.key), label: tidyAgentName(a.label) })),
   ];
 }
 
@@ -248,10 +283,210 @@ export interface EngineStatus {
   probe_error?: string | null;
   /** Verbatim probe transcript (stdout + stderr) for the raw-output viewer. */
   probe_raw_output?: string | null;
+  /** One-click install command for the engine's CLI, when Pixie knows one
+   *  (npm global / vendor installer). Absent for agents installed from their
+   *  own docs. */
+  install_command?: string;
+  /** Command the user authenticates with after install (`engine_login` runs
+   *  it detached where it can). */
+  login_command?: string;
+  /** Claude Code — the recommended agent: listed first and the one the
+   *  "nothing installed yet" reminder points to. */
+  recommended?: boolean;
+  /** Switched off by the owner in Settings (distinct from "not installed"). */
+  disabled?: boolean;
+  /** `builtin` / `catalog` / `custom` — where the registry entry came from.
+   *  Absent for the in-process `builtin` engine. */
+  source?: AcpAgentSource;
 }
 
-/** @deprecated Use EngineStatus — kept for gradual migration */
-export type ClaudeStatus = Pick<EngineStatus, "available" | "version" | "path" | "error">;
+/** Reply of `check_engines_available`: the engine grid plus the engine id the
+ *  "no agent CLI installed yet" reminder should point at (null once any
+ *  ACP-capable CLI is installed). Decided in the backend. */
+export interface EnginesStatus {
+  engines: EngineStatus[];
+  installReminder: string | null;
+}
+
+/** True for engines that run through an agent CLI (`acp/*`). `builtin` is
+ *  in-process and never counts as an installed agent. */
+export function isCliEngine(id: string): boolean {
+  return isAcpEngineId(id);
+}
+
+/** Cheap-check state of an engine's CLI, as the install/login hints render it.
+ *  `unconfigured` is the in-process engine alone: nothing to install, it only
+ *  lacks its API key — so it is never "not installed". */
+export type EngineInstallState =
+  | "disabled"
+  | "not-installed"
+  | "unconfigured"
+  | "checking"
+  | "unchecked"
+  | "ready"
+  | "needs-login"
+  | "error";
+
+/** Classify one engine status for the "is the CLI installed / logged in"
+ *  hints. Pure: `knownReady` is the persisted ready memory (`readyEngineIds`
+ *  membership) so a cached-ready engine isn't asked to log in again, and
+ *  `probing` says a readiness ping is in flight right now. An installed agent
+ *  that was never probed is `unchecked` — probes are lazy (at most the
+ *  current agent's, or on request), so "unknown" is a resting state, not a
+ *  promise that a result is coming; only `probing` renders as "checking". */
+export function engineInstallState(
+  status: EngineStatus | undefined,
+  knownReady: boolean,
+  probing = false,
+): EngineInstallState {
+  if (!status) return "checking";
+  if (status.disabled) return "disabled";
+  if (!status.available) {
+    // Pixie is compiled in: unavailable means "no API key configured", a
+    // different state from a CLI that is not on this machine.
+    return canonicalEngineId(status.id) === "builtin" ? "unconfigured" : "not-installed";
+  }
+  switch (status.auth_state ?? "unknown") {
+    case "ready":
+      return "ready";
+    case "not_authenticated":
+      return knownReady ? "ready" : "needs-login";
+    case "unknown":
+      return knownReady ? "ready" : probing ? "checking" : "unchecked";
+    // region_blocked / error / no_response: re-login won't help; the row shows
+    // the probe error.
+    default:
+      return knownReady ? "ready" : "error";
+  }
+}
+
+/** Note the engine picker appends to an agent it lists. `null` = plain.
+ *  `needs-config` is Pixie without its API key (still selectable). */
+export type EnginePickNote = "not-installed" | "needs-config" | "needs-login" | "disabled" | null;
+
+/** What to mark an installed-or-listed agent with in the picker. An installed
+ *  agent is always selectable — readiness is shown, never a gate. Pure. */
+export function enginePickNote(
+  status: EngineStatus | undefined,
+  knownReady: boolean,
+): EnginePickNote {
+  if (!status) return null;
+  if (status.disabled) return "disabled";
+  if (!status.available) {
+    return canonicalEngineId(status.id) === "builtin" ? "needs-config" : "not-installed";
+  }
+  if (status.auth_state === "not_authenticated" && !knownReady) return "needs-login";
+  return null;
+}
+
+export interface SelectableEngine {
+  id: AgentEngineId;
+  /** Display name (`tidyAgentName` applied — no "CLI"/"ACP" suffix). */
+  label: string;
+  status: EngineStatus | undefined;
+  note: EnginePickNote;
+}
+
+/** The engines a conversation can run on right now, in picker order (the
+ *  registry order the backend sends): the in-process `builtin` engine, then
+ *  every enabled agent whose CLI is installed. Readiness is NOT a filter — an
+ *  installed agent is selectable before any probe has run. Pure.
+ *
+ *  Before the first status grid arrives (`statuses` null) only `builtin` is
+ *  known to exist. */
+export function selectableEngines(
+  allEngines: { id: AgentEngineId; label: string }[],
+  statuses: EngineStatus[] | null | undefined,
+  knownReady: readonly AgentEngineId[] = [],
+): SelectableEngine[] {
+  const byId = new Map<string, EngineStatus>((statuses ?? []).map((s) => [s.id, s]));
+  const out: SelectableEngine[] = [];
+  for (const e of allEngines) {
+    const status = byId.get(e.id);
+    const selectable = !isCliEngine(e.id) || (!!status && status.available && !status.disabled);
+    if (!selectable) continue;
+    out.push({
+      id: e.id,
+      label: tidyAgentName(e.label),
+      status,
+      note: enginePickNote(status, knownReady.includes(e.id)),
+    });
+  }
+  return out;
+}
+
+/** The engine picker's option list: every selectable engine (installed, in
+ *  picker order) — and, only when it is the conversation's own agent, one
+ *  that is not selectable (e.g. its CLI was removed, or it was switched off in
+ *  Settings meanwhile), so the select can show the current choice. Not-
+ *  installed agents are otherwise NOT listed: what the owner can use is what
+ *  is installed, and "not installed" belongs to the Settings rows and the
+ *  reminder row under the composer. Pure. */
+export function enginePickerOptions(
+  allEngines: { id: AgentEngineId; label: string }[],
+  statuses: EngineStatus[] | null | undefined,
+  knownReady: readonly AgentEngineId[],
+  current: string | undefined,
+): SelectableEngine[] {
+  const out = selectableEngines(allEngines, statuses, knownReady);
+  if (current && !out.some((e) => e.id === current)) {
+    const own = allEngines.find((e) => e.id === current);
+    if (own) {
+      const status = (statuses ?? []).find((s) => s.id === current);
+      out.push({
+        id: own.id,
+        label: tidyAgentName(own.label),
+        status,
+        note: enginePickNote(status, knownReady.includes(own.id)),
+      });
+    }
+  }
+  return out;
+}
+
+/** Engine ids selectable right now, from the status grid alone: the in-process
+ *  `builtin` engine, then every agent whose CLI is installed and that is not
+ *  switched off — in the grid's (registry) order. Pure. */
+export function installedEngineIds(
+  statuses: EngineStatus[] | null | undefined,
+): AgentEngineId[] {
+  return [
+    "builtin",
+    ...(statuses ?? [])
+      .filter((s) => isCliEngine(s.id) && s.available && !s.disabled)
+      .map((s) => s.id as AgentEngineId),
+  ];
+}
+
+/** Engine a brand-new conversation starts on: the stored preference when it
+ *  is selectable right now, else the first selectable agent in picker order,
+ *  else `builtin`. "Installed" is the test, not "probe passed". Pure. */
+export function pickDefaultEngine(
+  preferred: AgentEngineId,
+  selectable: readonly AgentEngineId[],
+): AgentEngineId {
+  if (selectable.includes(preferred)) return preferred;
+  return selectable.find((id) => isCliEngine(id)) ?? "builtin";
+}
+
+/** Probe policy. A readiness ping is a real prompt: it costs usage, takes
+ *  2–15 s on a healthy agent and holds a CLI process. So the app never probes
+ *  on its own except for ONE agent — the one the active conversation runs on —
+ *  and only while its readiness is genuinely unknown: an agent remembered as
+ *  ready from an earlier session is never re-pinged, and one that recently
+ *  failed for a non-login reason is left alone for the backoff period.
+ *  Everything else is probed on request (Settings → 检测) or proves itself the
+ *  first time a real turn completes. Pure. */
+export function shouldAutoProbe(
+  status: EngineStatus | undefined,
+  knownReady: boolean,
+  backedOff: boolean,
+): boolean {
+  if (!status || !isCliEngine(status.id)) return false;
+  if (!status.available || status.disabled) return false;
+  if (knownReady || backedOff) return false;
+  return (status.auth_state ?? "unknown") === "unknown";
+}
 
 export interface ResponseChunk {
   conversation_id: string;
@@ -267,18 +502,6 @@ export interface ResponseDone {
 export interface ResponseSession {
   conversation_id: string;
   session_id: string;
-}
-
-/**
- * The backend is transparently retrying a persistent turn that crashed
- * mid-stream (via `--resume`). The frontend must discard the partial
- * content/tools/thinking already accumulated for the current assistant
- * message so the retried (fresh) response streams cleanly, without leftover
- * garbled/duplicated text from the failed attempt.
- */
-export interface ResponseRetry {
-  conversation_id: string;
-  attempt: number;
 }
 
 export interface ResponseTool {
@@ -305,13 +528,6 @@ export interface ResponseUsage {
   num_turns?: number;
   model?: string;
   stop_reason?: string;
-}
-
-/** Emitted when the CLI compacts the conversation (manual /compact or auto). */
-export interface ResponseCompact {
-  conversation_id: string;
-  trigger: "manual" | "auto" | string;
-  pre_tokens: number;
 }
 
 /** ACP ID-addressed compaction lifecycle (`compaction_update`): status
@@ -356,11 +572,6 @@ export interface ResponseSubagentActivity {
   tool?: ResponseTool;
 }
 
-export interface ResponseThinking {
-  conversation_id: string;
-  tokens: number;
-}
-
 export interface ResponseThinkingText {
   conversation_id: string;
   content: string;
@@ -369,6 +580,15 @@ export interface ResponseThinkingText {
 export interface ResponseError {
   conversation_id: string;
   error: string;
+  /** `"not_installed"` when the backend's own detection says the agent's CLI
+   *  is missing and the turn could not start; `agent` then names it (the
+   *  registry label) so the message can be localized in the frontend.
+   *  `"not_authenticated"` when a turn failed with a login-shaped error. */
+  reason?: "not_installed" | "not_authenticated";
+  agent?: string;
+  install_command?: string;
+  /** With `not_authenticated`: the command `engine_login` runs. */
+  login_command?: string;
 }
 
 /** Permission request from the agent (it wants to run a tool and needs user approval). */
@@ -395,11 +615,10 @@ export interface WorkspaceState {
 
 /** Env overrides for the builtin engine — the only engine that never spawns a
  *  child process, so it is the one entry left in the old per-engine config
- *  map. Every CLI engine (claude/codex/codebuddy/cursor) launches through the
- *  ACP registry, whose entries carry their own launch `env` (Settings → ACP
- *  agents → manual launch config). */
+ *  map. Every CLI agent launches through the ACP registry, whose entries carry
+ *  their own launch `env` (Settings → ACP agents → manual launch config). */
 export interface BuiltinModelConfig {
-  /** Shared with Claude engine — Anthropic API key */
+  /** Anthropic API key */
   ANTHROPIC_API_KEY?: string;
   /** Custom Anthropic API base URL */
   ANTHROPIC_BASE_URL?: string;
@@ -568,13 +787,14 @@ export type ScheduleSpec =
 export interface ScheduledTask {
   id: string;
   name: string;
-  /** Workspace folder path (= WorkspaceState.id/path). Used as the claude CWD. */
+  /** Workspace folder path (= WorkspaceState.id/path). Used as the agent CWD. */
   workspace: string;
   prompt: string;
   schedule: ScheduleSpec;
   enabled: boolean;
-  /** Engine to use for this task. Defaults to 'builtin'. */
-  engine: AgentEngineId;
+  /** Engine to use for this task. Defaults to 'builtin'. May hold a removed
+   *  native id in older data; mapped to the ACP agent on read. */
+  engine: AgentEngineId | string;
   /** ISO-8601 (UTC) of the next pending fire, or null when disabled. */
   next_run: string | null;
   /** ISO-8601 (UTC) of the last fire. */
@@ -615,7 +835,8 @@ export interface LoopTask {
   id: string;
   name: string;
   workspace: string;
-  engine: AgentEngineId;
+  /** May hold a removed native id in older data; mapped to the ACP agent on read. */
+  engine: AgentEngineId | string;
   /** Prompt for the first iteration. */
   initial_prompt: string;
   /** Template for subsequent iterations. `{{previous_result}}` is replaced

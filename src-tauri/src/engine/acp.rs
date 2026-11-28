@@ -15,14 +15,14 @@
 //! - `session/request_permission` (agent -> client request) -> interactive approval
 //! - `session/cancel` notification -> graceful turn cancellation
 //!
-//! Unlike the CLIs parsed in `claude.rs` / `cursor.rs`, ACP is **bidirectional**,
-//! so this engine does not go through `parse_line` (which only sees one stream);
-//! the turn reader in this file handles both directions.
+//! This is the only agent execution path besides the in-process `builtin`
+//! engine: the per-CLI stream-json adapters (claude/codex/cursor/codebuddy and
+//! their persistent sessions) were removed once every agent ran through ACP.
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -31,7 +31,6 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 
-use super::persistent::{TurnOutcome, MAX_HEARTBEAT_TIMEOUTS, READ_HEARTBEAT_TIMEOUT};
 use super::shared::{self, detach_from_controlling_terminal, truncate_text, MAX_TOOL_RESULT_CHARS};
 use super::{
     AuthState, EngineStatus, NormalizedEvent, PlanEntryEvent, ProbeOutcome, ToolEvent,
@@ -48,7 +47,12 @@ use super::{
 pub struct AcpAgentConfig {
     /// Stable engine id used everywhere ("acp/<key>").
     pub key: String,
-    /// Human-readable display name (shown in the picker).
+    /// Stored display name. What the owner sees is [`AcpAgentConfig::display_name`]:
+    /// the stored name with any transport suffix removed ("Kiro CLI" → "Kiro").
+    /// For a bundled key this is always the shipped label ([`load_registry`]).
+    /// Defaults to the key (`load_registry` fills it in), so a hand-edited
+    /// entry without a label does not make the whole registry blob fail to parse.
+    #[serde(default)]
     pub label: String,
     /// Binary to launch. Either a bare name resolved on PATH (like the other
     /// engines do) or an absolute path.
@@ -62,25 +66,60 @@ pub struct AcpAgentConfig {
     /// Probe message used by the readiness check (sent as the first prompt).
     #[serde(default = "default_probe_message")]
     pub probe_message: String,
+    /// Whether the agent is selectable in Pixie. Defaults to true; the owner
+    /// can flip it off in Settings, which is an explicit choice that startup
+    /// auto-enable never overrides (`false` is only ever written by the user —
+    /// availability, not this flag, tracks "is the binary installed").
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    /// Where the entry came from — `builtin` (shipped by Pixie), `catalog`
+    /// (enabled from the ACP catalog) or `custom` (hand-added in Settings).
+    /// Presentation metadata only: every source is launched the same way.
+    /// Absent on entries persisted before the field existed; [`agent_source`]
+    /// then derives it from the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
+
+/// `source` value for the entries Pixie ships.
+pub const SOURCE_BUILTIN: &str = "builtin";
+/// `source` value for an agent enabled from the ACP catalog.
+pub const SOURCE_CATALOG: &str = "catalog";
+/// `source` value for an agent added by hand in Settings.
+pub const SOURCE_CUSTOM: &str = "custom";
 
 fn default_probe_message() -> String {
     "ping".to_string()
 }
 
-/// Built-in registry entries. These wrap the well-known community adapters so
-/// the feature works out of the box; users can add more via `acp_agents` in
-/// `config.json` (frontend settings UI edits the same blob).
+fn default_enabled() -> bool {
+    true
+}
+
+/// Built-in registry entries — the agents Pixie offers out of the box. These
+/// wrap the well-known community adapters so the feature works with no setup;
+/// users can add more via `acp_agents` in `config.json` (the Settings UI
+/// edits the same blob).
 ///
-/// Since the unified-ACP switch, the legacy native engine ids (`claude`,
-/// `codex`, `codebuddy`, `cursor`) are *aliases* resolved through this
-/// registry — their dispatch maps engine id → `acp/<key>` before spawning, so
-/// their entries here are the launch configs for those aliases. `gemini`
-/// remains a standalone registry agent. Keep keys in sync with
-/// `native_engine_acp_key` in `engine/mod.rs`.
+/// The first four keys (`claude`, `codex`, `codebuddy`, `cursor`) are also the
+/// targets of the legacy-id mapping: conversations, tasks and config written
+/// before the native engines were removed store `claude` etc. as the engine
+/// id, and `engine::legacy_engine_acp_key` resolves those onto `acp/<key>`
+/// here. Keep the keys in sync with that function.
+///
+/// They are ordinary ACP agents — nothing but a launch config — and are
+/// listed **after** the agents the owner added (see [`registry_agents`]), so
+/// the picker reads as "builtin, your agents, the bundled defaults" rather
+/// than as a set of special built-in engines.
+///
+/// The `label` of a bundled entry is owned by this code: it is a plain
+/// product name with no transport suffix ("Gemini", not "Gemini CLI") — the
+/// owner asked for one clean list of agent names. A persisted copy of a
+/// bundled entry that still carries an older label is relabelled on load
+/// ([`load_registry`]); an owner-authored label on a custom agent is never
+/// touched (see [`tidy_agent_name`] for how those are displayed).
 pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
     vec![
-        // Aliases for the legacy native engine ids.
         AcpAgentConfig {
             key: "claude".into(),
             label: "Claude Code".into(),
@@ -91,14 +130,18 @@ pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
             ],
             env: HashMap::new(),
             probe_message: "ping".into(),
+            enabled: true,
+            source: Some(SOURCE_BUILTIN.into()),
         },
         AcpAgentConfig {
             key: "codex".into(),
-            label: "OpenAI Codex".into(),
+            label: "Codex".into(),
             command: "npx".into(),
             args: vec!["-y".into(), "@agentclientprotocol/codex-acp@latest".into()],
             env: HashMap::new(),
             probe_message: "ping".into(),
+            enabled: true,
+            source: Some(SOURCE_BUILTIN.into()),
         },
         AcpAgentConfig {
             key: "codebuddy".into(),
@@ -111,25 +154,80 @@ pub fn builtin_acp_agents() -> Vec<AcpAgentConfig> {
             ],
             env: HashMap::new(),
             probe_message: "ping".into(),
+            enabled: true,
+            source: Some(SOURCE_BUILTIN.into()),
         },
         AcpAgentConfig {
             key: "cursor".into(),
-            label: "Cursor Agent".into(),
+            label: "Cursor".into(),
             command: "cursor-agent".into(),
             args: vec!["acp".into()],
             env: HashMap::new(),
             probe_message: "ping".into(),
+            enabled: true,
+            source: Some(SOURCE_BUILTIN.into()),
         },
-        // Standalone registry agent.
         AcpAgentConfig {
             key: "gemini".into(),
-            label: "Gemini CLI".into(),
+            label: "Gemini".into(),
             command: "gemini".into(),
             args: vec!["--experimental-acp".into()],
             env: HashMap::new(),
             probe_message: "ping".into(),
+            enabled: true,
+            source: Some(SOURCE_BUILTIN.into()),
         },
     ]
+}
+
+/// Is this the key of one of the entries Pixie ships ([`builtin_acp_agents`])?
+/// True for the key, wherever the entry is stored: an owner who edits the
+/// bundled Claude Code entry in Settings gets a copy in their own list that is
+/// still the bundled agent.
+pub fn is_builtin_key(key: &str) -> bool {
+    builtin_acp_agents().iter().any(|a| a.key == key)
+}
+
+impl AcpAgentConfig {
+    /// The name the owner sees: the stored label with its transport suffix
+    /// removed ([`tidy_agent_name`]). The stored value is left as it is, so an
+    /// edit round-trips and nothing the owner wrote is rewritten on disk.
+    pub fn display_name(&self) -> &str {
+        tidy_agent_name(&self.label)
+    }
+}
+
+/// Transport suffixes a display name may end with. How an agent is reached
+/// (a CLI, the ACP protocol) is not part of its name: the owner asked for one
+/// clean list of agents, and "Kiro CLI" / "pi ACP" read as two different kinds
+/// of thing next to "Claude Code".
+const NAME_TRANSPORT_SUFFIXES: [&str; 6] = [" acp", "(acp)", " cli", "(cli)", "-cli", "-acp"];
+
+/// One suffix removed from the end of a name (case-insensitive), else `None`.
+/// ASCII-only lowering keeps byte offsets identical to `name`, so the stem
+/// can be sliced out of the original string.
+fn strip_transport_suffix(name: &str) -> Option<&str> {
+    let lower = name.to_ascii_lowercase();
+    NAME_TRANSPORT_SUFFIXES
+        .iter()
+        .find_map(|suffix| lower.strip_suffix(suffix).map(|stem| &name[..stem.len()]))
+}
+
+/// The name an agent is shown under: every trailing transport suffix removed
+/// ("pi ACP" → "pi", "Kiro CLI" → "Kiro", "Crow (CLI)" → "Crow"), repeatedly
+/// ("Foo CLI ACP" → "Foo"), with surrounding whitespace trimmed. A name that
+/// is nothing but a suffix ("CLI") is kept whole rather than emptied. Pure.
+pub fn tidy_agent_name(label: &str) -> &str {
+    let trimmed = label.trim();
+    let mut name = trimmed;
+    while let Some(stem) = strip_transport_suffix(name) {
+        name = stem.trim_end();
+    }
+    if name.is_empty() {
+        trimmed
+    } else {
+        name
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -153,13 +251,10 @@ pub fn acp_engine_id(key: &str) -> String {
     format!("{ACP_PREFIX}{key}")
 }
 
-/// Env-prefix sets mirroring the native engines' collectors (claude.rs etc.).
-/// Since native engine ids are aliases routed through the ACP path, their
-/// launch configs must inherit the same environment variables the native
-/// spawn path used to forward — per-engine API keys and model overrides live
-/// in these (`ANTHROPIC_API_KEY`, `OPENAI_BASE_URL`, …). Keyed by registry
-/// key; `gemini` (no native twin) forwards everything with a GEMINI/ GOOGLE_
-/// prefix.
+/// Env-prefix sets naming which process/login-shell variables an agent's
+/// launch inherits — per-agent API keys and endpoints live in these
+/// (`ANTHROPIC_API_KEY`, `OPENAI_BASE_URL`, …). Keyed by registry key;
+/// `gemini` forwards everything with a GEMINI_/GOOGLE_ prefix.
 pub fn env_prefixes_for(key: &str) -> &'static [&'static str] {
     match key {
         "claude" => &[
@@ -307,10 +402,10 @@ impl TurnState {
 // AcpSession — the persistent, bidirectional agent connection
 // ---------------------------------------------------------------------------
 
-/// One long-lived ACP agent subprocess. Mirrors `PersistentSession`'s role in
-/// `send_message` (kept alive across turns, killed on idle), but speaks
-/// JSON-RPC: writes are requests/notifications, reads interleave `session/update`
-/// notifications with responses and agent->client requests.
+/// One long-lived ACP agent subprocess (kept alive across turns, killed on
+/// idle by the session-reaper loop). It speaks JSON-RPC: writes are
+/// requests/notifications, reads interleave `session/update` notifications
+/// with responses and agent->client requests.
 pub struct AcpSession {
     /// Engine id ("acp/<key>"); used for logs and diagnostics.
     pub engine_id: String,
@@ -357,7 +452,7 @@ impl AcpSession {
     /// [`ensure_session`](Self::ensure_session) on the first message, because
     /// `session/new` needs the workspace cwd, which `send_message` resolves.
     pub async fn spawn(config: AcpAgentConfig, cwd: Option<&str>) -> Result<Self> {
-        let binary = shared::find_binary(&[&config.command], &config.label)?;
+        let binary = shared::find_binary_with_shell(&[&config.command], &config.label).await?;
         let mut env = shared::collect_env(
             &config.key,
             env_prefixes_for(&config.key),
@@ -688,9 +783,9 @@ impl AcpSession {
             .cloned()
     }
 
-    /// Send the user turn. Content blocks mirror `format_user_message`'s
-    /// behavior in persistent.rs: native image blocks when the agent
-    /// advertised the `image` prompt capability, `@<path>` mentions otherwise.
+    /// Send the user turn. Content blocks: native image blocks when the
+    /// agent advertised the `image` prompt capability, `@<path>` mentions
+    /// otherwise.
     pub async fn send_message(&mut self, message: &str, images: &[String]) -> Result<i64> {
         let session_id = self
             .acp_session_id
@@ -874,7 +969,7 @@ impl Drop for AcpSession {
 }
 
 /// Drain agent stderr into a bounded tail (startup failures are usually only
-/// visible there — same rationale as PersistentSession).
+/// visible there).
 fn spawn_stderr_drain(stderr: tokio::process::ChildStderr, tail: Arc<StdMutex<String>>) {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stderr);
@@ -1341,8 +1436,7 @@ fn record_terminal_links(
 
 /// The subset of an [`AcpSession`] the turn reader needs. The session is owned
 /// by the sessions map while a turn is being read, so the reader borrows this
-/// lightweight view (cloned Arcs) instead of the session itself — same trick
-/// as `PersistentSession::stdout()`.
+/// lightweight view (cloned Arcs) instead of the session itself.
 #[derive(Clone)]
 pub struct AcpTurnCtx {
     pub engine_id: String,
@@ -1434,13 +1528,64 @@ impl AcpSession {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Turn outcome + session policy
+//
+// Shared by the interactive turn reader, the headless (scheduled task / loop)
+// turns and the readiness probe.
+// ---------------------------------------------------------------------------
+
+/// How long a single `read_line` may block before we consider the stream
+/// stalled. A healthy agent emits updates frequently, so a silence longer than
+/// this strongly implies the process is wedged (OOM, network partition, OS
+/// suspend/resume, etc.). On timeout we re-check whether the child is still
+/// alive before treating it as a crash.
+pub const READ_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How many consecutive heartbeat timeouts (each `READ_HEARTBEAT_TIMEOUT` long)
+/// we tolerate before declaring an alive-but-silent process wedged and
+/// treating it as a crash. With the defaults (180s x 3) a genuinely-thinking
+/// agent gets ~9 minutes of silence before we give up — far beyond any normal
+/// tool/think duration — while a truly stuck process is recovered in bounded
+/// time.
+pub const MAX_HEARTBEAT_TIMEOUTS: usize = 3;
+
+/// Idle sessions are shut down after this duration.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(1800); // 30 minutes
+
+/// Maximum number of agent sessions kept alive simultaneously.
+pub const MAX_SESSIONS: usize = 10;
+
+/// A structured outcome of one turn read, so the caller can distinguish a
+/// clean final result from an explicit error, a user stop, and a crash.
+#[derive(Debug)]
+#[allow(dead_code)]
+pub enum TurnOutcome {
+    /// The turn completed normally (the prompt response arrived).
+    Done(String),
+    /// The agent emitted an explicit error event and then ended the turn. This
+    /// is a *terminal* outcome (the model/agent gave up — e.g. rate limit,
+    /// content filter, upstream API error) — it must NOT emit `agent-done`,
+    /// because the error event was already forwarded to the frontend via
+    /// `on_events` (which emitted `agent-error` and marked the message as
+    /// errored). The streamed partial text is preserved for callers that
+    /// want to surface it.
+    Errored(String),
+    /// The user deliberately stopped this turn (session/cancel). The streamed
+    /// partial output is preserved in `partial`.
+    Stopped { partial: String },
+    /// The agent process died unexpectedly mid-turn. `partial` holds whatever
+    /// was streamed before the crash; `reason` is a human-readable diagnosis
+    /// (exit code / EOF / read error) suitable for logs and the UI.
+    Crashed { partial: String, reason: String },
+}
+
 /// Read one ACP turn: consumes stdout until the `session/prompt` response for
 /// `prompt_id` arrives, forwarding `session/update` notifications as
 /// [`NormalizedEvent`]s and answering/discharging agent->client requests.
 ///
-/// Structure mirrors `read_persistent_turn` (heartbeat timeout, stop polling,
-/// activity refresh) but the terminal condition is the prompt *response*
-/// rather than a `result` line, and the prompt response's `stopReason`
+/// Heartbeat timeout, stop polling and activity refresh guard the read loop;
+/// the terminal condition is the prompt *response*, whose `stopReason`
 /// classifies the outcome:
 /// - `end_turn` / `max_tokens` / `max_turn_requests` / `refusal` → Done
 ///   (refusal text is surfaced via the final text, not an error — the turn
@@ -2087,8 +2232,8 @@ fn tool_result_text(content: Option<&Value>) -> Option<String> {
     }
 }
 
-/// conversation_id -> live ACP agent subprocess (persistent-style, mirrors
-/// `SessionMap`). Lives in AppState; reaped by the same idle-reaper loop.
+/// conversation_id -> live ACP agent subprocess. Lives in AppState; reaped
+/// by the idle-reaper loop.
 pub type AcpSessionMap = Arc<Mutex<HashMap<String, AcpSession>>>;
 
 pub fn init_acp_session_map() -> AcpSessionMap {
@@ -2101,7 +2246,8 @@ pub fn init_acp_session_map() -> AcpSessionMap {
 
 /// One agent entry fetched from the official registry. `npx` / `uvx` entries
 /// are directly launchable (the package manager resolves the binary); `binary`
-/// entries are surfaced as informational (users install them out of band).
+/// entries carry the leaf binary name and are marked launchable when that
+/// binary is already present on the login shell's PATH.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpCatalogEntry {
     /// Registry id (used as the engine key: "acp/<id>").
@@ -2113,17 +2259,89 @@ pub struct AcpCatalogEntry {
     pub version: String,
     #[serde(default)]
     pub icon: String,
-    /// Normalized launch: command program + args.
+    /// Normalized launch: command program + args. For binary entries this is
+    /// the leaf binary name (e.g. `opencode`), resolved to the absolute path
+    /// only at spawn time via the login-shell-aware binary discovery.
     pub command: String,
     pub args: Vec<String>,
-    /// true when Pixie can launch it directly (npx/uvx resolved from PATH).
+    /// true when Pixie can launch it directly (npx/uvx are always launchable;
+    /// binary entries are launchable when their binary is found on PATH).
     pub launchable: bool,
+    /// Claude Code — listed first in Settings and badged as the recommended
+    /// agent to install.
+    #[serde(default)]
+    pub recommended: bool,
 }
 
 /// URL of the official, hourly-updated registry index. JetBrains/Zed consume
 /// the same feed; agents there are CI-verified to return valid authMethods.
 pub const REGISTRY_CATALOG_URL: &str =
     "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
+
+/// Registry platform key for the host (e.g. `darwin-aarch64`), when known.
+fn current_catalog_platform() -> Option<&'static str> {
+    Some(match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "darwin-aarch64",
+        ("macos", "x86_64") => "darwin-x86_64",
+        ("linux", "aarch64") => "linux-aarch64",
+        ("linux", "x86_64") => "linux-x86_64",
+        ("windows", "x86_64") => "windows-x86_64",
+        ("windows", "aarch64") => "windows-arm64",
+        _ => return None,
+    })
+}
+
+/// Pick the binary `cmd` for the current platform out of a catalog
+/// `binary` distribution map. Prefers the exact platform key, then any key
+/// sharing the host OS prefix, then any key at all.
+fn catalog_binary_cmd(dist: &Value) -> Option<String> {
+    let binaries = dist.get("binary")?.as_object()?;
+    if let Some(key) = current_catalog_platform() {
+        if let Some(cmd) = binaries
+            .get(key)
+            .and_then(|v| v.get("cmd"))
+            .and_then(Value::as_str)
+        {
+            return Some(cmd.to_string());
+        }
+    }
+    let os_prefix = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    if let Some((_, spec)) = binaries.iter().find(|(k, _)| k.starts_with(os_prefix)) {
+        if let Some(cmd) = spec.get("cmd").and_then(Value::as_str) {
+            return Some(cmd.to_string());
+        }
+    }
+    binaries
+        .values()
+        .next()
+        .and_then(|v| v.get("cmd"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Bare binary name(s) to probe for a catalog `cmd` string. Registry `cmd`s
+/// point into archives (`./bin/devin`, `.\dist-package\cursor-agent`,
+/// `./coco-1.0.73+…/cortex`) or carry a platform extension (`amp-acp.exe`);
+/// strip those down to a leaf NAME that `find_binary*` can look up on PATH.
+fn catalog_binary_names(cmd: &str) -> Vec<String> {
+    let trimmed = cmd
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches(".\\");
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    let leaf = leaf
+        .strip_suffix(".exe")
+        .or_else(|| leaf.strip_suffix(".cmd"))
+        .unwrap_or(leaf);
+    if leaf.is_empty() {
+        Vec::new()
+    } else {
+        vec![leaf.to_string()]
+    }
+}
 
 /// Download and normalize the official registry into launch configs.
 /// Network-free failure returns an empty list (caller keeps the last one).
@@ -2154,6 +2372,15 @@ pub async fn fetch_catalog() -> Result<Vec<AcpCatalogEntry>> {
         if id.is_empty() {
             continue;
         }
+        let name = a
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| id.clone());
+        // The catalog's own names carry transport suffixes ("Kiro CLI",
+        // "pi ACP"): what the owner reads in the catalog list — and what a
+        // newly enabled entry is stored as — is the tidy product name.
+        let name = tidy_agent_name(&name).to_string();
         let dist = a.get("distribution").cloned().unwrap_or(Value::Null);
         // npx: {"npx": {"package": "...@1.2.3", "args": [...]}}
         // uvx: {"uvx": {"package": "...", "args": [...]}}
@@ -2184,18 +2411,32 @@ pub async fn fetch_catalog() -> Result<Vec<AcpCatalogEntry>> {
                 };
                 args.insert(0, package);
                 (runner.to_string(), args, true)
+            } else if let Some(cmd) = catalog_binary_cmd(&dist) {
+                // Binary distributions CAN be launched and auto-detected when
+                // the binary is installed out of band: probe the login shell's
+                // PATH (a Finder-launched macOS app has a minimal launchd PATH)
+                // so an already-installed binary is a positive, not a false
+                // negative shown as "install yourself".
+                let names = catalog_binary_names(&cmd);
+                let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                let launchable = if name_refs.is_empty() {
+                    false
+                } else {
+                    shared::find_binary_with_shell(&name_refs, &name)
+                        .await
+                        .is_ok()
+                };
+                (
+                    names.first().cloned().unwrap_or_default(),
+                    Vec::new(),
+                    launchable,
+                )
             } else {
-                // binary distributions: Pixie doesn't manage downloads; show
-                // them greyed-out with a pointer to the agent's own install.
                 (String::new(), Vec::new(), false)
             };
         out.push(AcpCatalogEntry {
-            name: a
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| id.clone()),
-            id,
+            name,
+            id: id.clone(),
             description: a
                 .get("description")
                 .and_then(Value::as_str)
@@ -2214,8 +2455,10 @@ pub async fn fetch_catalog() -> Result<Vec<AcpCatalogEntry>> {
             command,
             args,
             launchable,
+            recommended: is_recommended_key(&id),
         });
     }
+    sort_recommended_first(&mut out, |e| e.recommended);
     Ok(out)
 }
 
@@ -2232,15 +2475,24 @@ fn registry() -> &'static StdMutex<Vec<AcpAgentConfig>> {
 /// Replace the user registry (called at startup with config.json contents).
 /// Built-in entries are always (re)added so a user config can't disable them
 /// by omission; user entries with the same key override the built-ins' env.
+///
+/// The label of a bundled key is code-owned: a stored copy that still carries
+/// an older shipped label ("Cursor Agent", "Gemini CLI") comes back under the
+/// current one, so an old config cannot bring a stale name back. The owner's
+/// own labels (custom agents) are kept exactly as stored.
 pub fn load_registry(user_entries: Vec<AcpAgentConfig>) {
     let mut reg = registry().lock().expect("acp registry poisoned");
     let mut merged: Vec<AcpAgentConfig> = Vec::new();
+    let shipped = builtin_acp_agents();
     for mut user in user_entries {
+        // A key that is blank after trimming is as unusable as a missing one.
+        user.key = user.key.trim().to_string();
         if user.key.is_empty() || user.command.is_empty() {
             continue;
         }
-        user.key = user.key.trim().to_string();
-        if user.label.is_empty() {
+        if let Some(builtin) = shipped.iter().find(|a| a.key == user.key) {
+            user.label = builtin.label.clone();
+        } else if user.label.is_empty() {
             user.label = user.key.clone();
         }
         // agent_by_key finds the first match, so drop later duplicates — the
@@ -2250,7 +2502,7 @@ pub fn load_registry(user_entries: Vec<AcpAgentConfig>) {
         }
         merged.push(user);
     }
-    for builtin in builtin_acp_agents() {
+    for builtin in shipped {
         if !merged.iter().any(|a| a.key == builtin.key) {
             merged.push(builtin);
         }
@@ -2258,9 +2510,82 @@ pub fn load_registry(user_entries: Vec<AcpAgentConfig>) {
     *reg = merged;
 }
 
-/// All configured agents (for check_all_engines / engine enumeration).
+/// All configured agents (for check_all_engines / engine enumeration), in
+/// presentation order: the agents the owner added (catalog / custom) in
+/// registry order first, then the bundled entries ([`builtin_acp_agents`]).
+/// The in-process `builtin` engine is not an agent; its callers list it
+/// first themselves.
+///
+/// The order is what every picker and the Settings rows render. Being
+/// recommended (Claude Code) is a badge in Settings and the target of the
+/// "nothing installed yet" reminder — it no longer moves an entry to the
+/// front, so the owner's own agents are what they see first.
 pub fn registry_agents() -> Vec<AcpAgentConfig> {
-    registry().lock().expect("acp registry poisoned").clone()
+    let mut agents = registry().lock().expect("acp registry poisoned").clone();
+    sort_user_added_first(&mut agents, |a| &a.key);
+    agents
+}
+
+/// Bundled entries last, in their shipped order; everything else keeps its
+/// relative order (stable). Decided by key so a copy of a bundled entry stored
+/// in the owner's list (an edited env, say) sorts with the bundled ones.
+pub fn sort_user_added_first<T>(items: &mut [T], key: impl Fn(&T) -> &str) {
+    let shipped = builtin_acp_agents();
+    items.sort_by_key(|item| {
+        let k = key(item);
+        // Non-bundled keys share one rank, so the stable sort keeps their order.
+        let rank = shipped
+            .iter()
+            .position(|a| a.key == k)
+            .unwrap_or(usize::MAX);
+        (rank != usize::MAX, rank)
+    });
+}
+
+/// Where an entry came from, for display: one of the `SOURCE_*` values. An
+/// entry without a stored source is the bundled agent when its key is one of
+/// the bundled keys, otherwise custom.
+pub fn agent_source(agent: &AcpAgentConfig) -> &'static str {
+    inferred_source(&agent.key, agent.source.as_deref(), false)
+}
+
+/// The source to give an entry that has none: its stored value when present,
+/// `builtin` for a bundled key, `catalog` when `in_catalog` says the key is
+/// an id of the current catalog, else `custom`.
+pub fn inferred_source(key: &str, stored: Option<&str>, in_catalog: bool) -> &'static str {
+    if let Some(s) = stored {
+        return match s {
+            SOURCE_BUILTIN => SOURCE_BUILTIN,
+            SOURCE_CATALOG => SOURCE_CATALOG,
+            _ => SOURCE_CUSTOM,
+        };
+    }
+    if is_builtin_key(key) {
+        SOURCE_BUILTIN
+    } else if in_catalog {
+        SOURCE_CATALOG
+    } else {
+        SOURCE_CUSTOM
+    }
+}
+
+/// Startup backfill: entries persisted before `source` existed and whose key
+/// is an id of the current catalog are marked `catalog` (a non-bundled key is
+/// never guessed to be bundled). Returns whether anything changed; the
+/// caller persists the reclassified entries.
+pub fn backfill_catalog_sources(catalog: &[AcpCatalogEntry]) -> bool {
+    let mut reg = registry().lock().expect("acp registry poisoned");
+    let mut changed = false;
+    for agent in reg.iter_mut() {
+        if agent.source.is_some() || is_builtin_key(&agent.key) {
+            continue;
+        }
+        if catalog.iter().any(|e| e.id == agent.key) {
+            agent.source = Some(SOURCE_CATALOG.into());
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Look up one agent by full engine id ("acp/gemini").
@@ -2278,51 +2603,353 @@ pub fn agent_by_key(key: &str) -> Option<AcpAgentConfig> {
         .cloned()
 }
 
-/// Display name for an engine id ("acp/gemini" -> "Gemini CLI").
+/// Display name for an engine id ("acp/gemini" -> "Gemini"): the registry
+/// entry's label without a transport suffix ([`tidy_agent_name`]).
 pub fn display_name_for(engine_id: &str) -> String {
     acp_key_of(engine_id)
         .and_then(agent_by_key)
-        .map(|a| a.label)
+        .map(|a| a.display_name().to_string())
         .unwrap_or_else(|| engine_id.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Startup auto-enable — detect installed agents and enable them
+// ---------------------------------------------------------------------------
+
+/// npx/uvx-distributed catalog agents resolve their package on demand, so
+/// "installed" has no meaning for them — auto-enabling every one of them would
+/// flood the picker with agents the user never touched.
+fn is_package_runner(command: &str) -> bool {
+    command == "npx" || command == "uvx"
+}
+
+/// Fold auto-detected, installed binary catalog agents into the registry —
+/// without resurrecting an agent the owner explicitly disabled.
+///
+/// Pure decision function (unit-tested): the async wrapper does the network
+/// fetch + binary probing, and this just decides which entries to add.
+///
+/// - `catalog`: the current catalog. Only `launchable` binary entries with a
+///   non-empty `command` are candidates — npx/uvx agents are launchable on
+///   demand and are never auto-enabled.
+/// - `existing`: the current registry. A key already present keeps its stored
+///   `enabled` flag — an `enabled:false` entry is the owner's explicit choice
+///   and wins over auto-enable.
+/// - `installed`: catalog commands found on PATH by the caller.
+pub fn catalog_auto_enable_entries(
+    catalog: &[AcpCatalogEntry],
+    existing: &[AcpAgentConfig],
+    installed: &HashSet<String>,
+) -> Vec<AcpAgentConfig> {
+    let existing_keys: HashSet<&str> = existing.iter().map(|a| a.key.as_str()).collect();
+    let mut additions = Vec::new();
+    for e in catalog {
+        if e.command.is_empty() || !e.launchable || is_package_runner(&e.command) {
+            continue;
+        }
+        if existing_keys.contains(e.id.as_str()) {
+            continue; // already enabled OR explicitly disabled — never override
+        }
+        if !installed.contains(&e.command) {
+            continue;
+        }
+        additions.push(AcpAgentConfig {
+            key: e.id.clone(),
+            label: e.name.clone(),
+            command: e.command.clone(),
+            args: e.args.clone(),
+            env: HashMap::new(),
+            probe_message: "ping".into(),
+            enabled: true,
+            source: Some(SOURCE_CATALOG.into()),
+        });
+    }
+    additions
+}
+
+/// Startup auto-enable: given an already-fetched catalog (best-effort; callers
+/// pass the last-known catalog or none), return the registry entries for
+/// installed, not-yet-configured binary agents the owner hasn't disabled. The
+/// caller merges these into the registry and persists them.
+pub async fn auto_enable_installed(catalog: &[AcpCatalogEntry]) -> Vec<AcpAgentConfig> {
+    let existing = registry_agents();
+    let mut installed: HashSet<String> = HashSet::new();
+    for e in catalog {
+        if e.command.is_empty() || !e.launchable || is_package_runner(&e.command) {
+            continue;
+        }
+        // Re-probe (cheap: the login-shell PATH lookup is TTL-cached in shared)
+        // so a binary installed between the catalog fetch and now still shows.
+        if shared::find_binary_with_shell(&[&e.command], &e.name)
+            .await
+            .is_ok()
+        {
+            installed.insert(e.command.clone());
+        }
+    }
+    catalog_auto_enable_entries(catalog, &existing, &installed)
+}
+
+// ---------------------------------------------------------------------------
+// Install / login guidance — "is the CLI installed, and how do I get it?"
+//
+// Every ACP agent is driven by a CLI the user must have on the machine. The
+// functions here are pure and answer the three questions the UI asks: which
+// binaries count as "installed", what one-click install command gets them,
+// and which agent to recommend when nothing is installed yet.
+// ---------------------------------------------------------------------------
+
+/// The native CLI an ACP registry key stands for (`claude` for the Claude
+/// Agent SDK adapter, `codex` for Codex ACP, …). Covers the built-in entries
+/// and the official catalog's ids for the same agents, so `acp/claude-acp`
+/// (enabled from the catalog) gets the same install/login guidance as
+/// `acp/claude`. `None` for every other agent. The returned name keys the
+/// install command, the login command and the binary names below.
+pub fn native_cli_key(key: &str) -> Option<&'static str> {
+    match key {
+        "claude" | "claude-acp" => Some("claude"),
+        "codex" | "codex-acp" => Some("codex"),
+        "codebuddy" | "codebuddy-code" => Some("codebuddy"),
+        "cursor" => Some("cursor"),
+        _ => None,
+    }
+}
+
+/// Binary names that resolve to a native agent CLI (see [`native_cli_key`]).
+pub fn native_cli_binary_names(engine_id: &str) -> &'static [&'static str] {
+    match engine_id {
+        "claude" => &["claude"],
+        "codex" => &["codex"],
+        "codebuddy" => &["codebuddy", "cbc"],
+        "cursor" => &["cursor-agent", "agent"],
+        _ => &[],
+    }
+}
+
+/// One-click install command for an agent's CLI, or `None` when Pixie has no
+/// convention for it (the agent's own docs then say how): npm global for the
+/// npm-distributed CLIs, the vendor's installer script for Cursor. Gemini is
+/// npm-distributed too, so it takes the npm global convention.
+pub fn install_command_for(key: &str) -> Option<&'static str> {
+    match native_cli_key(key) {
+        Some("claude") => Some("npm install -g @anthropic-ai/claude-code"),
+        Some("codex") => Some("npm install -g @openai/codex"),
+        Some("codebuddy") => Some("npm install -g @tencent-ai/codebuddy-code"),
+        Some("cursor") => Some("curl https://cursor.com/install -fsS | bash"),
+        _ => match key {
+            "gemini" => Some("npm install -g @google/gemini-cli"),
+            _ => None,
+        },
+    }
+}
+
+/// The command the user runs to authenticate the CLI after install. For the
+/// agents with a native CLI ([`native_cli_key`]) [`spawn_login`] spawns it
+/// detached (it opens a browser); every other agent gets it as a hint to run
+/// in a terminal.
+pub fn login_command_for(key: &str) -> Option<&'static str> {
+    match native_cli_key(key) {
+        Some("claude") => Some("claude auth login"),
+        Some("codex") => Some("codex login"),
+        Some("codebuddy") => Some("codebuddy login"),
+        Some("cursor") => Some("cursor-agent login"),
+        _ => match key {
+            "gemini" => Some("gemini"),
+            _ => None,
+        },
+    }
+}
+
+/// Claude Code is the recommended agent: badged in Settings, and the one the
+/// "nothing installed yet" reminder points to. It is not moved to the front
+/// of the picker (see [`registry_agents`]); only the catalog listing, where
+/// the owner is choosing what to install, puts it first.
+pub fn is_recommended_key(key: &str) -> bool {
+    native_cli_key(key) == Some("claude")
+}
+
+/// Recommended entries first; everything else keeps its relative order
+/// (stable sort).
+pub fn sort_recommended_first<T>(items: &mut [T], is_recommended: impl Fn(&T) -> bool) {
+    items.sort_by_key(|item| !is_recommended(item));
+}
+
+/// Groups of binary names, every group of which must resolve before the agent
+/// can run: its launch `command` first (that's the path a status reports),
+/// plus — for adapter-launched agents — the native CLI the adapter drives and
+/// the user logs in with (`claude` for the Claude Agent SDK adapter, `codex`
+/// for Codex ACP, …). Without that CLI the agent may still
+/// *launch* through `npx`, but it cannot be logged into from Pixie, so it is
+/// reported as not installed rather than as "installed, not ready".
+pub fn required_binary_groups(key: &str, command: &str) -> Vec<Vec<String>> {
+    let mut groups = vec![vec![command.to_string()]];
+    if let Some(cli) = native_cli_key(key) {
+        let names: Vec<String> = native_cli_binary_names(cli)
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        if !names.iter().any(|n| n == command) {
+            groups.push(names);
+        }
+    }
+    groups
+}
+
+/// Which agent the "nothing installed yet" reminder should point to, given
+/// the full engine grid.
+///
+/// `Some(status)` only while **no** ACP agent is installed — once any CLI is there the reminder is noise.
+/// Among the not-installed, installable agents the recommended one (Claude
+/// Code) wins, then the first in list order. Disabled agents are never
+/// picked: their owner opted out in Settings.
+pub fn install_reminder_target(statuses: &[EngineStatus]) -> Option<&EngineStatus> {
+    let acp_capable = |s: &EngineStatus| is_acp_engine_id(&s.id);
+    if statuses.iter().any(|s| acp_capable(s) && s.available) {
+        return None;
+    }
+    let mut candidates = statuses
+        .iter()
+        .filter(|s| acp_capable(s) && !s.available && !s.disabled && s.install_command.is_some());
+    // `find` consumes up to and past a non-match, so scan a clone for the
+    // recommended row and only then fall back to the first candidate.
+    candidates
+        .clone()
+        .find(|s| s.recommended)
+        .or_else(|| candidates.next())
+}
+
+/// Instruction shown when an agent's login cannot be driven from Pixie.
+pub fn login_hint(key: &str, display_name: &str) -> String {
+    let login = login_command_for(key).unwrap_or("its login command");
+    let name = tidy_agent_name(display_name);
+    format!("{name} signs in interactively — run `{login}` in a terminal, then re-detect.")
+}
+
+/// Spawn an ACP agent's login command detached so it can open the browser for
+/// OAuth (`claude auth login`, `codex login`, …). Fire-and-forget: the
+/// frontend re-probes once the user finishes in the browser.
+///
+/// Runs the native CLI the agent's adapter drives, found on the login-shell
+/// PATH and given the same environment as an agent turn (login-shell vars +
+/// the registry entry's env, where migrated API keys and base URLs live).
+/// Agents whose login only works in an interactive TUI are a hard error
+/// carrying the instruction the UI shows — nothing is spawned.
+pub async fn spawn_login(engine_id: &str) -> Result<()> {
+    let key = acp_key_of(engine_id).context("not an ACP agent id")?;
+    let config = agent_by_key(key);
+    let display_name = config
+        .as_ref()
+        .map(|c| c.display_name().to_string())
+        .unwrap_or_else(|| key.to_string());
+    let Some(cli) = native_cli_key(key) else {
+        anyhow::bail!("{}", login_hint(key, &display_name));
+    };
+    let names = native_cli_binary_names(cli);
+    let binary = shared::find_binary_with_shell(names, cli).await?;
+    let mut env = shared::collect_env(key, env_prefixes_for(key), shared::ENV_EXACT).await;
+    if let Some(config) = &config {
+        for (k, v) in &config.env {
+            if !v.is_empty() {
+                env.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    // The command's own word is the program (resolved above); the rest are
+    // its arguments — e.g. "claude auth login" → `claude` + ["auth", "login"].
+    let args: Vec<String> = login_command_for(cli)
+        .unwrap_or("login")
+        .split_whitespace()
+        .skip(1)
+        .map(str::to_string)
+        .collect();
+    shared::spawn_detached(binary, &args, &env).await
 }
 
 // ---------------------------------------------------------------------------
 // Availability check + probe
 // ---------------------------------------------------------------------------
 
-/// Cheap check: binary exists and runs. Full readiness probing (a real ping
-/// turn) reuses the interactive path; the probe child approach used by CLIs
-/// doesn't map cleanly onto ACP's handshake, so availability is binary-level
-/// and `auth_state` flips to Ready after the first successful session.
-pub async fn check_available(config: &AcpAgentConfig) -> super::EngineStatus {
-    match shared::find_binary(&[&config.command], &config.label) {
-        Ok(path) => {
-            let version = None; // ACP has no --version convention; skip.
-            EngineStatus::basic(
-                &acp_engine_id(&config.key),
-                &config.label,
-                true,
-                version,
-                Some(path.to_string_lossy().to_string()),
-                None,
-            )
-        }
-        Err(e) => EngineStatus::basic(
-            &acp_engine_id(&config.key),
-            &config.label,
+/// Cheap check: the agent's CLI is installed. Every binary group from
+/// [`required_binary_groups`] must resolve through the login-shell-aware
+/// discovery, so a CLI installed in the user's shell profile counts and a
+/// freshly installed one (post-install cache invalidation) is seen at once.
+/// Full readiness probing (a real ping turn) reuses the interactive path; so
+/// availability is binary-level and `auth_state` flips to Ready after the
+/// first successful session.
+///
+/// Never cached negatively: each call re-probes, and the status also carries
+/// the install/login guidance the Settings and picker hints render.
+pub async fn check_available(config: &AcpAgentConfig) -> EngineStatus {
+    let id = acp_engine_id(&config.key);
+    let name = config.display_name();
+    let with_guidance = |mut status: EngineStatus| {
+        status.install_command = install_command_for(&config.key).map(str::to_string);
+        status.login_command = login_command_for(&config.key).map(str::to_string);
+        status.recommended = is_recommended_key(&config.key);
+        status.source = Some(agent_source(config).to_string());
+        status
+    };
+    if !config.enabled {
+        let mut status = EngineStatus::basic(
+            &id,
+            name,
             false,
             None,
             None,
-            Some(e.to_string()),
-        ),
+            Some("disabled in Settings (enable it to make it selectable)".into()),
+        );
+        status.disabled = true;
+        return with_guidance(status);
     }
+    let mut launch_path = None;
+    for (i, names) in required_binary_groups(&config.key, &config.command)
+        .into_iter()
+        .enumerate()
+    {
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        match shared::find_binary_with_shell(&name_refs, &config.label).await {
+            Ok(path) => {
+                if i == 0 {
+                    launch_path = Some(path.to_string_lossy().to_string());
+                }
+            }
+            Err(e) => {
+                return with_guidance(EngineStatus::basic(
+                    &id,
+                    name,
+                    false,
+                    None,
+                    None,
+                    Some(e.to_string()),
+                ));
+            }
+        }
+    }
+    with_guidance(EngineStatus::basic(
+        &id,
+        name,
+        true,
+        None, // ACP has no --version convention; skip.
+        launch_path,
+        None,
+    ))
 }
 
-/// Whole-probe deadline. Every await inside the probe is a pipe read with no
-/// intrinsic timeout; an agent that accepts `initialize` but never answers
-/// `session/new` (pi-acp vs an old `pi` release, historically) would hang the
-/// probe forever and leak the child.
-pub const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Budget for `initialize` + `session/new`. A healthy agent finishes in
+/// 1–3 s; an npx-distributed one can take ~10 s to start cold. Anything still
+/// handshaking after this is treated as hung rather than kept waiting.
+pub const PROBE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Budget for the ping turn itself, once a session is open. Logged-in agents
+/// answer in 1–15 s; an agent that accepted the session but never completes
+/// the turn (codex-acp, kiro-cli on this machine) is cut off here.
+pub const PROBE_TURN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Whole-probe deadline: the two phase budgets plus slack for the spawn and
+/// teardown. The hard stop — an agent that accepts `initialize` but never
+/// answers `session/new` would otherwise hang the probe forever and leak the
+/// child.
+pub const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(50);
 
 /// Spawn the agent, run initialize + session/new + a tiny prompt, and classify
 /// the outcome. Real readiness probe for the ACP path.
@@ -2385,6 +3012,29 @@ fn kill_probe_process_group(probe_pid: &StdMutex<Option<u32>>) {
 #[cfg(not(unix))]
 fn kill_probe_process_group(_probe_pid: &StdMutex<Option<u32>>) {}
 
+/// A phase budget ran out: SIGKILL the probe's process group (npx/npm
+/// wrappers orphan the real agent on a plain SIGTERM) and reap the child.
+async fn abort_hung_probe(session: &mut AcpSession, probe_pid: &StdMutex<Option<u32>>, key: &str) {
+    log::warn!("[probe] acp/{key}: phase timed out, killing its process group");
+    kill_probe_process_group(probe_pid);
+    session.kill().await;
+}
+
+/// A timed-out probe always settles as `Error` — never `Unknown` — so a row
+/// cannot stay on "checking" once the budget is spent. Shared by the two
+/// phase timeouts; `phase` names where the time went.
+fn probe_timeout(phase: &str, budget: Duration) -> ProbeOutcome {
+    ProbeOutcome {
+        state: AuthState::Error,
+        error: Some(format!(
+            "probe timed out after {}s in the {} (agent did not answer)",
+            budget.as_secs(),
+            phase
+        )),
+        raw_output: None,
+    }
+}
+
 async fn probe_agent_inner(
     config: AcpAgentConfig,
     cwd: Option<&str>,
@@ -2406,14 +3056,27 @@ async fn probe_agent_inner(
             };
         }
     };
-    if let Err(e) = session.ensure_session(cwd, None, &[]).await {
+    // Phase 1 — the handshake (initialize + session/new) under its own, short
+    // budget, so a hung handshake costs seconds, not the whole probe window.
+    let setup = match tokio::time::timeout(
+        PROBE_HANDSHAKE_TIMEOUT,
+        session.ensure_session(cwd, None, &[]),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            abort_hung_probe(&mut session, &probe_pid, &config.key).await;
+            return probe_timeout("ACP handshake", PROBE_HANDSHAKE_TIMEOUT);
+        }
+    };
+    if let Err(e) = setup {
         let diagnosis = session.stderr_tail();
         session.kill().await;
-        return ProbeOutcome {
-            state: AuthState::NotAuthenticated,
-            error: Some(format!("session setup failed: {e}. {diagnosis}")),
-            raw_output: None,
-        };
+        // Most CLIs refuse session/new when signed out ("please run `login`"),
+        // which classifies as NotAuthenticated; a setup failure for any other
+        // reason is an Error, not a request to log in again.
+        return ProbeOutcome::from_message(&format!("session setup failed: {e}. {diagnosis}"));
     }
     let prompt_id = match session.send_message(&config.probe_message, &[]).await {
         Ok(id) => id,
@@ -2426,13 +3089,29 @@ async fn probe_agent_inner(
             };
         }
     };
+    // Phase 2 — the ping turn, under its own budget.
     let ctx = session.turn_ctx();
-    let outcome = read_acp_turn(&ctx, prompt_id, |_| {}, || false, || {}).await;
+    let outcome = match tokio::time::timeout(
+        PROBE_TURN_TIMEOUT,
+        read_acp_turn(&ctx, prompt_id, |_| {}, || false, || {}),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            ctx.cancel_pending_permissions().await;
+            abort_hung_probe(&mut session, &probe_pid, &config.key).await;
+            return probe_timeout("ping turn", PROBE_TURN_TIMEOUT);
+        }
+    };
     ctx.cancel_pending_permissions().await;
     session.kill().await;
 
     match outcome {
         TurnOutcome::Done(_) => ProbeOutcome::ready(),
+        // A session that opened but whose turn failed with an auth-shaped
+        // message is "installed, not logged in" — the same reading the
+        // frontend gives this state.
         TurnOutcome::Errored(msg) => ProbeOutcome::from_message(&msg),
         TurnOutcome::Stopped { .. } => ProbeOutcome::ready(),
         TurnOutcome::Crashed { reason, .. } => ProbeOutcome {
@@ -2693,25 +3372,24 @@ mod tests {
     }
 
     #[test]
-    fn maps_compaction_in_progress_without_boundary() {
+    fn maps_compaction_in_progress() {
         let env = envelope(json!({"update": {
             "sessionUpdate": "compaction_update",
             "compactionId": "c1",
             "status": "in_progress",
         }}));
         let events = map_session_update(&env).expect("events");
+        assert_eq!(
+            events.len(),
+            1,
+            "in_progress carries no boundary: {events:?}"
+        );
         match &events[0] {
             NormalizedEvent::CompactionStatus { status, .. } => {
                 assert_eq!(status, "in_progress");
             }
             other => panic!("expected CompactionStatus, got {other:?}"),
         }
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(e, NormalizedEvent::CompactBoundary { .. })),
-            "in_progress must not mark the chat boundary"
-        );
     }
 
     #[test]
@@ -2813,8 +3491,13 @@ mod tests {
         }
     }
 
+    /// The registry is process-global: the tests that replace it with
+    /// `load_registry` take turns, or one test's entries vanish mid-assert.
+    static REGISTRY_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+
     #[test]
     fn registry_merges_user_over_builtin_and_rejects_invalid() {
+        let _guard = REGISTRY_TEST_LOCK.lock().expect("registry test lock");
         load_registry(vec![
             AcpAgentConfig {
                 key: "  ".into(),
@@ -2823,6 +3506,19 @@ mod tests {
                 args: vec![],
                 env: HashMap::new(),
                 probe_message: "ping".into(),
+                enabled: true,
+                source: None,
+            },
+            // An edited copy of a bundled entry, stored ahead of its siblings.
+            AcpAgentConfig {
+                key: "gemini".into(),
+                label: "Gemini CLI".into(),
+                command: "gemini".into(),
+                args: vec!["--experimental-acp".into()],
+                env: HashMap::new(),
+                probe_message: "ping".into(),
+                enabled: true,
+                source: Some(SOURCE_BUILTIN.into()),
             },
             AcpAgentConfig {
                 key: "myagent".into(),
@@ -2831,6 +3527,8 @@ mod tests {
                 args: vec!["--acp".into()],
                 env: HashMap::new(),
                 probe_message: "ping".into(),
+                enabled: true,
+                source: None,
             },
         ]);
         let agents = registry_agents();
@@ -2839,9 +3537,104 @@ mod tests {
             .any(|a| a.key == "myagent" && a.label == "myagent"));
         // builtin gemini is always re-added
         assert!(agents.iter().any(|a| a.key == "gemini"));
+        // The owner's agent is listed first; the bundled entries — including
+        // the recommended Claude Code — follow in their shipped order.
+        let keys: Vec<&str> = agents.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(keys[0], "myagent");
+        assert_eq!(
+            keys[1..],
+            ["claude", "codex", "codebuddy", "cursor", "gemini"]
+        );
         // normalize resolves registry ids
         assert!(normalize_engine_id("acp/myagent").is_ok());
         assert!(normalize_engine_id("acp/nonexistent").is_err());
+    }
+
+    fn stored(key: &str, label: &str, command: &str) -> AcpAgentConfig {
+        AcpAgentConfig {
+            key: key.into(),
+            label: label.into(),
+            command: command.into(),
+            args: vec![],
+            env: HashMap::new(),
+            probe_message: "ping".into(),
+            enabled: true,
+            source: Some(SOURCE_BUILTIN.into()),
+        }
+    }
+
+    #[test]
+    fn tidy_name_strips_transport_suffixes() {
+        assert_eq!(tidy_agent_name("pi ACP"), "pi");
+        assert_eq!(tidy_agent_name("Kiro CLI"), "Kiro");
+        assert_eq!(tidy_agent_name("Gemini CLI"), "Gemini");
+        assert_eq!(tidy_agent_name("crow-cli"), "crow");
+        assert_eq!(tidy_agent_name("Crow (CLI)"), "Crow");
+        assert_eq!(tidy_agent_name("Foo (ACP)"), "Foo");
+        assert_eq!(tidy_agent_name("Foo CLI ACP"), "Foo");
+        assert_eq!(tidy_agent_name("  Kiro CLI  "), "Kiro");
+        // Plain product names are left alone — including the ones that
+        // merely contain a transport word in the middle.
+        assert_eq!(tidy_agent_name("Claude Code"), "Claude Code");
+        assert_eq!(tidy_agent_name("OpenAI Codex"), "OpenAI Codex");
+        assert_eq!(tidy_agent_name("Codex CLI Extra"), "Codex CLI Extra");
+        // A name that is nothing but a suffix is kept whole, never emptied.
+        assert_eq!(tidy_agent_name("CLI"), "CLI");
+        assert_eq!(tidy_agent_name(" ACP "), "ACP");
+    }
+
+    #[test]
+    fn bundled_labels_are_code_owned_custom_labels_are_not() {
+        let _guard = REGISTRY_TEST_LOCK.lock().expect("registry test lock");
+        load_registry(vec![
+            // Stored copies of bundled entries, written by an older build
+            // under their older shipped names.
+            stored("gemini", "Gemini CLI", "gemini"),
+            stored("cursor", "Cursor Agent", "cursor-agent"),
+            // The owner's own agents keep the label they were given.
+            stored("kiro", "Kiro CLI", "kiro-cli"),
+            stored("pi-acp", "pi ACP", "npx"),
+        ]);
+        let by_key = |k: &str| agent_by_key(k).expect("in registry");
+        assert_eq!(by_key("gemini").label, "Gemini");
+        assert_eq!(by_key("cursor").label, "Cursor");
+        assert_eq!(by_key("codex").label, "Codex");
+        assert_eq!(by_key("claude").label, "Claude Code");
+        // Stored as written; shown tidy.
+        assert_eq!(by_key("kiro").label, "Kiro CLI");
+        assert_eq!(by_key("kiro").display_name(), "Kiro");
+        assert_eq!(by_key("pi-acp").label, "pi ACP");
+        assert_eq!(by_key("pi-acp").display_name(), "pi");
+        // Every name the status grid carries is tidy.
+        assert_eq!(display_name_for("acp/kiro"), "Kiro");
+        assert_eq!(display_name_for("acp/gemini"), "Gemini");
+    }
+
+    #[test]
+    fn bundled_agents_are_enabled_from_an_empty_config() {
+        let _guard = REGISTRY_TEST_LOCK.lock().expect("registry test lock");
+        // Cold start with no network and no catalog: the bundled agents are
+        // in the registry, enabled, under their tidy names — so every one
+        // whose CLI is found is selectable without any auto-enable step.
+        load_registry(Vec::new());
+        for a in builtin_acp_agents() {
+            let loaded = agent_by_key(&a.key).expect("bundled agent is always in the registry");
+            assert!(loaded.enabled, "{} must start enabled", a.key);
+            assert_eq!(loaded.label, a.label);
+            assert_eq!(loaded.display_name(), a.label, "{} is shipped tidy", a.key);
+        }
+        // The decision function adds nothing when the catalog is empty, and
+        // leaves every existing `enabled` flag exactly as it is.
+        let existing = registry_agents();
+        assert!(catalog_auto_enable_entries(&[], &existing, &HashSet::new()).is_empty());
+        assert!(registry_agents().iter().all(|a| a.enabled));
+        // An explicit owner disable survives the auto-enable pass.
+        let mut disabled = agent("kiro", "kiro-cli", false);
+        disabled.source = Some(SOURCE_CATALOG.into());
+        let catalog = vec![catalog_entry("kiro", "kiro-cli", true)];
+        let additions =
+            catalog_auto_enable_entries(&catalog, &[disabled], &["kiro-cli".into()].into());
+        assert!(additions.is_empty());
     }
 
     #[test]
@@ -2874,6 +3667,317 @@ mod tests {
         assert_eq!(acp_engine_id("gemini"), "acp/gemini");
     }
 
+    fn agent(key: &str, command: &str, enabled: bool) -> AcpAgentConfig {
+        AcpAgentConfig {
+            key: key.into(),
+            label: key.into(),
+            command: command.into(),
+            args: vec![],
+            env: HashMap::new(),
+            probe_message: "ping".into(),
+            enabled,
+            source: None,
+        }
+    }
+
+    fn catalog_entry(id: &str, command: &str, launchable: bool) -> AcpCatalogEntry {
+        AcpCatalogEntry {
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            version: String::new(),
+            icon: String::new(),
+            command: command.into(),
+            args: vec![],
+            launchable,
+            recommended: is_recommended_key(id),
+        }
+    }
+
+    /// A grid row with the cheap-check fields the reminder decision reads.
+    fn row(id: &str, available: bool, install: bool) -> super::EngineStatus {
+        let mut s = super::EngineStatus::basic(id, id, available, None, None, None);
+        s.install_command = install.then(|| format!("install {id}"));
+        s.recommended = acp_key_of(id).is_some_and(is_recommended_key);
+        s
+    }
+
+    #[test]
+    fn auto_enable_adds_installed_catalog_agent() {
+        let catalog = vec![catalog_entry("opencode", "opencode", true)];
+        let existing: Vec<AcpAgentConfig> = vec![];
+        let installed: HashSet<String> = ["opencode".to_string()].into();
+        let additions = catalog_auto_enable_entries(&catalog, &existing, &installed);
+        assert_eq!(additions.len(), 1);
+        assert_eq!(additions[0].key, "opencode");
+        assert!(additions[0].enabled);
+    }
+
+    #[test]
+    fn auto_enable_skips_not_installed_and_not_launchable() {
+        let catalog = vec![
+            catalog_entry("opencode", "opencode", true),
+            catalog_entry("devin", "devin", false),
+            catalog_entry("goose", "goose", true),
+        ];
+        let existing: Vec<AcpAgentConfig> = vec![];
+        let installed: HashSet<String> = ["opencode".to_string()].into();
+        let additions = catalog_auto_enable_entries(&catalog, &existing, &installed);
+        let keys: Vec<&str> = additions.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(keys, vec!["opencode"]);
+    }
+
+    #[test]
+    fn auto_enable_skips_package_runners() {
+        // npx/uvx agents are launchable on demand; auto-enabling all of them
+        // would flood the picker. They must never be auto-enabled.
+        let catalog = vec![
+            catalog_entry("bob", "npx", true),
+            catalog_entry("dirac", "uvx", true),
+            catalog_entry("opencode", "opencode", true),
+        ];
+        let existing: Vec<AcpAgentConfig> = vec![];
+        let installed: HashSet<String> =
+            ["npx".to_string(), "uvx".to_string(), "opencode".to_string()].into();
+        let additions = catalog_auto_enable_entries(&catalog, &existing, &installed);
+        let keys: Vec<&str> = additions.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(keys, vec!["opencode"]);
+    }
+
+    #[test]
+    fn auto_enable_respects_explicit_disable() {
+        // The owner previously disabled `opencode`; it must NOT be re-enabled at
+        // startup even though the binary is on PATH.
+        let catalog = vec![catalog_entry("opencode", "opencode", true)];
+        let existing = vec![agent("opencode", "opencode", false)];
+        let installed: HashSet<String> = ["opencode".to_string()].into();
+        let additions = catalog_auto_enable_entries(&catalog, &existing, &installed);
+        assert!(
+            additions.is_empty(),
+            "disabled agent must not be resurrected"
+        );
+    }
+
+    #[test]
+    fn auto_enable_respects_enabled_existing_entry() {
+        // Already-configured (enabled) entries are never duplicated.
+        let catalog = vec![catalog_entry("opencode", "opencode", true)];
+        let existing = vec![agent("opencode", "opencode", true)];
+        let installed: HashSet<String> = ["opencode".to_string()].into();
+        assert!(catalog_auto_enable_entries(&catalog, &existing, &installed).is_empty());
+    }
+
+    // -----------------------------------------------------------------
+    // Install / login guidance
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn required_binaries_include_the_native_cli_for_adapter_launches() {
+        // The Claude alias launches through `npx`, but the adapter drives the
+        // Claude Code CLI the user logs in with — both must be present.
+        assert_eq!(
+            required_binary_groups("claude", "npx"),
+            vec![vec!["npx".to_string()], vec!["claude".to_string()]]
+        );
+        assert_eq!(
+            required_binary_groups("claude-acp", "npx"),
+            vec![vec!["npx".to_string()], vec!["claude".to_string()]],
+            "the catalog id of the same agent gets the same requirement"
+        );
+        assert_eq!(
+            required_binary_groups("codebuddy", "npx"),
+            vec![
+                vec!["npx".to_string()],
+                vec!["codebuddy".to_string(), "cbc".to_string()]
+            ]
+        );
+        // A bare binary launch config is its own requirement, listed once.
+        assert_eq!(
+            required_binary_groups("cursor", "cursor-agent"),
+            vec![vec!["cursor-agent".to_string()]]
+        );
+        // Agents with no native CLI (gemini, user-added, catalog) only need
+        // their launch command — npx/uvx ones stay "installed" when the
+        // package runner is.
+        assert_eq!(
+            required_binary_groups("gemini", "gemini"),
+            vec![vec!["gemini".to_string()]]
+        );
+        assert_eq!(
+            required_binary_groups("bob", "npx"),
+            vec![vec!["npx".to_string()]]
+        );
+    }
+
+    #[test]
+    fn install_command_follows_the_native_convention() {
+        // Same command `install_engine` always ran for the native engine.
+        assert_eq!(
+            install_command_for("claude"),
+            Some("npm install -g @anthropic-ai/claude-code")
+        );
+        assert_eq!(
+            install_command_for("claude-acp"),
+            install_command_for("claude"),
+            "catalog id and alias install the same CLI"
+        );
+        assert_eq!(
+            install_command_for("cursor"),
+            Some("curl https://cursor.com/install -fsS | bash")
+        );
+        // No prior convention in the repo: npm-distributed, so it takes the
+        // Claude Code convention (npm global).
+        assert_eq!(
+            install_command_for("gemini"),
+            Some("npm install -g @google/gemini-cli")
+        );
+        assert_eq!(install_command_for("opencode"), None);
+        assert_eq!(install_command_for("bob"), None);
+    }
+
+    #[test]
+    fn recommended_is_claude_code() {
+        assert!(is_recommended_key("claude"));
+        assert!(is_recommended_key("claude-acp"));
+        assert!(!is_recommended_key("codex"));
+        assert!(!is_recommended_key("gemini"));
+    }
+
+    #[test]
+    fn user_added_agents_sort_before_the_bundled_ones() {
+        // Bundled copies stored out of order still land in shipped order.
+        let mut keys = vec!["gemini", "claude", "kiro", "pi-acp", "codebuddy"];
+        sort_user_added_first(&mut keys, |k| k);
+        // Registry order is kept within each group; a bundled key sorts last
+        // wherever it was stored.
+        assert_eq!(
+            keys,
+            vec!["kiro", "pi-acp", "claude", "codebuddy", "gemini"]
+        );
+        let mut custom_only = vec!["kiro", "pi-acp"];
+        sort_user_added_first(&mut custom_only, |k| k);
+        assert_eq!(custom_only, vec!["kiro", "pi-acp"]);
+    }
+
+    #[test]
+    fn agent_source_derives_from_the_key_when_not_recorded() {
+        // Recorded values win.
+        assert_eq!(
+            inferred_source("pi-acp", Some(SOURCE_CUSTOM), true),
+            SOURCE_CUSTOM
+        );
+        // Not recorded: the bundled keys are bundled.
+        assert_eq!(inferred_source("claude", None, false), SOURCE_BUILTIN);
+        assert_eq!(inferred_source("pi-acp", None, true), SOURCE_CATALOG);
+        assert_eq!(inferred_source("kiro", None, false), SOURCE_CUSTOM);
+        // A catalog id never makes a bundled key "catalog".
+        assert_eq!(inferred_source("claude-acp", None, true), SOURCE_CATALOG);
+        // agent_source on a real entry.
+        let mut e = agent("pi-acp", "npx", true);
+        assert_eq!(agent_source(&e), SOURCE_CUSTOM);
+        e.source = Some(SOURCE_CATALOG.into());
+        assert_eq!(agent_source(&e), SOURCE_CATALOG);
+    }
+
+    #[test]
+    fn catalog_auto_enable_records_the_catalog_source() {
+        let catalog = vec![catalog_entry("opencode", "opencode", true)];
+        let additions =
+            catalog_auto_enable_entries(&catalog, &[], &["opencode".to_string()].into());
+        assert_eq!(additions[0].source.as_deref(), Some(SOURCE_CATALOG));
+    }
+
+    #[test]
+    fn a_timed_out_probe_settles_as_an_error() {
+        let outcome = probe_timeout("ping turn", PROBE_TURN_TIMEOUT);
+        assert_eq!(outcome.state, AuthState::Error);
+        let msg = outcome.error.unwrap();
+        assert!(msg.contains("20s") && msg.contains("ping turn"), "{msg}");
+        // The phase budgets fit inside the whole-probe deadline.
+        assert!(PROBE_HANDSHAKE_TIMEOUT + PROBE_TURN_TIMEOUT < PROBE_TOTAL_TIMEOUT);
+    }
+
+    #[test]
+    fn recommended_sorting_moves_claude_first_and_keeps_the_rest() {
+        let mut keys = vec!["gemini", "codex", "claude-acp", "opencode", "claude"];
+        sort_recommended_first(&mut keys, |k| is_recommended_key(k));
+        assert_eq!(
+            keys,
+            vec!["claude-acp", "claude", "gemini", "codex", "opencode"]
+        );
+        // Already first: a no-op.
+        let mut ordered = vec!["claude", "gemini"];
+        sort_recommended_first(&mut ordered, |k| is_recommended_key(k));
+        assert_eq!(ordered, vec!["claude", "gemini"]);
+    }
+
+    #[test]
+    fn reminder_points_to_claude_when_nothing_is_installed() {
+        let grid = vec![
+            row("builtin", true, false),
+            row("acp/gemini", false, true),
+            row("acp/codex", false, true),
+            row("acp/claude", false, true),
+        ];
+        let target = install_reminder_target(&grid).expect("a reminder is due");
+        assert_eq!(
+            target.id, "acp/claude",
+            "Claude Code is the recommended install"
+        );
+    }
+
+    #[test]
+    fn reminder_is_silent_once_any_acp_cli_is_installed() {
+        // Gemini is there: the user has an agent; no nudge. (Builtin alone
+        // does not count — it is not an ACP agent.)
+        let grid = vec![
+            row("builtin", true, false),
+            row("acp/gemini", true, false),
+            row("acp/claude", false, true),
+        ];
+        assert!(install_reminder_target(&grid).is_none());
+    }
+
+    #[test]
+    fn reminder_skips_disabled_agents_and_falls_back_to_first_installable() {
+        // The owner switched Claude off: never nudge them back to it; point
+        // at the next installable agent instead.
+        let mut claude = row("acp/claude", false, true);
+        claude.disabled = true;
+        let grid = vec![
+            row("builtin", true, false),
+            claude,
+            row("acp/custom", false, false),
+            row("acp/gemini", false, true),
+        ];
+        let target = install_reminder_target(&grid).expect("gemini is installable");
+        assert_eq!(target.id, "acp/gemini");
+    }
+
+    #[test]
+    fn reminder_has_nothing_to_say_without_an_installable_agent() {
+        // Only user-added agents without a known install method: nothing to
+        // offer, so no reminder (the row itself still explains the state).
+        let grid = vec![row("builtin", true, false), row("acp/custom", false, false)];
+        assert!(install_reminder_target(&grid).is_none());
+        assert!(install_reminder_target(&[]).is_none());
+    }
+
+    #[test]
+    fn catalog_binary_names_strip_archive_dir_and_extension() {
+        assert_eq!(catalog_binary_names("./bin/devin"), vec!["devin"]);
+        assert_eq!(
+            catalog_binary_names(".\\dist-package\\cursor-agent"),
+            vec!["cursor-agent"]
+        );
+        assert_eq!(catalog_binary_names("amp-acp.exe"), vec!["amp-acp"]);
+        assert_eq!(
+            catalog_binary_names("./coco-1.0.73+180523.e6179a031de9-darwin-arm64/cortex"),
+            vec!["cortex"]
+        );
+        assert!(catalog_binary_names("").is_empty());
+    }
+
     // -------------------------------------------------------------------
     // Live end-to-end tests against a real ACP agent. These spawn the
     // actual `claude-agent-acp` wrapper (which shells out to a real
@@ -2887,7 +3991,6 @@ mod tests {
     #[cfg(test)]
     mod acp_e2e {
         use super::*;
-        use crate::engine::persistent::TurnOutcome;
         use std::sync::Arc;
         use tokio::sync::Mutex as TokioMutex;
 
@@ -2902,6 +4005,8 @@ mod tests {
                 ],
                 env: HashMap::new(),
                 probe_message: "ping".into(),
+                enabled: true,
+                source: None,
             }
         }
 
@@ -2980,19 +4085,12 @@ mod tests {
             // Thinking is model-behavior dependent — the agent may skip it on a
             // trivial prompt. Absence is not a failure (the offline mapping
             // tests already cover thought-chunk → ThinkingText); just report
-            // what arrived, and require that thinking, when present, is text
-            // (non-empty), since the mapping never emits ThinkingTokens for ACP.
+            // what arrived.
             let thinking_chunks = events
                 .iter()
                 .filter(|e| matches!(e, NormalizedEvent::ThinkingText { .. }))
                 .count();
             println!("thinking chunks seen: {thinking_chunks}");
-            assert!(
-                !events
-                    .iter()
-                    .any(|e| matches!(e, NormalizedEvent::ThinkingTokens { .. })),
-                "ACP mapping should never emit ThinkingTokens"
-            );
             let usage = events
                 .iter()
                 .filter_map(|e| match e {

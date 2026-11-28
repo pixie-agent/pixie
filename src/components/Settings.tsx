@@ -2,8 +2,16 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { useTranslation } from "../hooks/useTranslation";
-import type { AgentEngineId, EngineModelConfigs, AcpAgentConfig, AcpCatalogEntry } from "../types";
+import type {
+  AgentEngineId,
+  EngineModelConfigs,
+  EngineStatus,
+  AcpAgentConfig,
+  AcpCatalogEntry,
+} from "../types";
+import { engineInstallState } from "../types";
 import { useAcpAgents } from "../hooks/useAcpAgents";
+import AgentCliList from "./AgentCliList";
 import { engineLabel } from "../lib/i18nFormat";
 import {
   DEFAULT_SHORTCUTS,
@@ -182,10 +190,20 @@ const THEME_OPTIONS: { id: AppTheme; labelKey: string }[] = [
 ];
 
 interface SettingsProps {
-  /** Engines that are installed + ready; the Preferred Engine picker is limited to these. */
+  /** Engines probed ready now or remembered from an earlier session — what the
+   *  agent rows trust (a cached-ready agent is not asked to log in again). */
   readyEngineIds: AgentEngineId[];
-  defaultEngine: AgentEngineId;
-  onDefaultEngineChange: (engine: AgentEngineId) => void;
+  /** Engine grid (null while loading) — drives the per-agent install/login rows. */
+  engineStatuses: EngineStatus[] | null;
+  /** One-click install of an engine's CLI (re-checks the grid on success). */
+  installEngine: (engine: AgentEngineId) => Promise<{ success: boolean; output: string }>;
+  /** Spawn the engine's login flow (opens a browser; fire-and-forget).
+   *  Resolves null when started, else a message to show the user. */
+  engineLogin: (engine: AgentEngineId) => Promise<string | null>;
+  /** Run the readiness probe for one engine (serialized: one at a time). */
+  probeEngineStatus: (engine: AgentEngineId) => Promise<void>;
+  /** Agents with a probe in flight right now. */
+  probingEngineIds: Set<string>;
   theme: AppTheme;
   onThemeChange: (theme: AppTheme) => void;
   uiScale: UiScale;
@@ -211,12 +229,18 @@ interface SettingsProps {
   shortcuts: ShortcutsConfig;
   /** Replace the shortcuts config (persisted via config.json). */
   onShortcutsChange: (next: ShortcutsConfig) => void;
+  /** Open with this engine's environment block expanded and scrolled into
+   *  view — where the composer's "Pixie is not configured" row lands. */
+  focusEngine?: AgentEngineId | null;
 }
 
 export default function Settings({
   readyEngineIds,
-  defaultEngine,
-  onDefaultEngineChange,
+  engineStatuses,
+  installEngine,
+  engineLogin,
+  probeEngineStatus,
+  probingEngineIds,
   theme,
   onThemeChange,
   uiScale,
@@ -237,22 +261,31 @@ export default function Settings({
   backfillStatus,
   shortcuts,
   onShortcutsChange,
+  focusEngine = null,
 }: SettingsProps) {
   const { t } = useTranslation();
   const handleDragRegion = useDragRegion();
-  const { engines: allEngines } = useAcpAgents();
-  const [expandedEngines, setExpandedEngines] = useState<Record<AgentEngineId, boolean>>({
-    claude: false,
-    cursor: false,
-    codebuddy: false,
-    builtin: false,
-    codex: false,
+  const { acpAgents, refresh: refreshAcp } = useAcpAgents();
+  const [expandedEngines, setExpandedEngines] = useState<Partial<Record<AgentEngineId, boolean>>>({
+    builtin: focusEngine === "builtin",
   });
+  // The environment block a "Configure" action pointed at: expanded above,
+  // scrolled into view once mounted (the page opens at its top otherwise).
+  const focusBlockRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (focusEngine === "builtin") focusBlockRef.current?.scrollIntoView({ block: "nearest" });
+  }, [focusEngine]);
+  // Pixie's state for its block header: "not configured" until an API key is
+  // set (the same classification as the composer hint), "ready" after that.
+  // Read from the grid, never cached.
+  const builtinStatus = engineStatuses?.find((s) => s.id === "builtin");
+  const builtinUnconfigured =
+    engineInstallState(builtinStatus, readyEngineIds.includes("builtin")) === "unconfigured";
   // Draft state for a not-yet-committed custom env var per engine (key typed
   // locally so partial keys don't create junk config entries).
   const [customDrafts, setCustomDrafts] = useState<
-    Record<AgentEngineId, { key: string; value: string } | null>
-  >({ claude: null, cursor: null, codebuddy: null, builtin: null, codex: null });
+    Partial<Record<AgentEngineId, { key: string; value: string } | null>>
+  >({ builtin: null });
   // Renaming an existing custom key: oldKey -> edited key, committed on blur.
   const [renameDrafts, setRenameDrafts] = useState<Record<string, string>>({});
   // Two-step delete confirmation: the row (engine + key) awaiting confirmation.
@@ -316,29 +349,6 @@ export default function Settings({
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 grid grid-cols-1 xl:grid-cols-2 gap-x-6 gap-y-5 content-start">
-          {/* Preferred engine for new sessions */}
-          <section>
-            <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-3">
-              {t('settings.preferredEngine')}
-            </h3>
-            <select
-              value={defaultEngine}
-              onChange={(e) => onDefaultEngineChange(e.target.value as AgentEngineId)}
-              className="w-full text-sm rounded-xl px-3 py-2 bg-[var(--bg-primary)] border border-[var(--border-color)] text-[var(--text-primary)]"
-            >
-              {allEngines
-                .filter((e) => readyEngineIds.includes(e.id))
-                .map((e) => (
-                  <option key={e.id} value={e.id}>
-                    {engineLabel(e.id, t)}
-                  </option>
-                ))}
-            </select>
-            <p className="text-xs text-[var(--text-secondary)] mt-2">
-              {t('settings.preferredEngineHint')}
-            </p>
-          </section>
-
           {/* Working directory */}
           <section>
             <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-3">
@@ -501,8 +511,9 @@ export default function Settings({
             </p>
           </section>
 
-          {/* Builtin engine env (the one non-ACP engine). CLI engines' env
-              lives in each ACP agent's launch config below. */}
+          {/* Pixie (the `builtin` engine, compiled in) — its environment is
+              where the API key goes. CLI engines' env lives in each ACP
+              agent's launch config below. */}
           <section className="xl:col-span-2">
             <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-2">
               {t('settings.modelConfig')}
@@ -527,6 +538,7 @@ export default function Settings({
                 return (
                   <div
                     key={id}
+                    ref={focusEngine === "builtin" ? focusBlockRef : undefined}
                     className="bg-[var(--bg-primary)] rounded-xl border border-[var(--border-color)] overflow-hidden"
                   >
                     <button
@@ -540,6 +552,15 @@ export default function Settings({
                         <span className="text-sm font-medium text-[var(--text-primary)]">
                           {name}
                         </span>
+                        {builtinUnconfigured ? (
+                          <span className="ml-2 text-[10px] px-2 py-0.5 rounded-lg bg-amber-500/15 text-amber-300">
+                            {t("engines.notConfigured")}
+                          </span>
+                        ) : builtinStatus?.available ? (
+                          <span className="ml-2 text-[10px] px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-300">
+                            {t("settings.acpReady")}
+                          </span>
+                        ) : null}
                         {!expanded && filledCount > 0 && (
                           <span className="ml-2 text-[10px] text-[var(--text-secondary)]">
                             {t('settings.overrides', { count: filledCount })}
@@ -787,13 +808,38 @@ export default function Settings({
 
           {/* ACP agents (Agent Client Protocol registry) */}
           <section className="xl:col-span-2">
+            {/* What the owner can use: the agents installed on this machine,
+                the owner's own first, the bundled entries last; Claude Code
+                keeps its badge. Not-installed agents are listed here with
+                their install action — never in the composer's picker. */}
             <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-2">
-              {t('settings.acpAgents')}
+              {t('settings.acpCliTitle')}
             </h3>
             <p className="text-xs text-[var(--text-secondary)] mb-3">
-              {t('settings.acpAgentsHint')}
+              {t('settings.acpCliHint')}
             </p>
-            <AcpAgentsEditor t={t} />
+            <AgentCliList
+                statuses={engineStatuses}
+                readyEngineIds={readyEngineIds}
+                probingEngineIds={probingEngineIds}
+                agents={acpAgents}
+                onAgentsChanged={refreshAcp}
+                onInstall={installEngine}
+                onLogin={engineLogin}
+                onRedetect={probeEngineStatus}
+              />
+            {/* The registry editor: the technical launch configs (the one
+                place the protocol's name belongs) and the catalog to add
+                more agents from. */}
+            <div className="mt-5">
+              <h4 className="text-xs font-medium text-[var(--text-primary)] mb-1.5">
+                {t('settings.acpAgents')}
+              </h4>
+              <p className="text-[11px] text-[var(--text-secondary)] mb-2">
+                {t('settings.acpAgentsHint')}
+              </p>
+              <AcpAgentsEditor t={t} />
+            </div>
           </section>
 
           {/* System Prompt */}
@@ -1004,6 +1050,24 @@ function AcpAgentRow({
           placeholder={t('settings.acpCommandPlaceholder')}
           className={`${inputCls} flex-1`}
         />
+        <label
+          className="shrink-0 flex items-center gap-1 cursor-pointer select-none"
+          title={t('settings.acpToggleHint')}
+        >
+          <input
+            type="checkbox"
+            checked={agent.enabled !== false}
+            onChange={(e) => onChange({ ...agent, enabled: e.target.checked })}
+            className="accent-[var(--accent)]"
+          />
+          <span
+            className={`text-[10px] whitespace-nowrap ${
+              agent.enabled !== false ? "text-[var(--accent)]" : "text-[var(--text-secondary)]"
+            }`}
+          >
+            {agent.enabled !== false ? t('settings.acpEnabled') : t('settings.acpDisabled')}
+          </span>
+        </label>
         {confirming ? (
           <div className="shrink-0 flex items-center gap-1">
             <button
@@ -1085,6 +1149,11 @@ function AcpCatalogRow({
           <span className="text-[10px] font-mono text-[var(--text-secondary)]">
             v{entry.version}
           </span>
+          {entry.recommended && (
+            <span className="text-[10px] px-1.5 py-0.5 rounded-lg bg-[var(--accent)]/15 text-[var(--accent)]">
+              {t('settings.acpRecommended')}
+            </span>
+          )}
           {!entry.launchable && (
             <span className="text-[10px] text-amber-400">
               {t('settings.acpBinaryOnly')}
@@ -1192,6 +1261,7 @@ function AcpAgentsEditor({ t }: { t: TFunc }) {
         args: [],
         env: {},
         probe_message: "ping",
+        enabled: true,
       },
     ]);
   };

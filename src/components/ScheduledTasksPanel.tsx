@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import type { ScheduledTask, ScheduleSpec, TaskRunRecord, WorkspaceState, AgentEngineId } from "../types";
+import { canonicalEngineId } from "../types";
 import { useAcpAgents } from "../hooks/useAcpAgents";
 import { useDragRegion } from "../hooks/useDragRegion";
 import { useTranslation } from "../hooks/useTranslation";
@@ -66,7 +67,8 @@ function taskToDraft(t: ScheduledTask): Draft {
     minutes: t.schedule.type === "every_n_minutes" ? t.schedule.minutes : 30,
     hours: t.schedule.type === "every_n_hours" ? t.schedule.hours : 1,
     enabled: t.enabled,
-    engine: t.engine,
+    // Older tasks may carry a removed native engine id — map it onto its ACP agent.
+    engine: canonicalEngineId(t.engine) as AgentEngineId,
   };
 }
 

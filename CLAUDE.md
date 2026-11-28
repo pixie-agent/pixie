@@ -4,12 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Pixie is a **Tauri v2** desktop shell for pluggable agent CLIs (Claude Code, Cursor Agent, CodeBuddy). It ships no model of its own — it spawns an external agent process, streams its NDJSON output, and renders it as a native app. A React 19 + TypeScript frontend talks to a Rust (tokio) backend over the Tauri IPC bridge.
+Pixie is a **Tauri v2** desktop shell for pluggable agent CLIs (Claude Code, Codex, CodeBuddy, Cursor, Gemini, …) plus an in-process `builtin` engine. It ships no model of its own for the CLI agents — it spawns an external agent process speaking **ACP** (Agent Client Protocol, JSON-RPC over stdio), and renders it as a native app. A React 19 + TypeScript frontend talks to a Rust (tokio) backend over the Tauri IPC bridge.
 
-The `README.md` documents product usage and high-level architecture, but is **stale in three places** — trust this file over the README for:
-1. **There are 3 engines** (`claude`, `cursor`, `codebuddy`), not 2.
+The `README.md` documents product usage and high-level architecture, but is **stale** — trust this file over the README for:
+1. **Every CLI agent runs through ACP** (`acp/<key>`); the old native engines (`claude`, `cursor`, `codebuddy`, `codex` ids) were removed and only exist as legacy ids in persisted data.
 2. **State is file-backed**, not in `localStorage` (see Persistence below).
-3. There is a **persistent-session** process model in addition to per-message spawning.
 
 ## Commands
 
@@ -17,6 +16,7 @@ The `README.md` documents product usage and high-level architecture, but is **st
 # Frontend (pnpm is the package manager; Node 18+, Rust stable)
 pnpm install
 pnpm tauri dev            # full app with hot reload (primary dev loop)
+PIXIE_DATA_DIR=/tmp/pixie-scratch pnpm tauri dev   # same, against a scratch app-data dir
 pnpm dev                  # Vite frontend only, no Tauri shell
 pnpm build                # tsc -b && vite build
 pnpm lint                 # ESLint (flat config, eslint.config.js)
@@ -42,36 +42,40 @@ Logging is **always on** (debug and release) at `info` level via `tauri-plugin-l
 
 ### Engine abstraction (`src-tauri/src/engine/`)
 
-Each agent CLI is a pluggable backend behind a single normalized interface. **To add an engine**, touch all of these:
-- `engine/mod.rs`: add the id to `ENGINE_IDS`, to `normalize_engine_id` / `engine_display_name`, and to the dispatch arms in `check_engine`, `parse_line`, `spawn_single`, `spawn_continue` (and `spawn_headless`/persistent dispatch if applicable).
-- `engine/<name>.rs`: implement `check_available`, `spawn_single`, `spawn_continue`, `parse_line` (and binary discovery + env collection).
-- `src/types.ts`: add the id to `AgentEngineId`, `AGENT_ENGINES`, the per-engine model-config interface, and `ENGINE_MODEL_FIELDS`.
+There are exactly two engine kinds; `engine::normalize_engine_id` is the single place an engine id is resolved:
 
-The `NormalizedEvent` enum (`mod.rs`) is the lingua franca — each engine's `parse_line` converts one NDJSON line into zero or more `NormalizedEvent`s. `lib.rs::emit_agent_events` then translates those into the unified `agent-*` Tauri events the frontend subscribes to. This is the seam that keeps engines engine-agnostic.
+- **ACP agents** (`engine/acp.rs`, ids `acp/<key>`) — every external CLI. The registry is **data-driven**: `AcpAgentConfig { key, label, command, args, env, probe_message, enabled }`, persisted in `config.json`, with `builtin_acp_agents()` (Claude Code, Codex, CodeBuddy, Cursor, Gemini) always re-added by `load_registry`. **To add an agent** you add a registry entry (built-in list in `acp.rs`, or at runtime from the ACP catalog / Settings → ACP agents) — no Rust dispatch changes, and the frontend lists it automatically through `allEngines()` in `src/types.ts`. Agent-specific conventions (install command, login command + hint, recommended badge, env prefixes) live in `acp.rs` (`install_command_for`, `login_command_for`, `is_recommended_key`, `env_prefixes_for`), keyed by registry key.
+- **`builtin`** (`engine/builtin/`) — an in-process agent loop on the `pixie-pi` library. The only engine in `ENGINE_IDS` / `AGENT_ENGINES`, the only one with entries in the old per-engine model config map (`BuiltinModelConfig`).
 
-### Two agent process models
+**Legacy ids**: conversations, tasks and config written by older builds may carry `claude` / `codex` / `codebuddy` / `cursor`. Both sides map them onto the ACP agent with the same key — backend `engine::legacy_engine_acp_key` + `normalize_engine_id`, frontend `canonicalEngineId` in `src/types.ts` (applied at load in `storage.ts`/`useChat.ts` and when editing a task). Nothing is deleted; the canonical id is rewritten on the next save.
 
-`send_message` (in `lib.rs`) picks one of two paths based on engine id:
+The `NormalizedEvent` enum (`mod.rs`) is the lingua franca — `acp.rs` maps ACP notifications onto it and `builtin/` maps `pixie_pi::AgentEvent`s onto it. `lib.rs::emit_agent_events` then translates those into the unified `agent-*` Tauri events the frontend subscribes to.
 
-- **Persistent sessions** (`engine/persistent.rs`) — Claude & CodeBuddy only. A single CLI process is kept alive with `--input-format stream-json`, and subsequent turns are piped through its stdin (`PersistentSession::send_message`). This avoids reloading session history every turn. Sessions live in the `AppState.sessions` map, are capped at `MAX_SESSIONS = 10` (LRU-evicted), and killed after `IDLE_TIMEOUT = 30 min`. `send_message` reuses a live session or spawns a new one. A background loop (`run()` setup) enforces those limits every 60s.
-- **Per-message spawn** (`spawn_single` / `spawn_continue`) — Cursor, plus the headless scheduled-task path (`spawn_headless`). A fresh process is spawned each turn and reconnected via `--resume`. Cursor's external session id is tracked in `AppState.conversation_engines` (Claude/CodeBuddy reuse the conversation id directly).
+### Agent process model
+
+`send_message` (in `lib.rs`) runs one of two paths based on the resolved engine id:
+
+- **ACP persistent sessions** — one CLI process per conversation is kept alive (`AcpSession`), and subsequent turns are sent as `session/prompt` JSON-RPC over its stdin (`AppState.acp_sessions`, capped at `MAX_SESSIONS = 10` LRU, idle-reaped after `IDLE_TIMEOUT = 30 min`; a background loop in `run()` setup enforces those limits). `send_message` reuses a live session or spawns a new one and binds the returned ACP session id in `AppState.conversation_engines`. Turn results are `TurnOutcome::{Done, Errored, Stopped, Crashed}` (`acp.rs`); `agent-session` carries the external session id to the frontend.
+- **`builtin` sessions** — `BuiltinSession` per conversation in `AppState.builtin_sessions`, driven over an mpsc channel with a per-turn `CancellationToken` in `builtin_cancels`.
+
+Scheduled tasks and loop iterations use the same two paths headlessly.
 
 ### Streaming → frontend
 
 Backend emits these events (frontend `useChat` routes each by `conversation_id`, so parallel sessions stay independent):
-`agent-response` (text delta), `agent-tool` (start/result), `agent-thinking` / `agent-thinking-text`, `agent-usage`, `agent-done`, `agent-error`, `agent-permission-request`.
+`agent-response` (text delta), `agent-tool` (start/result), `agent-thinking-text`, `agent-usage`, `agent-plan`, `agent-notice`, `agent-subagent*`, `agent-compact-status` (ACP `compaction_update`), `agent-session`, `agent-done`, `agent-error`, `agent-permission-request`.
 
-- `stop_generation` kills the running child by PID via the `AppState.kill_registry` (conversation→pid map) so it doesn't contend for the stream reader's lock.
-- `agent-permission-request` ↔ the `respond_permission` command is the interactive approval channel (writes a permission response to the persistent session's stdin).
+- `stop_generation` cancels the builtin turn's token or sends `session/cancel` on the ACP session (`kill_registry` is only a fallback for the child PID).
+- `agent-permission-request` ↔ `respond_permission` is the interactive approval channel (answers the pending `session/request_permission`).
 - Tool-result text is truncated to `MAX_TOOL_RESULT_CHARS` (8 000) before emission.
 
 ### Managed state (`AppState`, registered via `.manage()`)
 
-`processes` (per-conversation `AgentProcess`), `conversation_engines` (engine binding + Cursor external session id), `workspace` (active working dir), `pty_map` (terminals), `kill_registry` (conv→pid), `sessions` (persistent). Every `#[tauri::command]` is registered in the single `generate_handler!` list at the bottom of `run()`.
+`conversation_engines` (engine binding + external session id), `acp_sessions`, `builtin_sessions`, `stopped_convs`, `builtin_cancels`, `workspace` (active working dir), `pty_map` (terminals), `kill_registry` (conv→pid). Every `#[tauri::command]` is registered in the single `generate_handler!` list at the bottom of `run()`.
 
 ### Persistence (file-backed, not localStorage)
 
-`config.json` (settings + workspaces + per-engine model config) and `history.jsonl` (one conversation per line) live in the OS app-data dir, written by the `load_app_config` / `save_app_config` / `load_history` / `save_history` Tauri commands. `src/lib/storage.ts` is the frontend's single source of truth: an in-memory module singleton plus a **coalesced, serialized writer** (config debounced 300 ms, history 50 ms) that re-reads live state at flush time so two writers in the same tick never clobber each other. `localStorage` is used **only** for a one-shot migration on first launch.
+`config.json` (settings + workspaces + per-engine model config) and `history.jsonl` (one conversation per line) live in the OS app-data dir, written by the `load_app_config` / `save_app_config` / `load_history` / `save_history` Tauri commands. Setting `PIXIE_DATA_DIR` redirects that dir: a development build can run against a scratch profile without touching the installed app's files (which a running release copy may be writing at the same time). `src/lib/storage.ts` is the frontend's single source of truth: an in-memory module singleton plus a **coalesced, serialized writer** (config debounced 300 ms, history 50 ms) that re-reads live state at flush time so two writers in the same tick never clobber each other. `localStorage` is used **only** for a one-shot migration on first launch.
 
 Scheduled tasks and run history (`TaskRunRecord`) are persisted separately under the app-data dir.
 
@@ -86,7 +90,7 @@ Per `CONTRIBUTING.md`: write `#[tauri::command] async fn` in `lib.rs`, register 
 
 ## Security posture
 
-Engines run headless with permissions bypassed / auto-approved within the active workspace (e.g. `--permission-mode bypassPermissions`, `--dangerously-skip-permissions`). **Only point Pixie at folders you trust the agent to read and modify.** Claude's `AskUserQuestion` tool is disabled in streaming mode (no channel to answer it). If you change anything about how permissions are approved or how the agent is confined to a workspace, treat it as security-sensitive.
+Agents run headless within the active workspace; each ACP agent's own launch args (registry `args`) decide how it treats permissions, and a `session/request_permission` from the agent is surfaced to the user through `respond_permission`. **Only point Pixie at folders you trust the agent to read and modify.** If you change anything about how permissions are approved or how the agent is confined to a workspace, treat it as security-sensitive.
 
 ## Release process
 

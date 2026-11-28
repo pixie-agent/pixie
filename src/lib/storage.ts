@@ -22,6 +22,7 @@ import type {
   EngineProbeFailures,
   WorkspaceState,
 } from "../types";
+import { canonicalEngineId, isAcpEngineId, legacyNativeEngineAcpKey } from "../types";
 import { DEFAULT_SHORTCUTS, normalizeShortcuts, type ShortcutsConfig } from "./shortcuts";
 
 export type AppTheme = "dark" | "light" | "cyber-teal" | "paper-mint";
@@ -86,9 +87,11 @@ const LEGACY_KEYS = [
 // Coalesced, serialized writer (one in flight; newest wins)
 // ---------------------------------------------------------------------------
 
-function makeWriter(save: () => Promise<void>, delayMs: number): () => void {
+export function makeWriter(save: () => Promise<void>, delayMs: number): () => void {
   let dirty = false;
   let running = false;
+  // Consecutive failed flushes; drives the retry backoff.
+  let failures = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   async function flush(): Promise<void> {
@@ -99,17 +102,26 @@ function makeWriter(save: () => Promise<void>, delayMs: number): () => void {
       while (dirty) {
         dirty = false;
         await save();
+        failures = 0;
       }
     } catch (e) {
-      console.error("[storage] save failed", e);
+      // The write failed. Put the change back (the save re-reads live state, so
+      // the retry carries everything that is still unsaved) and retry with
+      // backoff: one failed write must never be dropped silently.
+      dirty = true;
+      failures += 1;
+      console.error("[storage] save failed; will retry", e);
     } finally {
       running = false;
       if (dirty) {
-        // A write arrived during the final await — re-arm instead of dropping it.
+        // A write arrived during the final await (or the flush failed) —
+        // re-arm instead of dropping it. A failing write backs off so a
+        // persistent error is not hammered.
+        const delay = failures > 0 ? Math.min(delayMs * 4 ** failures, 30_000) : delayMs;
         timer = setTimeout(() => {
           timer = null;
           void flush();
-        }, delayMs);
+        }, delay);
       }
     }
   }
@@ -183,6 +195,20 @@ function computeHistoryPatch(entries: HistoryEntry[]): HistoryPatchDiff {
   return { upserts, removeIds, nextBaseline };
 }
 
+/**
+ * Arguments for the `save_history_patch` Tauri command. Tauri keys command
+ * arguments by the Rust parameter names, and the command takes ONE parameter
+ * (`patch: HistoryPatch`) whose fields are plain serde (snake_case): so the
+ * shape is `{ patch: { upserts, remove_ids } }`. Sending `upserts`/`removeIds`
+ * at the top level is rejected ("missing required key `patch`") and nothing is
+ * written.
+ */
+export function historyPatchArgs(upserts: HistoryWire[], removeIds: string[]): {
+  patch: { upserts: HistoryWire[]; remove_ids: string[] };
+} {
+  return { patch: { upserts, remove_ids: removeIds } };
+}
+
 const markHistoryDirty = makeWriter(
   async () => {
     const { upserts, removeIds, nextBaseline } = computeHistoryPatch(history);
@@ -192,10 +218,9 @@ const markHistoryDirty = makeWriter(
       lastSavedHistory = nextBaseline;
       return;
     }
-    await invoke("save_history_patch", {
-      upserts,
-      removeIds,
-    });
+    await invoke("save_history_patch", historyPatchArgs(upserts, removeIds));
+    // Only a confirmed write advances the baseline: if the invoke rejects, the
+    // next flush diffs against the old baseline and resends these entries.
     lastSavedHistory = nextBaseline;
   },
   50,
@@ -219,15 +244,45 @@ interface ConfigWire {
   keyboard_shortcuts?: unknown;
 }
 
+/** True for an engine id this build runs: `builtin` or an ACP agent. Removed
+ *  native ids (claude/cursor/codebuddy/codex) are not valid — callers map them
+ *  to their ACP agent first (`canonicalEngineId`). */
 function isValidEngine(v: unknown): v is AgentEngineId {
-  return (
-    v === "claude" ||
-    v === "cursor" ||
-    v === "codebuddy" ||
-    v === "builtin" ||
-    v === "codex" ||
-    (typeof v === "string" && v.startsWith("acp/"))
-  );
+  return v === "builtin" || (typeof v === "string" && isAcpEngineId(v));
+}
+
+/** Engine id from persisted data, mapped to what this build runs. A removed
+ *  native id becomes its ACP agent id; unknown values fall back to `builtin`
+ *  (a scalar choice such as `default_engine` must name SOME engine). */
+function persistedEngineId(raw: unknown): AgentEngineId {
+  if (typeof raw !== "string") return "builtin";
+  const canonical = canonicalEngineId(raw);
+  return isValidEngine(canonical) ? canonical : "builtin";
+}
+
+/** Coerce a persisted LIST of engine ids (`known_ready_engines`), mapping
+ *  removed native ids onto their ACP agents. Unlike `persistedEngineId`, an
+ *  unknown id is dropped, not coerced to `builtin` — a garbage id in a list
+ *  of "previously ready" engines must not mark the builtin engine as ready. */
+function coerceEngineIds(raw: unknown): AgentEngineId[] {
+  if (!Array.isArray(raw)) return [];
+  const out = new Set<AgentEngineId>();
+  for (const v of raw) {
+    const canonical = typeof v === "string" ? canonicalEngineId(v) : null;
+    if (canonical !== null && isValidEngine(canonical)) out.add(canonical);
+  }
+  return [...out];
+}
+
+/** Map a conversation's engine off a removed native id (claude → acp/claude).
+ *  Returns the same object when nothing changes — the incremental history
+ *  writer uses reference equality to detect dirty conversations. A missing
+ *  engine is left as-is: useChat normalises that to `builtin`. */
+function withCanonicalConversationEngine(conv: Conversation): Conversation {
+  if (typeof conv.engine !== "string" || !legacyNativeEngineAcpKey(conv.engine)) {
+    return conv;
+  }
+  return { ...conv, engine: canonicalEngineId(conv.engine) as AgentEngineId };
 }
 
 function isValidTheme(v: unknown): v is AppTheme {
@@ -236,11 +291,6 @@ function isValidTheme(v: unknown): v is AppTheme {
 
 function isValidUiScale(v: unknown): v is UiScale {
   return typeof v === "number" && UI_SCALE_OPTIONS.some((option) => option === v);
-}
-
-/** Coerce a persisted `known_ready_engines` blob into a valid engine-id list. */
-function coerceEngineIds(raw: unknown): AgentEngineId[] {
-  return Array.isArray(raw) ? raw.filter(isValidEngine) : [];
 }
 
 const VALID_AUTH_STATES = new Set([
@@ -258,7 +308,9 @@ const VALID_AUTH_STATES = new Set([
 function coerceEngineProbeFailures(raw: unknown): EngineProbeFailures {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const out: EngineProbeFailures = {};
-  for (const [id, v] of Object.entries(raw as Record<string, unknown>)) {
+  for (const [rawId, v] of Object.entries(raw as Record<string, unknown>)) {
+    // Removed native ids map onto their ACP agent so the backoff survives.
+    const id = canonicalEngineId(rawId);
     if (!isValidEngine(id)) continue;
     if (!v || typeof v !== "object" || Array.isArray(v)) continue;
     const rec = v as { at?: unknown; state?: unknown };
@@ -269,20 +321,33 @@ function coerceEngineProbeFailures(raw: unknown): EngineProbeFailures {
   return out;
 }
 
-/** Env overrides now only exist for the builtin engine. Legacy configs stored
- *  per-engine (claude/cursor/…) are handled by the backend's startup
- *  migration, which moves them onto the matching ACP registry entry before the
- *  frontend ever loads — here we simply drop non-builtin keys. */
-function coerceEngineModelConfigs(raw: unknown): EngineModelConfigs {
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    const r = raw as Record<string, unknown>;
-    const builtin =
-      r.builtin && typeof r.builtin === "object" && !Array.isArray(r.builtin)
-        ? (r.builtin as EngineModelConfigs)
-        : {};
-    return { ...builtin };
+/** Persisted shape of `engine_model_configs`: `{ builtin: {…env}, <other engine>: {…} }`.
+ *  Only the builtin entry is read by the frontend. Every other key is kept
+ *  aside verbatim (`legacyEngineConfigs`) and written back: the backend's
+ *  startup migration moves them onto the matching ACP registry entry, which
+ *  may not have happened yet (a registry blob it could not read) or may run
+ *  on the NEXT launch (first run after the localStorage era). Dropping them
+ *  here would take an API key with them. */
+let legacyEngineConfigs: Record<string, unknown> = {};
+
+function splitEngineModelConfigs(raw: unknown): {
+  builtin: EngineModelConfigs;
+  legacy: Record<string, unknown>;
+} {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { builtin: {}, legacy: {} };
   }
-  return {};
+  const { builtin, ...legacy } = raw as Record<string, unknown>;
+  const own =
+    builtin && typeof builtin === "object" && !Array.isArray(builtin)
+      ? (builtin as EngineModelConfigs)
+      : {};
+  return { builtin: { ...own }, legacy };
+}
+
+/** Env overrides the frontend renders: the builtin engine's only. */
+function coerceEngineModelConfigs(raw: unknown): EngineModelConfigs {
+  return splitEngineModelConfigs(raw).builtin;
 }
 
 function coerceWorkspaces(raw: unknown): WorkspaceState[] {
@@ -308,7 +373,7 @@ function wireToConfig(w: ConfigWire | null): AppConfig {
     theme: isValidTheme(w.theme) ? w.theme : EMPTY_CONFIG.theme,
     uiScale: isValidUiScale(w.ui_scale) ? w.ui_scale : EMPTY_CONFIG.uiScale,
     systemPrompt: typeof w.system_prompt === "string" ? w.system_prompt : "",
-    defaultEngine: isValidEngine(w.default_engine) ? w.default_engine : "builtin",
+    defaultEngine: persistedEngineId(w.default_engine),
     engineModelConfigs: coerceEngineModelConfigs(w.engine_model_configs),
     workspaces: coerceWorkspaces(w.workspaces),
     activeWorkspaceId:
@@ -326,7 +391,13 @@ function configToWire(c: AppConfig): ConfigWire {
     ui_scale: c.uiScale,
     system_prompt: c.systemPrompt,
     default_engine: c.defaultEngine,
-    engine_model_configs: c.engineModelConfigs,
+    // Nested by engine id — the shape both readers expect (`r.builtin` here,
+    // `engine_model_configs.builtin` / `.<legacy id>` in the backend's
+    // startup migration). Non-builtin keys are the preserved legacy entries.
+    engine_model_configs: {
+      ...legacyEngineConfigs,
+      builtin: c.engineModelConfigs,
+    },
     workspaces: c.workspaces,
     active_workspace_id: c.activeWorkspaceId,
     known_ready_engines: c.knownReadyEngines,
@@ -394,20 +465,24 @@ function migrateFromLocalStorage(): { config: AppConfig; history: HistoryEntry[]
       if (!conv || typeof conv !== "object" || !conv.id) continue;
       history.push({
         workspaceId: wsPath,
-        conversation: { ...conv, engine: conv.engine ?? "builtin" },
+        conversation: { ...conv, engine: persistedEngineId(conv.engine) },
       });
     }
   }
 
-  // Engine model configs: builtin-only now (CLI engines take env from their
-  // ACP registry launch config). Legacy per-engine localStorage blobs collapse
-  // to their builtin slice; other engines' values are dropped here — the
-  // backend's startup migration already carried them into the registry.
+  // Engine model configs: the builtin slice is rendered by Settings; every
+  // other engine's values (per-engine localStorage blobs from before CLI
+  // agents took env from their ACP registry entry) are preserved in
+  // `legacyEngineConfigs` and written to config.json with the first save, so
+  // the backend's startup migration can move them onto the registry on the
+  // NEXT launch. Collapsing them here would drop their API keys.
   let engineModelConfigs = EMPTY_CONFIG.engineModelConfigs;
   try {
     const multi = localStorage.getItem("pixie-engine-model-configs");
     if (multi) {
-      engineModelConfigs = coerceEngineModelConfigs(JSON.parse(multi));
+      const split = splitEngineModelConfigs(JSON.parse(multi));
+      engineModelConfigs = split.builtin;
+      legacyEngineConfigs = split.legacy;
     } else {
       const legacy = localStorage.getItem("pixie-model-config");
       if (legacy) {
@@ -431,7 +506,7 @@ function migrateFromLocalStorage(): { config: AppConfig; history: HistoryEntry[]
     theme: isValidTheme(localStorage.getItem("pixie-theme")) ? localStorage.getItem("pixie-theme") as AppTheme : EMPTY_CONFIG.theme,
     uiScale: EMPTY_CONFIG.uiScale,
     systemPrompt: localStorage.getItem("pixie-system-prompt") ?? "",
-    defaultEngine: isValidEngine(storedEngine) ? storedEngine : "builtin",
+    defaultEngine: persistedEngineId(storedEngine),
     engineModelConfigs,
     workspaces,
     activeWorkspaceId: typeof data.activeWorkspaceId === "string" ? data.activeWorkspaceId : null,
@@ -486,7 +561,16 @@ export async function bootstrap(): Promise<void> {
     }
   } else {
     config = wireToConfig(loadedConfig);
-    history = loadedHistory.map((e) => ({ workspaceId: e.workspace_id, conversation: e.conversation }));
+    // Non-builtin entries the backend migration has not drained yet (it skips
+    // a registry blob it cannot read) ride along untouched on every save.
+    legacyEngineConfigs = splitEngineModelConfigs(loadedConfig?.engine_model_configs).legacy;
+    // Removed native engine ids map onto their ACP agents (claude → acp/claude)
+    // so old conversations keep opening; the rewrite is persisted on the next
+    // history save. Nothing is dropped.
+    history = loadedHistory.map((e) => ({
+      workspaceId: e.workspace_id,
+      conversation: withCanonicalConversationEngine(e.conversation),
+    }));
     // Files loaded cleanly — if a prior launch migrated, it's now safe to drop localStorage.
     if (localStorage.getItem("pixie-migrated") === "1") {
       clearLegacyKeys();

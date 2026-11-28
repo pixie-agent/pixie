@@ -6,10 +6,12 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import SkillsDropdown from "./SkillsDropdown";
 import WorkspaceDropdown from "./WorkspaceDropdown";
-import type { MessageUsage, SkillEntry, AgentEngineId, EngineModelConfigs, ModelEntry, WorkspaceState } from "../types";
-import { useAcpAgents } from "../hooks/useAcpAgents";
-import { engineLabel, formatTokenCount } from "../lib/i18nFormat";
+import type { MessageUsage, SkillEntry, AgentEngineId, EngineModelConfigs, EngineStatus, ModelEntry, WorkspaceState } from "../types";
+import { enginePickerOptions, enginePickNote } from "../types";
 import { contextWindowFor } from "../lib/contextWindow";
+import { useAcpAgents } from "../hooks/useAcpAgents";
+import EngineInstallHint from "./EngineInstallHint";
+import { engineLabel, formatTokenCount } from "../lib/i18nFormat";
 import { getExtension, IMAGE_EXTENSIONS } from "../preview";
 
 interface InputBarProps {
@@ -41,14 +43,39 @@ interface InputBarProps {
   onPickWorkspace: () => void;
   /** Engine of the active conversation. */
   engine?: AgentEngineId;
+  /** Active conversation. Scopes the install hint: a picker pick and a
+   *  dismissal apply to this conversation only (null → the unsaved draft). */
+  conversationId?: string | null;
   /** True once the conversation has messages — the engine can no longer be
    *  switched (each engine keeps its own session continuity; mixing engines
    *  mid-conversation breaks resume). */
   engineLocked: boolean;
   /** Called when the user switches the conversation to another engine. */
   onEngineChange: (engine: AgentEngineId) => void;
-  /** Engines that are installed + ready; the engine switcher is limited to these. */
+  /** Engines probed ready now or remembered from an earlier session — what
+   *  the install/login hints trust (a cached-ready agent is not asked to log
+   *  in again) and what tells the switcher's "needs login" note from a merely
+   *  not-yet-probed agent. Not a filter: the switcher lists installed agents. */
   readyEngineIds: AgentEngineId[];
+  /** Engine grid (null while loading). Present → the switcher lists every
+   *  installed agent (readiness as a note) and nothing else; a not-installed
+   *  agent only shows as a hint row (the conversation's own agent, or the
+   *  "nothing installed yet" reminder). */
+  engineStatuses?: EngineStatus[] | null;
+  /** Engine id the "no agent installed yet" reminder points at (or null). */
+  installReminder?: string | null;
+  /** One-click install of an engine's CLI. */
+  onInstallEngine?: (engine: AgentEngineId) => Promise<{ success: boolean; output: string }>;
+  /** Re-run the readiness probe (after a login started from the hint row). */
+  onRedetectEngine?: (engine: AgentEngineId) => Promise<void>;
+  /** Spawn an engine's login flow (opens a browser; fire-and-forget).
+   *  Resolves null when started, else a message to show the user. */
+  onLoginEngine?: (engine: AgentEngineId) => Promise<string | null>;
+  /** Open the Settings page (install/login also lives there). */
+  onOpenSettings?: () => void;
+  /** Open Settings with an engine's environment block expanded — the action
+   *  for Pixie when it has no API key yet. */
+  onConfigureEngine?: (engine: AgentEngineId) => void;
   /** Current model override for the active conversation. */
   model?: string;
   /** Called when the user picks a different model. */
@@ -61,19 +88,18 @@ interface InputBarProps {
   onToggleKb: () => void;
   /** Localized label of the customizable stop-generation shortcut. */
   stopShortcutLabel?: string;
-  /** Active conversation id (probes live-session state for the context menu). */
-  conversationId?: string;
   /** Latest assistant usage — carries the context-occupancy snapshot. */
   usage?: MessageUsage;
-  /** True while a /compact turn is in flight on the active conversation. */
-  compacting?: boolean;
-  /** Run /compact on the conversation's live CLI session (claude/codebuddy). */
-  onCompactContext?: () => void;
   /** Kill the session and rebind to a fresh one (next message starts clean). */
   onNewSession?: () => void;
 }
 
 const MAX_CHARS = 8000;
+
+/** The "no agent CLI installed yet" reminder is dismissed once per app
+ *  session, not per composer mount — switching conversations must not bring
+ *  it back. */
+let reminderDismissedSession = false;
 
 /** Trailing path segment (cross-platform): the part after the last separator. */
 function basename(p: string): string {
@@ -146,23 +172,62 @@ export default function InputBar({
   onSelectWorkspace,
   onPickWorkspace,
   engine,
+  conversationId = null,
   engineLocked,
   onEngineChange,
   readyEngineIds,
+  engineStatuses = null,
+  installReminder = null,
+  onInstallEngine,
+  onRedetectEngine,
+  onLoginEngine,
+  onOpenSettings,
+  onConfigureEngine,
   model,
   onModelChange,
   engineModelConfigs,
   kbEnabled,
   onToggleKb,
   stopShortcutLabel,
-  conversationId,
   usage,
-  compacting,
-  onCompactContext,
   onNewSession,
 }: InputBarProps) {
   const { t, currentLanguage } = useTranslation();
-  const { engines: allEngines, acpAgents } = useAcpAgents();
+  const { engines: allEngines } = useAcpAgents();
+  // --- Agent install hint (contextual, non-blocking) ----------------------
+  // The picker lists Pixie (built in, always selectable) and the installed
+  // agents only; "not installed" lives here as a hint row (with the install
+  // action) for the conversation's own agent when its CLI went missing, and
+  // in the "nothing installed yet" reminder (Claude Code). Pixie without an
+  // API key is "not configured": the row carries a Configure action instead.
+  // A dismissal belongs to the conversation it was made in: the same agent
+  // can be the hint on another conversation (its own engine went missing),
+  // and that row must still show there.
+  const [hintDismissed, setHintDismissed] = useState<{
+    engine: AgentEngineId;
+    scope: string;
+  } | null>(null);
+  const statusById = new Map<string, EngineStatus>((engineStatuses ?? []).map((s) => [s.id, s]));
+  // The switcher's options: installed agents in registry order (readiness as
+  // a note, never a filter), plus the conversation's own agent when it is
+  // not installed any more.
+  const pickerOptions = enginePickerOptions(allEngines, engineStatuses, readyEngineIds, engine);
+  const scope = conversationId ?? "draft";
+  const reminder =
+    installReminder && !reminderDismissedSession && statusById.get(installReminder)?.available === false
+      ? (installReminder as AgentEngineId)
+      : null;
+  // The conversation's own agent is also the hint target when a probe (or a
+  // failed turn) said it is not logged in: the row then carries the Log in action.
+  const ownNote = engine ? enginePickNote(statusById.get(engine), readyEngineIds.includes(engine)) : null;
+  const hintEngine: AgentEngineId | null = engine
+    ? (statusById.get(engine)?.available === false || ownNote === "needs-login" ? engine : null) ??
+      reminder
+    : null;
+  const hintStatus = hintEngine ? statusById.get(hintEngine) : undefined;
+  const showHint =
+    hintEngine !== null &&
+    !(hintDismissed?.engine === hintEngine && hintDismissed.scope === scope);
   const numberLocale = appLocale(currentLanguage);
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [workspaceDropdownOpen, setWorkspaceDropdownOpen] = useState(false);
@@ -170,7 +235,6 @@ export default function InputBar({
   const [customModelInput, setCustomModelInput] = useState("");
   const [modelSearch, setModelSearch] = useState("");
   const [contextOpen, setContextOpen] = useState(false);
-  const [sessionAlive, setSessionAlive] = useState(false);
   const [availableModels, setAvailableModels] = useState<ModelEntry[]>([]);
   const [dragActive, setDragActive] = useState(false);
   /** Absolute file paths staged as attachments. On send these become @mentions
@@ -464,17 +528,6 @@ export default function InputBar({
     };
   }, [contextOpen]);
 
-  // Probe live-session state when the context popover opens — it decides
-  // whether /compact can run right now.
-  useEffect(() => {
-    if (!contextOpen || !conversationId) return;
-    let cancelled = false;
-    invoke<boolean>("has_live_session", { conversationId })
-      .then((alive) => { if (!cancelled) setSessionAlive(alive); })
-      .catch(() => { if (!cancelled) setSessionAlive(false); });
-    return () => { cancelled = true; };
-  }, [contextOpen, conversationId]);
-
   // Ensure the model dropdown always opens scrolled to the top (avoid focusing
   // the custom input at the bottom auto-scrolling the list), with the search
   // field taking focus immediately.
@@ -692,6 +745,23 @@ export default function InputBar({
         </div>
 
         {/* Bottom action bar: Attach, Skills, Model */}
+        {showHint && hintEngine && onInstallEngine && onLoginEngine && onOpenSettings && (
+          <EngineInstallHint
+            engine={hintEngine}
+            status={hintStatus}
+            readyEngineIds={readyEngineIds}
+            isReminder={hintEngine === installReminder}
+            onInstall={onInstallEngine}
+            onLogin={onLoginEngine}
+            onRedetect={onRedetectEngine}
+            onOpenSettings={onOpenSettings}
+            onConfigure={onConfigureEngine ? () => onConfigureEngine(hintEngine) : undefined}
+            onDismiss={() => {
+              setHintDismissed({ engine: hintEngine, scope });
+              if (hintEngine === installReminder) reminderDismissedSession = true;
+            }}
+          />
+        )}
         <div className="flex items-center gap-0.5 mt-1 px-1">
           <div ref={workspaceWrapperRef} className="relative">
             <button
@@ -786,10 +856,13 @@ export default function InputBar({
               <path d="M4 12v6c0 1.5 3.5 3 8 3s8-1.5 8-3v-6" />
             </svg>
           </button>
-          {engine && readyEngineIds.length > 0 && (
+          {engine && (
             <select
               value={engine}
               onChange={(e) => {
+                // Only selectable options are listed; the one exception is the
+                // conversation's own agent when it went missing, which is
+                // already selected (and shows the hint row below).
                 onEngineChange(e.target.value as AgentEngineId);
               }}
               disabled={engineLocked}
@@ -805,12 +878,18 @@ export default function InputBar({
                   : "hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
               }`}
             >
-              {allEngines.filter(
-                (e) => readyEngineIds.includes(e.id) || e.id === engine,
-              ).map((e) => (
-                <option key={e.id} value={e.id}>
-                  {engineLabel(e.id, t)}
-                  {readyEngineIds.includes(e.id) ? "" : ` (${t("engines.notReady")})`}
+              {pickerOptions.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {engineLabel(o.id, t)}
+                  {o.note === "not-installed"
+                    ? ` (${t("engines.notInstalled")})`
+                    : o.note === "needs-config"
+                      ? ` (${t("engines.notConfigured")})`
+                      : o.note === "needs-login"
+                      ? ` (${t("engines.needsLogin")})`
+                      : o.note === "disabled"
+                        ? ` (${t("settings.acpDisabled")})`
+                        : ""}
                 </option>
               ))}
             </select>
@@ -943,21 +1022,13 @@ export default function InputBar({
             const ctxTokens = usage?.contextTokens;
             if (!ctxTokens) return null;
             // ACP agents report their real window via usage_update (parsed
-            // into usage.contextWindow); native engines fall back to the
+            // into usage.contextWindow); the builtin engine falls back to the
             // static table.
             const win = usage?.contextWindow ?? contextWindowFor(engine, model ?? configuredDefaultModelId());
             if (!win) return null;
             const pct = Math.round((ctxTokens / win) * 100);
             const tone =
               pct >= 80 ? "text-red-400" : pct >= 65 ? "text-amber-400" : "text-[var(--text-secondary)] opacity-60";
-            // ACP has no client-initiated compaction request in the spec
-            // (agents report compaction_update on their own) — hide the
-            // button for acp/* ids AND for native ids aliased through the
-            // ACP registry (their live sessions are ACP sessions too).
-            const acpAliased = engine !== undefined && acpAgents.some((a) => a.key === engine);
-            const compactSupported =
-              (engine === "claude" || engine === "codebuddy") && !acpAliased;
-            const compactBlocked = !onCompactContext || !compactSupported || !sessionAlive;
             return (
               <div ref={contextWrapperRef} className="relative">
                 <button
@@ -998,19 +1069,7 @@ export default function InputBar({
                     <div className="border-t border-[var(--border-color)] py-1">
                       <button
                         type="button"
-                        disabled={compactBlocked || compacting || isGenerating}
-                        title={sessionAlive ? undefined : t('inputBar.contextNoSession')}
-                        onClick={() => {
-                          setContextOpen(false);
-                          onCompactContext?.();
-                        }}
-                        className="w-full text-left px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] disabled:opacity-40 disabled:hover:bg-transparent"
-                      >
-                        {compacting ? t('inputBar.contextCompacting') : t('inputBar.contextCompact')}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!onNewSession || isGenerating || compacting}
+                        disabled={!onNewSession || isGenerating}
                         onClick={() => {
                           setContextOpen(false);
                           onNewSession?.();

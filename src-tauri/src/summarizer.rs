@@ -215,7 +215,7 @@ fn render_note(
 ) -> String {
     let created = Local::now().to_rfc3339();
     let ws = workspace_path.unwrap_or("");
-    let eng = engine.unwrap_or("claude");
+    let eng = engine.unwrap_or("builtin");
 
     let mut note = format!(
         "---\n\
@@ -268,7 +268,7 @@ mod tests {
             "Test Title",
             "abc-123",
             Some("/tmp/project"),
-            Some("claude"),
+            Some("builtin"),
             "## User\nHello\n\n## Assistant\nHi there",
             &[],
         );

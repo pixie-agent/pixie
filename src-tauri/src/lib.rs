@@ -5,17 +5,12 @@ mod search;
 mod summarizer;
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
-use engine::acp::{AcpSession, AcpSessionMap};
+use engine::acp::{AcpSession, AcpSessionMap, TurnOutcome, IDLE_TIMEOUT, MAX_SESSIONS};
 use engine::builtin::{init_builtin_sessions, BuiltinSession, BuiltinSessionMap};
-use engine::persistent::{
-    self as ps, read_persistent_turn, PersistentSession, SessionMap, TurnOutcome, IDLE_TIMEOUT,
-    MAX_SESSIONS, MAX_TURN_RETRIES,
-};
 use engine::{
     bind_conversation_engine, check_all_engines, clear_session_id, conversation_engine_id,
-    init_conversation_engine_map, normalize_engine_id, read_child_stream, remember_session_id,
-    resolve_session_id, set_conversation_model, spawn_continue, spawn_headless, spawn_single,
-    AgentProcess, ConversationEngineMap, EngineStatus, NormalizedEvent, SharedAgentProcess,
+    init_conversation_engine_map, normalize_engine_id, remember_session_id, resolve_session_id,
+    set_conversation_model, ConversationEngineMap, EngineStatus, NormalizedEvent,
 };
 use pty::PtyMap;
 use serde::{Deserialize, Serialize};
@@ -78,10 +73,10 @@ pub struct AppConfig {
     pub acp_agents: Option<serde_json::Value>,
 }
 
-/// One-time migration: since the unified-ACP switch, every CLI engine launches
-/// through the ACP registry, so per-engine env vars belong to each registry
-/// agent's launch config — not a separate `engine_model_configs` map keyed by
-/// native engine id. Move any stored overrides onto the matching registry
+/// One-time migration: every agent CLI launches through the ACP registry, so
+/// per-engine env vars belong to each registry agent's launch config — not a
+/// separate `engine_model_configs` map keyed by a (since removed) native
+/// engine id. Move any stored overrides onto the matching registry
 /// entry (registry `env` wins on conflict: it is the more specific source) and
 /// drop the moved keys from the old map. `builtin` stays where it is: it is
 /// the one engine that never spawns a child process, so it has no registry
@@ -96,6 +91,10 @@ pub struct AppConfig {
 /// rewrites `config.json` only when something actually moved. Returns the
 /// (possibly emptied) remaining engine_model_configs blob for the caller to
 /// persist.
+///
+/// A value that is already present in the registry entry's `env` wins (it is
+/// the more specific source); the dropped legacy value is logged by NAME —
+/// these maps carry API keys, so values never reach the log.
 fn migrate_engine_env_into_acp_registry(
     mut engine_configs: serde_json::Value,
     agents: &mut Vec<engine::acp::AcpAgentConfig>,
@@ -111,7 +110,7 @@ fn migrate_engine_env_into_acp_registry(
         if map.is_empty() {
             continue;
         }
-        let Some(key) = engine::native_engine_acp_key(engine_id) else {
+        let Some(key) = engine::legacy_engine_acp_key(engine_id) else {
             continue; // builtin / unknown: leave untouched
         };
         // Land on the existing user entry, or clone the built-in alias entry
@@ -133,12 +132,24 @@ fn migrate_engine_env_into_acp_registry(
         // Every key of an aliased engine is drained — the map has no role for
         // ACP-executed engines after migration.
         let mut count = 0usize;
+        let mut kept_from_registry: Vec<&str> = Vec::new();
         for (k, v) in map.iter() {
             let val = v.as_str().unwrap_or_default();
-            if !val.is_empty() && !agent.env.contains_key(k) {
+            if val.is_empty() {
+                continue;
+            }
+            if agent.env.contains_key(k) {
+                kept_from_registry.push(k);
+            } else {
                 agent.env.insert(k.clone(), val.to_string());
                 count += 1;
             }
+        }
+        if !kept_from_registry.is_empty() {
+            log::warn!(
+                "[migrate] engine_model_configs.{engine_id}: registry env already sets {} — kept the registry value, dropped the legacy one",
+                kept_from_registry.join(", ")
+            );
         }
         map.clear();
         moved_total.push((engine_id.clone(), agent.key.clone(), count));
@@ -151,9 +162,82 @@ fn migrate_engine_env_into_acp_registry(
     engine_configs
 }
 
+/// The registry state `config.json` yields at startup, before any engine
+/// command can run.
+struct StartupRegistry {
+    /// Entries to hand to `engine::acp::load_registry`.
+    entries: Vec<engine::acp::AcpAgentConfig>,
+    /// The rewritten config to persist — `Some` only when the env migration
+    /// actually moved something.
+    rewritten: Option<AppConfig>,
+}
+
+/// Parse the persisted ACP registry, run the legacy-env migration against it,
+/// and decide whether `config.json` needs rewriting. Pure (no I/O), so the
+/// edge cases are unit-testable.
+///
+/// A registry blob this build cannot parse is left exactly as it is: the
+/// migration is skipped for that file rather than persisting a registry
+/// rebuilt from the built-in list over the user's (partly recoverable) entries,
+/// and the legacy env stays in `engine_model_configs` until the blob is fixed.
+fn prepare_startup_registry(mut cfg: AppConfig) -> StartupRegistry {
+    let raw = cfg.acp_agents.take();
+    let mut entries = match raw
+        .as_ref()
+        .map(|v| serde_json::from_value::<Vec<engine::acp::AcpAgentConfig>>(v.clone()))
+    {
+        // No registry blob yet (first run): start from the built-in list, and
+        // let the migration seed the persisted one.
+        None => Vec::new(),
+        Some(Ok(entries)) => entries,
+        Some(Err(_)) => {
+            log::warn!(
+                "[setup] acp_agents in config.json is not a valid agent list; keeping the file as is and skipping the legacy env migration"
+            );
+            return StartupRegistry {
+                entries: Vec::new(),
+                rewritten: None,
+            };
+        }
+    };
+    let original = cfg.engine_model_configs.clone();
+    cfg.engine_model_configs =
+        migrate_engine_env_into_acp_registry(cfg.engine_model_configs, &mut entries);
+    if cfg.engine_model_configs == original {
+        return StartupRegistry {
+            entries,
+            rewritten: None,
+        };
+    }
+    // The receiving agent entries changed too — persist them together with
+    // the drained map so the moved env survives restarts. If that cannot be
+    // serialized, write nothing: a config with the map drained but the env
+    // not saved would lose the keys.
+    match serde_json::to_value(&entries) {
+        Ok(v) => {
+            cfg.acp_agents = Some(v);
+            StartupRegistry {
+                entries,
+                rewritten: Some(cfg),
+            }
+        }
+        Err(e) => {
+            log::warn!(
+                "[migrate] failed to serialize migrated ACP agents ({e}); config left unchanged"
+            );
+            StartupRegistry {
+                entries,
+                rewritten: None,
+            }
+        }
+    }
+}
+
 /// One line of `history.jsonl`: a conversation (full, with messages) and the
 /// workspace path it belongs to. The conversation is an opaque JSON value so the
-/// frontend stays the single source of truth for the message schema.
+/// frontend stays the single source of truth for the message schema — including
+/// its `engine` field, which the frontend maps from legacy native ids onto the
+/// matching ACP agent as it loads (see `canonicalEngineId` in `src/types.ts`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub workspace_id: String,
@@ -174,6 +258,21 @@ pub struct EngineStatusResponse {
     pub probe_error: Option<String>,
     #[serde(default)]
     pub probe_raw_output: Option<String>,
+    /// One-click install command for the engine's CLI (absent when unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_command: Option<String>,
+    /// Command the user authenticates with after install.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_command: Option<String>,
+    /// Claude Code — the recommended agent, listed first.
+    #[serde(default)]
+    pub recommended: bool,
+    /// Switched off by the owner in Settings (not "not installed").
+    #[serde(default)]
+    pub disabled: bool,
+    /// `builtin` / `catalog` / `custom` — where the registry entry came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl From<EngineStatus> for EngineStatusResponse {
@@ -188,8 +287,25 @@ impl From<EngineStatus> for EngineStatusResponse {
             auth_state: s.auth_state,
             probe_error: s.probe_error,
             probe_raw_output: s.probe_raw_output,
+            install_command: s.install_command,
+            login_command: s.login_command,
+            recommended: s.recommended,
+            disabled: s.disabled,
+            source: s.source,
         }
     }
+}
+
+/// Reply of `check_engines_available`: the whole engine grid plus the one
+/// agent the "nothing installed yet" reminder should point at (`None` once
+/// any ACP-capable CLI is installed). The reminder is decided in the backend
+/// (`engine::acp::install_reminder_target`, unit-tested) so every surface
+/// that shows it agrees.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnginesStatusResponse {
+    pub engines: Vec<EngineStatusResponse>,
+    pub install_reminder: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -373,19 +489,6 @@ pub struct ResponseSession {
     pub session_id: String,
 }
 
-/// Notification that a persistent turn crashed mid-stream and the backend is
-/// transparently retrying it with `--resume` before surfacing any error. The
-/// frontend must DISCARD the partial content/tools/thinking it already
-/// accumulated for the current assistant message: the retried turn produces a
-/// fresh response, and without a reset the partial text from the failed attempt
-/// would be left prefixed to the new response (garbled, duplicated output).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ResponseRetry {
-    pub conversation_id: String,
-    /// Which retry attempt this is (1-based).
-    pub attempt: u32,
-}
-
 /// Live tool-use activity (a tool starting or its result arriving) for real-time progress.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseTool {
@@ -420,14 +523,6 @@ pub struct ResponseUsage {
     pub num_turns: Option<u64>,
     pub model: Option<String>,
     pub stop_reason: Option<String>,
-}
-
-/// Emitted when the CLI compacts the conversation (manual /compact or auto).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ResponseCompact {
-    pub conversation_id: String,
-    pub trigger: String,
-    pub pre_tokens: u64,
 }
 
 /// ACP ID-addressed compaction lifecycle transitions (`compaction_update`):
@@ -500,13 +595,6 @@ pub struct ResponseSubagentActivity {
     pub tool: Option<ResponseTool>,
 }
 
-/// Live thinking-budget token estimate.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ResponseThinking {
-    pub conversation_id: String,
-    pub tokens: u64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseError {
     pub conversation_id: String,
@@ -562,7 +650,7 @@ pub enum ScheduleSpec {
 pub struct ScheduledTask {
     pub id: String,
     pub name: String,
-    /// Workspace folder path (WorkspaceState.path). Used as the claude process CWD.
+    /// Workspace folder path (WorkspaceState.path). Used as the agent process CWD.
     pub workspace: String,
     pub prompt: String,
     pub schedule: ScheduleSpec,
@@ -640,17 +728,6 @@ pub struct ResponseStopped {
 // Loop tasks: iterative agent cycles with exit conditions
 // ---------------------------------------------------------------------------
 
-/// Agent engine discriminator, shared with the frontend.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentEngineId {
-    Claude,
-    Cursor,
-    Codebuddy,
-    Builtin,
-    Codex,
-}
-
 /// An exit condition for a loop task. When any condition is met, the loop
 /// terminates. Conditions are checked after each iteration completes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -699,8 +776,10 @@ pub struct LoopTask {
     pub name: String,
     /// Workspace folder path (same as ScheduledTask.workspace).
     pub workspace: String,
-    /// Which agent engine to use for headless execution.
-    pub engine: AgentEngineId,
+    /// Agent engine id for the iterations (`builtin`, `acp/<key>`; tasks
+    /// written before the native engines were removed may still carry
+    /// `claude` etc., which resolve onto the matching ACP agent).
+    pub engine: String,
     /// Prompt for the first iteration.
     pub initial_prompt: String,
     /// Template for subsequent iterations. Use `{{previous_result}}` as a
@@ -792,15 +871,14 @@ pub struct LoopIterationRecord {
 // Application state
 // ---------------------------------------------------------------------------
 
-type ProcessMap = Arc<Mutex<HashMap<String, SharedAgentProcess>>>;
 /// conversation_id → child pid, so stop_generation can kill the running agent
 /// process without contending for the streaming task's lock.
 type KillRegistry = Arc<Mutex<HashMap<String, u32>>>;
-/// conversation_ids whose current persistent turn was intentionally stopped
-/// (via `stop_generation` or a mid-stream model change). Lets the streaming
-/// task tell a deliberate stop apart from a crash: a stopped turn finalizes
-/// silently instead of emitting "persistent session stdout closed unexpectedly"
-/// and tearing down any session a follow-up message just respawned.
+/// conversation_ids whose current agent turn was intentionally stopped (via
+/// `stop_generation` or a session reset). Lets the streaming task tell a
+/// deliberate stop apart from a crash: a stopped turn finalizes silently
+/// instead of emitting an error and tearing down any session a follow-up
+/// message just respawned.
 type StoppedSet = Arc<Mutex<HashSet<String>>>;
 /// conversation_id → cancel token of the builtin turn currently in flight.
 /// `stop_generation` cancels through THIS map instead of taking the
@@ -811,9 +889,7 @@ type StoppedSet = Arc<Mutex<HashSet<String>>>;
 type BuiltinCancelMap = Arc<StdMutex<HashMap<String, tokio_util::sync::CancellationToken>>>;
 
 pub struct AppState {
-    /// Per-conversation agent processes for parallel execution
-    processes: ProcessMap,
-    /// conversation_id → engine binding (+ external session id for Cursor, etc.)
+    /// conversation_id → engine binding + the agent-side session id to resume.
     conversation_engines: ConversationEngineMap,
     /// User-selected workspace directory
     workspace: Arc<Mutex<Option<String>>>,
@@ -821,13 +897,11 @@ pub struct AppState {
     pty_map: PtyMap,
     /// Running agent child pids, for immediate stop without lock contention
     kill_registry: KillRegistry,
-    /// Persistent (long-lived) sessions for Claude/CodeBuddy
-    sessions: SessionMap,
-    /// Persistent ACP (Agent Client Protocol) sessions for registry agents.
+    /// Live ACP (Agent Client Protocol) sessions — one per conversation.
     acp_sessions: AcpSessionMap,
     /// Builtin engine sessions (in-process agent loop)
     builtin_sessions: BuiltinSessionMap,
-    /// Conversations whose current persistent turn was deliberately stopped.
+    /// Conversations whose current ACP turn was deliberately stopped.
     stopped_convs: StoppedSet,
     /// In-flight builtin turn cancel tokens (see BuiltinCancelMap).
     builtin_cancels: BuiltinCancelMap,
@@ -881,7 +955,6 @@ fn spawn_acp_terminal_pump(
         // when the buffer grew.
         let mut emitted: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
-        let mut last_thinking: u64 = 0;
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             let snapshot: Vec<(String, engine::acp::AcpTerminal)> = terminals
@@ -924,7 +997,7 @@ fn spawn_acp_terminal_pump(
                             },
                         })
                     };
-                    emit_agent_events(&app, &conversation_id, &[evt], &mut last_thinking);
+                    emit_agent_events(&app, &conversation_id, &[evt]);
                 }
             }
         }
@@ -945,11 +1018,50 @@ fn usage_is_empty(u: &engine::UsageInfo) -> bool {
         && u.context_tokens.is_none()
 }
 
-fn emit_agent_events(
+fn emit_agent_events(app: &AppHandle, conversation_id: &str, events: &[NormalizedEvent]) {
+    emit_agent_events_for(app, conversation_id, events, None);
+}
+
+/// `agent-error` for a failed ACP turn, with the agent's identity attached
+/// when the failure means something the user can act on. `reason` is
+/// `"not_authenticated"` when the agent's own message is auth-shaped (the
+/// same best-effort classifier the readiness probe uses), so the frontend says
+/// "not logged in" and offers the login action instead of a generic crash.
+/// Pure: the message and the agent's guidance decide everything.
+fn turn_error_payload(
+    conversation_id: &str,
+    message: &str,
+    agent: Option<&engine::acp::AcpAgentConfig>,
+) -> AcpStartError {
+    let login = engine::classify_probe_error(message) == engine::AuthState::NotAuthenticated;
+    match agent {
+        Some(config) if login => AcpStartError {
+            conversation_id: conversation_id.to_string(),
+            error: message.to_string(),
+            reason: Some(NOT_AUTHENTICATED),
+            agent: Some(config.display_name().to_string()),
+            install_command: None,
+            login_command: engine::acp::login_command_for(&config.key).map(str::to_string),
+        },
+        _ => AcpStartError {
+            conversation_id: conversation_id.to_string(),
+            error: message.to_string(),
+            reason: None,
+            agent: None,
+            install_command: None,
+            login_command: None,
+        },
+    }
+}
+
+/// [`emit_agent_events`] for a turn run by `agent` (None for the builtin
+/// engine and headless paths): its error events carry what the frontend needs
+/// to tell a login problem from a crash.
+fn emit_agent_events_for(
     app: &AppHandle,
     conversation_id: &str,
     events: &[NormalizedEvent],
-    last_thinking: &mut u64,
+    agent: Option<&engine::acp::AcpAgentConfig>,
 ) {
     for evt in events {
         if let Some(text) = evt.streaming_text() {
@@ -1020,19 +1132,6 @@ fn emit_agent_events(
             );
         }
 
-        if let Some(tokens) = evt.thinking_tokens() {
-            if tokens >= last_thinking.saturating_add(8) {
-                *last_thinking = tokens;
-                let _ = app.emit(
-                    "agent-thinking",
-                    ResponseThinking {
-                        conversation_id: conversation_id.to_string(),
-                        tokens,
-                    },
-                );
-            }
-        }
-
         if let Some(u) = evt.usage() {
             if u.kind == "turn" && usage_is_empty(u) {
                 continue;
@@ -1052,21 +1151,6 @@ fn emit_agent_events(
                     num_turns: u.num_turns,
                     model: u.model.clone(),
                     stop_reason: u.stop_reason.clone(),
-                },
-            );
-        }
-
-        if let NormalizedEvent::CompactBoundary {
-            trigger,
-            pre_tokens,
-        } = evt
-        {
-            let _ = app.emit(
-                "agent-compact",
-                ResponseCompact {
-                    conversation_id: conversation_id.to_string(),
-                    trigger: trigger.clone(),
-                    pre_tokens: *pre_tokens,
                 },
             );
         }
@@ -1217,12 +1301,11 @@ fn emit_agent_events(
         }
 
         if let NormalizedEvent::Error { message } = evt {
+            // Same wire shape as every other `agent-error` payload (the extra
+            // keys are skipped when absent).
             let _ = app.emit(
                 "agent-error",
-                ResponseError {
-                    conversation_id: conversation_id.to_string(),
-                    error: message.clone(),
-                },
+                turn_error_payload(conversation_id, message, agent),
             );
         }
 
@@ -1263,61 +1346,37 @@ async fn send_message(
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     let is_continue = is_continue.unwrap_or(false);
-    // The BOUND id (what the conversation/UI remembers) stays whatever the
-    // user picked; the EXEC id may differ since native engines now route
-    // through the ACP path (resolve_exec_engine_id). Keeping them distinct
-    // preserves history, the engine badge, and per-engine config lookups.
-    let bound_engine_id = match engine.as_deref() {
+    // Legacy native ids (`claude`, …) from data written before every agent
+    // moved to ACP resolve onto their ACP agent; the binding and the exec id
+    // are the same canonical id.
+    let engine_id = match engine.as_deref() {
         Some(e) => normalize_engine_id(e).map_err(|e| e.to_string())?,
-        None => {
-            if let Some(existing) =
-                conversation_engine_id(&state.conversation_engines, &conversation_id).await
-            {
-                normalize_engine_id(&existing).map_err(|e| e.to_string())?
-            } else {
-                "claude"
-            }
-        }
+        None => match conversation_engine_id(&state.conversation_engines, &conversation_id).await {
+            Some(existing) => normalize_engine_id(&existing).map_err(|e| e.to_string())?,
+            None => "builtin",
+        },
     };
-    let engine_id = engine::resolve_exec_engine_id(bound_engine_id).map_err(|e| e.to_string())?;
 
-    bind_conversation_engine(
-        &state.conversation_engines,
-        &conversation_id,
-        bound_engine_id,
-    )
-    .await;
+    bind_conversation_engine(&state.conversation_engines, &conversation_id, engine_id).await;
     if let Some(session_id) = session_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        // Remember under the BOUND id so the stored key matches what the
-        // frontend sent and what resolve_session_id later looks up — but only
-        // when exec follows the same id. For aliased native ids the frontend's
-        // value is a LEGACY-format session id (stream-json transcript id), not
-        // an agent-side ACP id; overwriting the ACP id remembered by a prior
-        // ACP turn would corrupt resume. The ACP turn path re-remembers the
-        // real ACP session id under the bound id after handshake (remembering
-        // keyed by bound id below keeps one source of truth).
-        if bound_engine_id == engine_id {
-            remember_session_id(
-                &state.conversation_engines,
-                &conversation_id,
-                engine_id,
-                session_id,
-            )
-            .await;
-        }
+        remember_session_id(
+            &state.conversation_engines,
+            &conversation_id,
+            engine_id,
+            session_id,
+        )
+        .await;
     }
 
-    // Store per-conversation model override on the backend.
     set_conversation_model(&state.conversation_engines, &conversation_id, model.clone()).await;
 
     log::info!(
-        "[send_message] start: conv_id={}, engine={} (exec={}), is_continue={}, model={:?}, msg_len={}",
+        "[send_message] start: conv_id={}, engine={}, is_continue={}, model={:?}, msg_len={}",
         conversation_id,
-        bound_engine_id,
         engine_id,
         is_continue,
         model,
@@ -1339,15 +1398,11 @@ async fn send_message(
         "agent-turn-started",
         ResponseTurnStarted {
             conversation_id: conversation_id.clone(),
-            engine: bound_engine_id.to_string(),
+            engine: engine_id.to_string(),
             workspace: workspace.clone().unwrap_or_default(),
         },
     );
-    // Resume id for the ACP path. Remembered under the BOUND id (one source
-    // of truth for the conversation), whatever exec id the turn dispatches to.
-    let session_id = resolve_session_id(&state.conversation_engines, &conversation_id).await;
-    // Absolute paths of image attachments. Claude/CodeBuddy embed these as native
-    // image content blocks; Cursor (no stream-json stdin) gets them as @mentions.
+    // Absolute paths of image attachments, sent as native image content blocks.
     let images_owned = images.unwrap_or_default();
 
     // --- Builtin engine path (in-process agent loop) ---
@@ -1383,7 +1438,7 @@ async fn send_message(
                         "agent-error",
                         ResponseError {
                             conversation_id: conv_id.clone(),
-                            error: "No ANTHROPIC_API_KEY configured for builtin engine".to_string(),
+                            error: engine::builtin::NO_API_KEY_ERROR.to_string(),
                         },
                     );
                     return;
@@ -1406,7 +1461,6 @@ async fn send_message(
             // appear as they arrive. The session lock is held for the turn —
             // this SERIALIZES builtin conversations, but the cancel map above
             // keeps stop immediate regardless.
-            let mut last_thinking: u64 = 0;
             let result = {
                 let session = sessions.get_mut(&conv_id).unwrap();
                 let app_h = app_handle.clone();
@@ -1417,7 +1471,7 @@ async fn send_message(
                         &images_for_builtin,
                         cancel_token.clone(),
                         |evt| {
-                            emit_agent_events(&app_h, &conv_c, &[evt], &mut last_thinking);
+                            emit_agent_events(&app_h, &conv_c, &[evt]);
                         },
                     )
                     .await
@@ -1477,6 +1531,7 @@ async fn send_message(
     // --- ACP (Agent Client Protocol) registry agents ---
     // Zed-style: one generic persistent-session path drives every registry
     // agent (launch config in the ACP registry, protocol handled by acp.rs).
+    // Registry agents run through the ACP protocol.
     if engine::acp::is_acp_engine_id(engine_id) {
         let acp_sessions = state.acp_sessions.clone();
         let kill_registry = state.kill_registry.clone();
@@ -1484,7 +1539,6 @@ async fn send_message(
         let app_handle = app.clone();
         let conv_id = conversation_id.clone();
         let engine_id_owned = engine_id.to_string();
-        let bound_id_owned = bound_engine_id.to_string();
         let message_owned = message.clone();
         let workspace_owned = workspace.clone();
         // The conversation's persisted model choice becomes the session's
@@ -1539,7 +1593,7 @@ async fn send_message(
                         return;
                     }
                 };
-                match AcpSession::spawn(config, workspace_owned.as_deref()).await {
+                match AcpSession::spawn(config.clone(), workspace_owned.as_deref()).await {
                     Ok(mut session) => {
                         // resume: load the remembered agent-side session id.
                         // An empty id means "nothing usable" — resolve_session_id
@@ -1583,15 +1637,13 @@ async fn send_message(
                                 e,
                                 diagnosis
                             );
-                            let _ = app_handle.emit(
-                                "agent-error",
-                                ResponseError {
-                                    conversation_id: conv_id.clone(),
-                                    error: format!(
-                                        "Failed to establish ACP session: {e}. {diagnosis}"
-                                    ),
-                                },
-                            );
+                            emit_acp_start_error(
+                                &app_handle,
+                                &conv_id,
+                                &config,
+                                format!("Failed to establish ACP session: {e}. {diagnosis}"),
+                            )
+                            .await;
                             return;
                         }
                         if let Err(e) = session.send_message(&message_owned, &images_owned).await {
@@ -1610,14 +1662,12 @@ async fn send_message(
                             kill_registry.lock().await.insert(conv_id.clone(), pid);
                         }
                         if let Some(sid) = session.acp_session_id.clone() {
-                            // Remember under the BOUND engine id: the ACP session
-                            // id belongs to the conversation the user sees, and
-                            // for aliased native ids `engine_id_owned`
-                            // ("acp/<key>") must not overwrite the badge binding.
+                            // Remembered under the BOUND id so the stored key
+                            // matches what resolve_session_id looks up.
                             remember_session_id(
                                 &conversation_engines,
                                 &conv_id,
-                                &bound_id_owned,
+                                &engine_id_owned,
                                 &sid,
                             )
                             .await;
@@ -1627,13 +1677,13 @@ async fn send_message(
                     }
                     Err(e) => {
                         log::error!("[send_message] ACP spawn failed: {}", e);
-                        let _ = app_handle.emit(
-                            "agent-error",
-                            ResponseError {
-                                conversation_id: conv_id.clone(),
-                                error: format!("Failed to start {engine_id_owned}: {e}"),
-                            },
-                        );
+                        emit_acp_start_error(
+                            &app_handle,
+                            &conv_id,
+                            &config,
+                            format!("Failed to start {engine_id_owned}: {e}"),
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -1668,10 +1718,9 @@ async fn send_message(
 
             let engines_after = conversation_engines.clone();
             let conv_id_after = conv_id.clone();
-            // Session-id events during streaming are remembered under the
-            // BOUND id (see the spawn-path comment above).
-            let engine_for_stream = bound_id_owned.clone();
-            let mut last_thinking_ref: u64 = 0;
+            let engine_for_stream = engine_id_owned.clone();
+            // Identifies the agent on a failed turn (login guidance).
+            let agent_for_stream = engine::acp::agent_by_engine_id(&engine_for_stream);
 
             // Clear any "stopped" marker left over from a PRIOR turn.
             {
@@ -1709,7 +1758,12 @@ async fn send_message(
                                 });
                             }
                         }
-                        emit_agent_events(&app_inner, &conv_inner, events, &mut last_thinking_ref);
+                        emit_agent_events_for(
+                            &app_inner,
+                            &conv_inner,
+                            events,
+                            agent_for_stream.as_ref(),
+                        );
                     },
                     move || {
                         stopped_for_read
@@ -1798,593 +1852,13 @@ async fn send_message(
         return Ok(());
     }
 
-    // --- Persistent session path (Claude / CodeBuddy) ---
-    if engine_id == "claude" || engine_id == "codebuddy" {
-        let sessions = state.sessions.clone();
-        let kill_registry = state.kill_registry.clone();
-        let conversation_engines = state.conversation_engines.clone();
-        let app_handle = app.clone();
-        let conv_id = conversation_id.clone();
-        let engine_id_owned = engine_id.to_string();
-        let message_owned = message.clone();
-        let session_id_owned = session_id.clone();
-        let workspace_owned = workspace.clone();
-        let model_owned = model.clone();
-
-        tokio::spawn(async move {
-            let mut sessions = sessions.lock().await;
-
-            // Try to reuse an existing live session. Kill and respawn if the
-            // per-conversation model override has changed since the session was
-            // created — the persistent session's model is baked in at spawn time.
-            let needs_spawn = match sessions.get_mut(&conv_id) {
-                Some(session) => {
-                    if session.is_alive() {
-                        let model_changed =
-                            model_owned.as_deref() != session.model_override.as_deref();
-                        if model_changed {
-                            log::info!(
-                                "[send_message] model changed ({:?} → {:?}), killing session for {}",
-                                session.model_override, model_owned, conv_id
-                            );
-                            session.kill().await;
-                            sessions.remove(&conv_id);
-                            true
-                        } else {
-                            log::info!("[send_message] reusing persistent session for {}", conv_id);
-                            // Write message to the existing session's stdin.
-                            if let Err(e) =
-                                session.send_message(&message_owned, &images_owned).await
-                            {
-                                log::warn!(
-                                    "[send_message] stdin write failed, will respawn: {}",
-                                    e
-                                );
-                                session.kill().await;
-                                sessions.remove(&conv_id);
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                    } else {
-                        log::info!("[send_message] persistent session dead, will respawn");
-                        sessions.remove(&conv_id);
-                        true
-                    }
-                }
-                None => true,
-            };
-
-            // Spawn a new persistent session if needed.
-            if needs_spawn {
-                let resume = is_continue;
-                log::info!(
-                    "[send_message] spawning persistent session: engine={}, resume={}",
-                    engine_id_owned,
-                    resume
-                );
-                match PersistentSession::spawn(
-                    &engine_id_owned,
-                    &session_id_owned,
-                    resume,
-                    workspace_owned.as_deref(),
-                    model_owned.as_deref(),
-                )
-                .await
-                {
-                    Ok(mut session) => {
-                        // Send the first message via stdin.
-                        if let Err(e) = session.send_message(&message_owned, &images_owned).await {
-                            log::error!("[send_message] failed to write first message: {}", e);
-                            let _ = app_handle.emit(
-                                "agent-error",
-                                ResponseError {
-                                    conversation_id: conv_id.clone(),
-                                    error: format!("Failed to send message: {}", e),
-                                },
-                            );
-                            return;
-                        }
-                        if let Some(pid) = session.pid() {
-                            log::info!(
-                                "[send_message] persistent pid {} for conv {}",
-                                pid,
-                                conv_id
-                            );
-                            kill_registry.lock().await.insert(conv_id.clone(), pid);
-                        }
-                        sessions.insert(conv_id.clone(), session);
-                    }
-                    Err(e) => {
-                        log::error!("[send_message] persistent spawn failed: {}", e);
-                        let _ = app_handle.emit(
-                            "agent-error",
-                            ResponseError {
-                                conversation_id: conv_id.clone(),
-                                error: format!("Failed to start {}: {}", engine_id_owned, e),
-                            },
-                        );
-                        return;
-                    }
-                }
-            }
-
-            // Get the stdout reader from the session.
-            let stdout = sessions.get(&conv_id).map(|s| s.stdout()).unwrap();
-
-            // We must release the sessions lock before reading, so the
-            // read_persistent_turn can proceed without deadlock.
-            drop(sessions);
-
-            let engines_after = conversation_engines.clone();
-            let conv_id_after = conv_id.clone();
-            let engine_for_stream = engine_id_owned.clone();
-            let mut last_thinking: u64 = 0;
-
-            // Clear any "stopped" marker left over from a PRIOR turn for this
-            // conversation — only a stop issued during this read window counts
-            // as "this turn was stopped". (Bounded cleanup: a stop that arrives
-            // after the previous turn already finished leaves a marker here that
-            // no task drained; we drop it now.)
-            {
-                let stopped = state_stopped_ref(&app_handle);
-                stopped.lock().await.remove(&conv_id);
-            }
-
-            // -----------------------------------------------------------------
-            // Turn read loop with automatic crash recovery.
-            //
-            // Long-running CLI turns can die mid-stream (OOM, network drop to
-            // the model API, OS suspend/resume, CLI bug). Instead of surfacing
-            // the opaque "persistent session stdout closed unexpectedly" error
-            // to the user, we transparently respawn the session with --resume
-            // and re-issue the message, up to MAX_TURN_RETRIES times. The
-            // resumed session replays the conversation history so the agent
-            // continues from where it left off.
-            // -----------------------------------------------------------------
-            let stopped_set = state_stopped_ref(&app_handle);
-            let stopped_for_read = stopped_set.clone();
-            let conv_id_for_stop_check = conv_id.clone();
-
-            // Whether ANY stdout event was received during this turn. A crash
-            // with this still false means the CLI died at startup (before the
-            // first line), which is deterministic and not worth blind retries.
-            let received_any_output = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-            let mut attempt = 0usize;
-            let mut current_stdout = stdout;
-            let outcome: TurnOutcome = loop {
-                // The stop check closure must be synchronous (it's polled
-                // inside read_persistent_turn before each read). We rely on
-                // try_lock; if contended we conservatively report not-stopped
-                // so the read keeps going — the marker is drained on the next
-                // iteration once the lock frees, or by the crash path below.
-                let stopped_clone = stopped_for_read.clone();
-                let conv_for_closure = conv_id_for_stop_check.clone();
-                let mut last_thinking_ref = last_thinking;
-                let engines_inner = engines_after.clone();
-                let conv_inner = conv_id.clone();
-                let eng_inner = engine_id_owned.clone();
-                let app_inner = app_handle.clone();
-                // Shared activity timestamp: every stdout line refreshes it, so
-                // the idle reaper sees a streaming turn as active and doesn't
-                // kill it IDLE_TIMEOUT after the turn started.
-                let activity = {
-                    let sm = state_sessions_ref(&app_handle);
-                    let sm = sm.lock().await;
-                    sm.get(&conv_id).map(|s| s.activity())
-                };
-                let got_output = Arc::clone(&received_any_output);
-
-                let result = read_persistent_turn(
-                    &engine_for_stream,
-                    current_stdout.clone(),
-                    |events: &[NormalizedEvent]| {
-                        got_output.store(true, std::sync::atomic::Ordering::Relaxed);
-                        for evt in events {
-                            if let Some(sid) = evt.session_id() {
-                                let engines = engines_inner.clone();
-                                let conv = conv_inner.clone();
-                                let eng = eng_inner.clone();
-                                tokio::spawn(async move {
-                                    remember_session_id(&engines, &conv, &eng, &sid).await;
-                                });
-                            }
-                        }
-                        emit_agent_events(&app_inner, &conv_inner, events, &mut last_thinking_ref);
-                    },
-                    move || {
-                        stopped_clone
-                            .try_lock()
-                            .map(|g| g.contains(&conv_for_closure))
-                            .unwrap_or(false)
-                    },
-                    move || {
-                        if let Some(act) = activity.as_ref() {
-                            if let Ok(mut t) = act.lock() {
-                                *t = std::time::Instant::now();
-                            }
-                        }
-                    },
-                )
-                .await;
-
-                // Fold per-attempt bookkeeping back into outer state.
-                last_thinking = last_thinking_ref;
-
-                match result {
-                    TurnOutcome::Done(text) => break TurnOutcome::Done(text),
-                    TurnOutcome::Errored(text) => break TurnOutcome::Errored(text),
-                    TurnOutcome::Stopped { partial } => break TurnOutcome::Stopped { partial },
-                    TurnOutcome::Crashed { reason, .. } => {
-                        // Diagnose the dead child for a better log/error message,
-                        // and tear down the dead session so the respawn below
-                        // inserts cleanly.
-                        let diagnosis = {
-                            let sm = state_sessions_ref(&app_handle);
-                            let mut sm = sm.lock().await;
-                            match sm.get_mut(&conv_id_after) {
-                                Some(s) => {
-                                    let d = s.diagnose_exit().await;
-                                    s.kill().await;
-                                    sm.remove(&conv_id_after);
-                                    d
-                                }
-                                None => "session already removed".to_string(),
-                            }
-                        };
-                        // Drop the stale PID so a concurrent stop doesn't target it.
-                        kill_registry.lock().await.remove(&conv_id_after);
-
-                        // Was this crash actually triggered by a user stop? The
-                        // stop path kills the process, which manifests as EOF
-                        // here. Drain the marker and finalize silently.
-                        let was_stopped = stopped_set.lock().await.remove(&conv_id_after);
-                        if was_stopped {
-                            log::info!(
-                                "[send_message] persistent turn stopped by user for conv {}",
-                                conv_id_after
-                            );
-                            break TurnOutcome::Stopped {
-                                partial: String::new(),
-                            };
-                        }
-
-                        if attempt >= MAX_TURN_RETRIES {
-                            log::error!(
-                                "[send_message] persistent turn crashed after {} retries: {} ({})",
-                                attempt,
-                                reason,
-                                diagnosis
-                            );
-                            break TurnOutcome::Crashed {
-                                partial: String::new(),
-                                reason: format!(
-                                    "Agent stopped unexpectedly: {diagnosis}. {reason}."
-                                ),
-                            };
-                        }
-
-                        // A spawn that died before producing a SINGLE stdout
-                        // line failed at startup — deterministic, not
-                        // transient (e.g. invalid flag, bad session id). The
-                        // one exception worth retrying is "already in use"
-                        // (handled below); everything else just burns the
-                        // retry budget re-dying identically.
-                        let died_instantly =
-                            !received_any_output.load(std::sync::atomic::Ordering::Relaxed);
-                        if died_instantly && !diagnosis.contains("already in use") {
-                            log::error!(
-                                "[send_message] session died at startup without any output ({}); not retrying",
-                                diagnosis
-                            );
-                            break TurnOutcome::Crashed {
-                                partial: String::new(),
-                                reason: format!("Agent failed to start: {diagnosis}. {reason}."),
-                            };
-                        }
-
-                        attempt += 1;
-                        log::warn!(
-                            "[send_message] persistent turn crashed (attempt {}): {} ({}); reconnecting with --resume...",
-                            attempt, reason, diagnosis
-                        );
-
-                        // Tell the frontend to DISCARD the partial content it
-                        // already streamed for this turn. The retried session
-                        // produces a FRESH response (a `--resume` + re-sent
-                        // message does not replay the crashed turn's partial
-                        // text — it answers the message anew), so without a
-                        // reset the old partial text/tools/thinking would be
-                        // left prepended to the new response and the user would
-                        // see garbled, duplicated output.
-                        let _ = app_handle.emit(
-                            "agent-retry",
-                            ResponseRetry {
-                                conversation_id: conv_id_after.clone(),
-                                attempt: attempt as u32,
-                            },
-                        );
-
-                        // Respawn with --resume and re-send the SAME message.
-                        // The resumed session restores prior conversation context
-                        // and answers the message with a fresh response.
-                        let resume_sid = resolve_session_id(&conversation_engines, &conv_id).await;
-                        match PersistentSession::spawn(
-                            &engine_id_owned,
-                            &resume_sid,
-                            true, // resume
-                            workspace_owned.as_deref(),
-                            model_owned.as_deref(),
-                        )
-                        .await
-                        {
-                            Ok(mut s) => {
-                                if let Err(e) = s.send_message(&message_owned, &images_owned).await
-                                {
-                                    log::error!(
-                                        "[send_message] failed to re-send message after reconnect: {}",
-                                        e
-                                    );
-                                    break TurnOutcome::Crashed {
-                                        partial: String::new(),
-                                        reason: format!(
-                                            "Agent crashed ({diagnosis}) and the automatic reconnect failed to resend the message: {e}."
-                                        ),
-                                    };
-                                }
-                                if let Some(pid) = s.pid() {
-                                    kill_registry.lock().await.insert(conv_id.clone(), pid);
-                                }
-                                current_stdout = s.stdout();
-                                {
-                                    let sm = state_sessions_ref(&app_handle);
-                                    sm.lock().await.insert(conv_id.clone(), s);
-                                }
-                                // Loop and read again from the fresh session.
-                                continue;
-                            }
-                            Err(e) => {
-                                log::error!("[send_message] reconnect spawn failed: {}", e);
-                                break TurnOutcome::Crashed {
-                                    partial: String::new(),
-                                    reason: format!(
-                                        "Agent crashed ({diagnosis}) and the automatic reconnect failed: {e}."
-                                    ),
-                                };
-                            }
-                        }
-                    }
-                }
-            };
-
-            // Remove PID from kill registry (the session process stays alive
-            // but we don't want stop_generation to kill it now that the turn
-            // is complete).
-            kill_registry.lock().await.remove(&conv_id_after);
-
-            match outcome {
-                TurnOutcome::Done(full_text) => {
-                    log::info!(
-                        "[send_message] persistent done, total_len={}, retries={}",
-                        full_text.len(),
-                        attempt
-                    );
-                    let _ = app_handle.emit(
-                        "agent-done",
-                        ResponseDone {
-                            conversation_id: conv_id_after,
-                            full_text,
-                        },
-                    );
-                }
-                TurnOutcome::Errored(_) => {
-                    // The CLI emitted an explicit error event during streaming;
-                    // `emit_agent_events` already forwarded it to the frontend
-                    // as `agent-error` (which set the message status to "error"
-                    // and cleared the generating flag). We must NOT emit
-                    // `agent-done` here — that would flip the message back to
-                    // "done" and mask the error. The session may still be alive
-                    // (the CLI ended the turn cleanly with an error), so we
-                    // leave it in the map for reuse on the next message.
-                    log::info!(
-                        "[send_message] persistent turn ended with an error event for conv {}",
-                        conv_id_after
-                    );
-                }
-                TurnOutcome::Stopped { .. } => {
-                    // Finalize silently — the frontend already marked the
-                    // message done when the user hit stop. But the companion
-                    // observer only closes records on agent-done/-error, so
-                    // emit the dedicated stop signal or the pet stays white.
-                    let _ = app_handle.emit(
-                        "agent-stopped",
-                        ResponseStopped {
-                            conversation_id: conv_id_after.clone(),
-                        },
-                    );
-                    log::info!(
-                        "[send_message] persistent turn finalized as stopped for conv {}",
-                        conv_id_after
-                    );
-                }
-                TurnOutcome::Crashed { reason, .. } => {
-                    // Clean up any dead session entry left behind. A LIVE entry
-                    // here is a *different* session (the user already sent a
-                    // follow-up that respawned) which we must never kill.
-                    {
-                        let sessions_map = state_sessions_ref(&app_handle);
-                        let mut sessions = sessions_map.lock().await;
-                        if let Some(s) = sessions.get_mut(&conv_id_after) {
-                            if !s.is_alive() {
-                                if let Some(mut s) = sessions.remove(&conv_id_after) {
-                                    s.kill().await;
-                                }
-                            }
-                        }
-                    }
-                    log::error!("[send_message] persistent stream failed: {}", reason);
-                    let _ = app_handle.emit(
-                        "agent-error",
-                        ResponseError {
-                            conversation_id: conv_id_after,
-                            error: reason,
-                        },
-                    );
-                }
-            }
-        });
-
-        return Ok(());
-    }
-
-    // --- Legacy path (Cursor) ---
-    {
-        let mut processes = state.processes.lock().await;
-        if !processes.contains_key(&conversation_id) {
-            processes.insert(
-                conversation_id.clone(),
-                Arc::new(Mutex::new(AgentProcess::new())),
-            );
-        }
-    }
-
-    let kill_registry = state.kill_registry.clone();
-    let conversation_engines = state.conversation_engines.clone();
-    let app_handle = app.clone();
-    let conv_id = conversation_id.clone();
-    let engine_id_owned = engine_id.to_string();
-    // Cursor takes the message as a CLI arg, so it can't accept native image
-    // blocks — append image attachments as absolute @mention lines instead.
-    let mut message_owned = message.clone();
-    if !images_owned.is_empty() {
-        let mentions = images_owned
-            .iter()
-            .map(|p| format!("@{p}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        message_owned = if message_owned.trim().is_empty() {
-            mentions
-        } else {
-            format!("{}\n\n{}", message_owned.trim_end(), mentions)
-        };
-    }
-    let model_owned = model.clone();
-
-    tokio::spawn(async move {
-        let spawn_result = if is_continue {
-            spawn_continue(
-                &engine_id_owned,
-                &session_id,
-                &message_owned,
-                workspace.as_deref(),
-                model_owned.as_deref(),
-            )
-            .await
-        } else {
-            spawn_single(
-                &engine_id_owned,
-                &session_id,
-                &message_owned,
-                workspace.as_deref(),
-                model_owned.as_deref(),
-            )
-            .await
-        };
-
-        let child = match spawn_result {
-            Err(e) => {
-                log::error!("[send_message] spawn failed: {}", e);
-                let _ = app_handle.emit(
-                    "agent-error",
-                    ResponseError {
-                        conversation_id: conv_id.clone(),
-                        error: format!("Failed to start {}: {}", engine_id_owned, e),
-                    },
-                );
-                return;
-            }
-            Ok(child) => child,
-        };
-
-        if let Some(pid) = child.id() {
-            log::info!("[send_message] registered pid {} for conv {}", pid, conv_id);
-            kill_registry.lock().await.insert(conv_id.clone(), pid);
-        }
-
-        log::info!("[send_message] process spawned, reading stream...");
-
-        let app_after = app_handle.clone();
-        let conv_id_after = conv_id.clone();
-        let engines_after = conversation_engines.clone();
-        let engine_for_stream = engine_id_owned.clone();
-        let mut last_thinking: u64 = 0;
-        let mut stream_had_error = false;
-
-        let result = read_child_stream(&engine_for_stream, child, |events| {
-            for evt in events {
-                if matches!(evt, NormalizedEvent::Error { .. }) {
-                    stream_had_error = true;
-                }
-                if let Some(sid) = evt.session_id() {
-                    let engines = engines_after.clone();
-                    let conv = conv_id.clone();
-                    let eng = engine_id_owned.clone();
-                    tokio::spawn(async move {
-                        remember_session_id(&engines, &conv, &eng, &sid).await;
-                    });
-                }
-            }
-            emit_agent_events(&app_handle, &conv_id, events, &mut last_thinking);
-        })
-        .await;
-
-        kill_registry.lock().await.remove(&conv_id_after);
-
-        if stream_had_error {
-            log::info!(
-                "[send_message] stream ended with error event for conv {}",
-                conv_id_after
-            );
-            return;
-        }
-
-        match result {
-            Ok(full_text) => {
-                log::info!("[send_message] done, total_len={}", full_text.len());
-                let _ = app_after.emit(
-                    "agent-done",
-                    ResponseDone {
-                        conversation_id: conv_id_after,
-                        full_text,
-                    },
-                );
-            }
-            Err(e) => {
-                log::error!("[send_message] stream error: {}", e);
-                let _ = app_after.emit(
-                    "agent-error",
-                    ResponseError {
-                        conversation_id: conv_id_after,
-                        error: e.to_string(),
-                    },
-                );
-            }
-        }
-    });
-
-    Ok(())
+    Err(format!(
+        "engine {engine_id} does not run agent turns (unknown engine)"
+    ))
 }
 
-/// Helper to get a reference to the SessionMap from the AppHandle.
-/// This is needed inside spawned tasks where `state` is not available.
-fn state_sessions_ref(app: &AppHandle) -> SessionMap {
-    app.state::<AppState>().sessions.clone()
-}
-
-/// Helper to get the stopped-conversation set from the AppHandle, for the same
-/// reason as `state_sessions_ref` (spawned tasks have no `state` parameter).
+/// Helper to get the stopped-conversation set from the AppHandle (spawned
+/// tasks have no `state` parameter).
 fn state_stopped_ref(app: &AppHandle) -> StoppedSet {
     app.state::<AppState>().stopped_convs.clone()
 }
@@ -3117,13 +2591,28 @@ fn list_skills(workspace: Option<String>, force: Option<bool>) -> Result<Vec<Ski
 
 // ---------------------------------------------------------------------------
 // Plugin / marketplace management (thin wrappers around `claude plugin ...`)
+//
+// Skills and marketplaces follow the Claude agent plugin standard, so these
+// drive the `claude` CLI directly — a one-shot tool feature, not an agent
+// turn. The binary is found on the login shell's PATH and given the Claude
+// agent's environment (same prefixes as its ACP registry entry).
 // ---------------------------------------------------------------------------
+
+/// Run a `claude <args>` subcommand to completion and return its stdout.
+async fn run_claude_plugin_command(args: Vec<String>) -> anyhow::Result<String> {
+    let env_prefixes = engine::acp::env_prefixes_for("claude");
+    let binary =
+        engine::shared::find_binary_with_shell(&["claude"], "Claude Code CLI (claude plugin …)")
+            .await?;
+    let env = engine::shared::collect_env("claude", env_prefixes, engine::shared::ENV_EXACT).await;
+    engine::shared::run_cli_command(&binary, &args, &env).await
+}
 
 /// `claude plugin marketplace list --json` — configured marketplaces, as the
 /// raw JSON string for the frontend to parse.
 #[tauri::command]
 async fn plugin_marketplace_list() -> Result<String, String> {
-    engine::claude::run_claude_command(vec![
+    run_claude_plugin_command(vec![
         "plugin".into(),
         "marketplace".into(),
         "list".into(),
@@ -3137,7 +2626,7 @@ async fn plugin_marketplace_list() -> Result<String, String> {
 /// all added marketplaces, as the raw JSON string for the frontend to parse.
 #[tauri::command]
 async fn plugin_available() -> Result<String, String> {
-    engine::claude::run_claude_command(vec![
+    run_claude_plugin_command(vec![
         "plugin".into(),
         "list".into(),
         "--json".into(),
@@ -3155,7 +2644,7 @@ async fn plugin_marketplace_add(source: String, scope: Option<String>) -> Result
         args.push("--scope".into());
         args.push(s);
     }
-    engine::claude::run_claude_command(args)
+    run_claude_plugin_command(args)
         .await
         .map_err(|e| e.to_string())
 }
@@ -3163,7 +2652,7 @@ async fn plugin_marketplace_add(source: String, scope: Option<String>) -> Result
 /// Remove a configured marketplace by name.
 #[tauri::command]
 async fn plugin_marketplace_remove(name: String) -> Result<String, String> {
-    engine::claude::run_claude_command(vec![
+    run_claude_plugin_command(vec![
         "plugin".into(),
         "marketplace".into(),
         "remove".into(),
@@ -3176,7 +2665,7 @@ async fn plugin_marketplace_remove(name: String) -> Result<String, String> {
 /// Install a plugin; `plugin_id` is `name@marketplace`.
 #[tauri::command]
 async fn plugin_install(plugin_id: String) -> Result<String, String> {
-    engine::claude::run_claude_command(vec!["plugin".into(), "install".into(), plugin_id])
+    run_claude_plugin_command(vec!["plugin".into(), "install".into(), plugin_id])
         .await
         .map_err(|e| e.to_string())
 }
@@ -3184,7 +2673,7 @@ async fn plugin_install(plugin_id: String) -> Result<String, String> {
 /// Uninstall an installed plugin by name.
 #[tauri::command]
 async fn plugin_uninstall(name: String) -> Result<String, String> {
-    engine::claude::run_claude_command(vec!["plugin".into(), "uninstall".into(), name])
+    run_claude_plugin_command(vec!["plugin".into(), "uninstall".into(), name])
         .await
         .map_err(|e| e.to_string())
 }
@@ -5767,16 +5256,6 @@ async fn run_application_action(
     let engine_id = normalize_engine_id(engine.as_deref().unwrap_or("builtin"))
         .map_err(|e| e.to_string())?
         .to_string();
-    // Native ids are aliases now: execution goes through the ACP registry.
-    let exec_engine_id = engine::resolve_exec_engine_id(&engine_id)
-        .map_err(|e| e.to_string())?
-        .to_string();
-    if engine_id != exec_engine_id {
-        log::warn!(
-            "[applications] engine {engine_id} has no read-only headless mode through ACP; \
-             running with default permissions confined to the app data directory"
-        );
-    }
     let model_override = model.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let data_path =
         ensure_application_data_child_dir(&application_data_root(&app)?, &id, "storage")?;
@@ -5797,7 +5276,7 @@ async fn run_application_action(
     let run_result: Result<String, String> = if engine_id == "builtin" {
         let api_key = engine::builtin::get_api_key();
         if api_key.is_empty() {
-            Err("No ANTHROPIC_API_KEY configured for builtin engine".to_string())
+            Err(engine::builtin::NO_API_KEY_ERROR.to_string())
         } else {
             let base_url = engine::builtin::get_base_url();
             let mut session = BuiltinSession::new_readonly(
@@ -5854,16 +5333,20 @@ async fn run_application_action(
                 Err(e) => Err(e.to_string()),
             }
         }
-    } else if engine::acp::is_acp_engine_id(&exec_engine_id) {
-        // Aliased native id or direct acp/<key>: run through the shared ACP
-        // session path. Read-only enforcement isn't available over ACP — the
-        // warning above covers it; the cwd is the app data directory.
+    } else if engine::acp::is_acp_engine_id(&engine_id) {
+        // ACP agent: run through the shared ACP session path. Read-only
+        // enforcement isn't available over ACP; the cwd is the app data
+        // directory, so the app's own files can't be rewritten.
+        log::warn!(
+            "[applications] engine {engine_id} has no read-only headless mode through ACP; \
+             running with default permissions confined to the app data directory"
+        );
         let app_for_stream = app.clone();
         let run_id_for_stream = run_id.clone();
         let mut stream_text = String::new();
         match run_acp_headless_turn(
             &app,
-            &exec_engine_id,
+            &engine_id,
             &format!("application:{run_id}"),
             &prompt,
             Some(data_path_string.as_str()),
@@ -5904,19 +5387,9 @@ async fn run_application_action(
             AcpHeadlessOutcome::Stopped => Err("Application agent turn was cancelled".to_string()),
         }
     } else {
-        let child = spawn_headless(
-            &engine_id,
-            &run_id,
-            &prompt,
-            Some(&data_path_string),
-            model_override,
-            true,
-        )
-        .await
-        .map_err(|e| format!("Failed to start application agent: {e}"))?;
-        read_child_stream(&engine_id, child, |_events| {})
-            .await
-            .map_err(|e| e.to_string())
+        Err(format!(
+            "Application agent engine '{engine_id}' is not an available agent"
+        ))
     };
 
     let finished = Utc::now();
@@ -6106,12 +5579,10 @@ async fn set_engine_model_config(
 }
 
 /// Called by the frontend when the user changes the per-conversation model
-/// override in the InputBar dropdown. Updates the backend model state and
-/// kills any existing persistent session so the next `send_message` will
-/// respawn it with the new model.
+/// override in the InputBar dropdown. Updates the backend model state and, for
+/// an ACP agent with a live session, switches the model on it in place.
 #[tauri::command]
 async fn update_conversation_model(
-    app: AppHandle,
     conversation_id: String,
     model: Option<String>,
     engine: Option<String>,
@@ -6119,9 +5590,12 @@ async fn update_conversation_model(
 ) -> Result<(), String> {
     let engine_id = match engine.as_deref() {
         Some(e) => engine::normalize_engine_id(e).map_err(|e| e.to_string())?,
-        None => &conversation_engine_id(&state.conversation_engines, &conversation_id)
-            .await
-            .unwrap_or_else(|| "claude".to_string()),
+        None => normalize_engine_id(
+            &conversation_engine_id(&state.conversation_engines, &conversation_id)
+                .await
+                .unwrap_or_else(|| "builtin".to_string()),
+        )
+        .map_err(|e| e.to_string())?,
     };
 
     // Update the engine binding first (ensures entry exists).
@@ -6138,15 +5612,14 @@ async fn update_conversation_model(
         model
     );
 
-    // ACP path: apply the model on the LIVE session via
+    // ACP agents: apply the model on the LIVE session via
     // `session/set_config_option` — the ACP-native equivalent of typing /model
     // in the CLI. No kill/respawn: ACP sessions survive model switches. A
     // session that isn't up yet just persists the choice; the next
     // send_message applies it as the initial config option. If the live
     // application fails (agent rejected the value), keep the persisted choice
     // and let the respawn path retry, but surface the error.
-    let exec_engine = engine::resolve_exec_engine_id(engine_id).unwrap_or(engine_id);
-    if engine::acp::is_acp_engine_id(exec_engine) {
+    if engine::acp::is_acp_engine_id(engine_id) {
         if let Some(value) = model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
             let mut sessions = state.acp_sessions.lock().await;
             if let Some(session) = sessions.get_mut(&conversation_id) {
@@ -6179,48 +5652,8 @@ async fn update_conversation_model(
         return Ok(());
     }
 
-    // Kill any existing persistent session so the next send_message will
-    // respawn with the new model. Only Claude/CodeBuddy use persistent
-    // sessions; Cursor spawns per-message so no cleanup needed.
-    if engine_id == "claude" || engine_id == "codebuddy" {
-        let had_session = state.sessions.lock().await.contains_key(&conversation_id);
-        if had_session {
-            // The kill below finalizes the in-flight turn silently; observers
-            // (companion) need the dedicated stop signal to close the record.
-            let _ = app.emit(
-                "agent-stopped",
-                ResponseStopped {
-                    conversation_id: conversation_id.clone(),
-                },
-            );
-        }
-        let mut sessions = state.sessions.lock().await;
-        if let Some(session) = sessions.get_mut(&conversation_id) {
-            log::info!(
-                "[set_conversation_model] killing persistent session for conv {} (model changed)",
-                conversation_id
-            );
-            // Same rationale as stop_generation: if a turn is mid-stream when
-            // the model changes, mark it stopped so the streaming task
-            // finalizes silently on the kill-induced EOF instead of erroring.
-            state
-                .stopped_convs
-                .lock()
-                .await
-                .insert(conversation_id.clone());
-            session.kill().await;
-            sessions.remove(&conversation_id);
-        }
-        // Also remove from kill registry (the old PID is stale).
-        state.kill_registry.lock().await.remove(&conversation_id);
-    }
-
-    Ok(())
-}
-
-#[tauri::command]
-async fn set_model_config(config: HashMap<String, String>) -> Result<(), String> {
-    engine::set_model_config_overrides(config);
+    // Builtin: nothing to tear down — the next turn creates/uses a session
+    // with the stored model.
     Ok(())
 }
 
@@ -6253,34 +5686,6 @@ async fn stop_generation(
         }
     }
 
-    // Then, check if this is a persistent session (Claude/CodeBuddy).
-    {
-        let mut sessions = state.sessions.lock().await;
-        if let Some(session) = sessions.get_mut(&conversation_id) {
-            log::info!(
-                "[stop_generation] killing persistent session for conv {}",
-                conversation_id
-            );
-            // Mark this turn as intentionally stopped BEFORE killing. The kill
-            // closes stdout, so the still-running streaming task's read returns
-            // EOF; without this marker it can't tell a deliberate stop from a
-            // crash and would emit "persistent session stdout closed
-            // unexpectedly" and tear down any session a follow-up message just
-            // respawned. Flag-first guarantees the marker is set before the EOF.
-            state
-                .stopped_convs
-                .lock()
-                .await
-                .insert(conversation_id.clone());
-            // Kill the persistent process. The next message will respawn via --resume.
-            session.kill().await;
-            sessions.remove(&conversation_id);
-            // The PID is now stale; drop it so a later stop targets a respawn.
-            state.kill_registry.lock().await.remove(&conversation_id);
-            return Ok(());
-        }
-    }
-
     // ACP agents: cancel the in-flight prompt turn via session/cancel, then
     // answer any pending permission requests with `cancelled` (spec-required).
     {
@@ -6292,7 +5697,7 @@ async fn stop_generation(
                 conversation_id
             );
             // Mark the turn stopped BEFORE cancelling so the reader's EOF/crash
-            // path finalizes silently (same contract as the persistent path).
+            // path finalizes silently.
             state
                 .stopped_convs
                 .lock()
@@ -6308,49 +5713,18 @@ async fn stop_generation(
         }
     }
 
-    // Legacy path (Cursor / fallback).
-    let pid = {
-        let registry = state.kill_registry.lock().await;
-        registry.get(&conversation_id).copied()
-    };
-
-    if let Some(pid) = pid {
-        log::info!(
-            "[stop_generation] killing claude pid {} for conv {}",
-            pid,
-            conversation_id
-        );
-        // Send SIGTERM to the claude process; its stdout closes, read_stream returns,
-        // and the streaming task emits claude-done with whatever was streamed so far.
-        let _ = tokio::process::Command::new("kill")
-            .arg(pid.to_string())
-            .kill_on_drop(true)
-            .output()
-            .await;
-    } else {
-        // Fallback: nothing in the registry (e.g. not streaming) — try the old path.
-        let proc_arc = {
-            let processes = state.processes.lock().await;
-            processes.get(&conversation_id).cloned()
-        };
-        if let Some(proc_arc) = proc_arc {
-            let mut proc = proc_arc.lock().await;
-            proc.kill().await;
-        }
-    }
-
     Ok(())
 }
 
 /// Respond to a permission request from the agent.
-/// When the agent emits a `permission_request` event, the frontend shows
-/// a confirmation dialog. This command writes the user's response back
-/// to the persistent session's stdin.
+/// When the agent sends `session/request_permission`, the frontend shows
+/// a confirmation card. This command answers that pending request on the
+/// live ACP session with the stored allow-ish / reject-ish option id — ACP
+/// answers carry only the chosen option, there is no free-text field.
 #[tauri::command]
 async fn respond_permission(
     conversation_id: String,
     allow: bool,
-    message: Option<String>,
     app: AppHandle,
 ) -> Result<(), String> {
     // ACP agents: answer the oldest pending session/request_permission with
@@ -6368,171 +5742,38 @@ async fn respond_permission(
             .await
             .map_err(|e| format!("Failed to send ACP permission response: {}", e));
     }
-
-    let sessions = state_sessions_ref(&app);
-    let mut sessions = sessions.lock().await;
-
-    match sessions.get_mut(&conversation_id) {
-        Some(session) => {
-            if !session.is_alive() {
-                return Err("Session is no longer alive".to_string());
-            }
-            session
-                .respond_permission(allow, message.as_deref())
-                .await
-                .map_err(|e| format!("Failed to send permission response: {}", e))
-        }
-        None => Err(format!(
-            "No persistent session found for conversation {}",
-            conversation_id
-        )),
-    }
+    Err(format!(
+        "No live agent session found for conversation {conversation_id}"
+    ))
 }
 
-/// Run /compact on the conversation's live persistent session (Claude /
-/// CodeBuddy only). The compaction turn's events stream to the frontend like
-/// a normal turn; `agent-compact` marks the boundary in the UI. Compaction
-/// rewrites the CLI-side session file, so later `--resume` spawns replay the
-/// smaller transcript.
-#[tauri::command]
-async fn compact_session(
-    app: AppHandle,
-    conversation_id: String,
-    state: tauri::State<'_, AppState>,
-) -> Result<(), String> {
-    let engine_id = conversation_engine_id(&state.conversation_engines, &conversation_id)
-        .await
-        .unwrap_or_else(|| "claude".to_string());
-    if engine_id != "claude" && engine_id != "codebuddy" {
-        return Err(format!("engine {} does not support compaction", engine_id));
-    }
-
-    // Busy guard: a turn in flight holds the conversation's PID in the kill
-    // registry from spawn until the read loop finishes.
-    if state
-        .kill_registry
-        .lock()
-        .await
-        .contains_key(&conversation_id)
-    {
-        return Err("agent is busy".to_string());
-    }
-
-    let sessions = state_sessions_ref(&app);
-    let stdout = {
-        let mut sessions = sessions.lock().await;
-        let session = sessions
-            .get_mut(&conversation_id)
-            .ok_or_else(|| "no live session".to_string())?;
-        if !session.is_alive() {
-            return Err("no live session".to_string());
-        }
-        session
-            .send_command("/compact")
-            .await
-            .map_err(|e| e.to_string())?;
-        session.stdout()
-    };
-    // Drop the sessions lock before reading: read_persistent_turn polls the
-    // stdout mutex that the idle reaper / send_message also touch.
-    drop(sessions);
-
-    log::info!(
-        "[compact_session] reading compaction turn for {}",
-        conversation_id
-    );
-
-    let mut last_thinking: u64 = 0;
-    let stopped = state_stopped_ref(&app);
-    let stopped_for_read = stopped.clone();
-    let conv_for_stop = conversation_id.clone();
-    let outcome = read_persistent_turn(
-        &engine_id,
-        stdout,
-        |events: &[NormalizedEvent]| {
-            emit_agent_events(&app, &conversation_id, events, &mut last_thinking);
-        },
-        move || {
-            stopped_for_read
-                .try_lock()
-                .map(|g| g.contains(&conv_for_stop))
-                .unwrap_or(false)
-        },
-        || {},
-    )
-    .await;
-
-    match outcome {
-        TurnOutcome::Done(_) | TurnOutcome::Stopped { .. } => Ok(()),
-        TurnOutcome::Errored(e) => Err(e),
-        TurnOutcome::Crashed { reason, .. } => {
-            // Dead session: remove so the next send_message respawns cleanly.
-            let sessions = state_sessions_ref(&app);
-            sessions.lock().await.remove(&conversation_id);
-            state.kill_registry.lock().await.remove(&conversation_id);
-            Err(reason)
-        }
-    }
-}
-
-/// Kill the conversation's live session and rebind it to a fresh external
-/// session id, so the next message starts with empty context. Returns the new
-/// session id (claude/codebuddy) or None (cursor/codex re-establish their own
-/// binding on the next spawn via SessionEstablished). Covers both the native
-/// persistent-session map and the ACP session map (native engines aliased
-/// through the registry live there).
+/// Kill the conversation's live ACP session and drop its remembered
+/// agent-side session id, so the next message starts with empty context while
+/// the chat display/history stays intact. Returns None — the agent assigns a
+/// new session id on the next spawn.
 #[tauri::command]
 async fn reset_session(
     app: AppHandle,
     conversation_id: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<String>, String> {
-    let engine_id = conversation_engine_id(&state.conversation_engines, &conversation_id)
-        .await
-        .unwrap_or_else(|| "claude".to_string());
-
-    // Mirror update_conversation_model's teardown: mark any in-flight turn
-    // stopped so it finalizes silently on the kill-induced EOF.
-    let had_session = state.sessions.lock().await.contains_key(&conversation_id)
-        || state
-            .acp_sessions
-            .lock()
-            .await
-            .contains_key(&conversation_id);
-    if had_session {
-        let _ = app.emit(
-            "agent-stopped",
-            ResponseStopped {
-                conversation_id: conversation_id.clone(),
-            },
-        );
-    }
+    // Kill the ACP session (if any) and drop the entry so the next
+    // send_message spawns fresh. The remembered agent-side ACP session id is
+    // cleared too — resuming it would restore the very context the user asked
+    // to discard. Mark any in-flight turn stopped so it finalizes silently on
+    // the kill-induced EOF.
     {
-        let mut sessions = state.sessions.lock().await;
-        if let Some(session) = sessions.get_mut(&conversation_id) {
-            log::info!(
-                "[reset_session] killing persistent session for conv {}",
-                conversation_id
-            );
-            state
-                .stopped_convs
-                .lock()
-                .await
-                .insert(conversation_id.clone());
-            session.kill().await;
-            sessions.remove(&conversation_id);
-        }
-    }
-    {
-        // ACP sessions (registry agents + aliased native ids): kill the
-        // process and drop the entry so the next send_message spawns fresh.
-        // The remembered agent-side ACP session id is cleared too — resuming
-        // it would restore the very context the user asked to discard.
         let mut acp_sessions = state.acp_sessions.lock().await;
         if let Some(session) = acp_sessions.get_mut(&conversation_id) {
             log::info!(
                 "[reset_session] killing ACP session for conv {}",
                 conversation_id
+            );
+            let _ = app.emit(
+                "agent-stopped",
+                ResponseStopped {
+                    conversation_id: conversation_id.clone(),
+                },
             );
             state
                 .stopped_convs
@@ -6544,56 +5785,8 @@ async fn reset_session(
         }
     }
     state.kill_registry.lock().await.remove(&conversation_id);
-    if engine::acp::is_acp_engine_id(
-        engine::resolve_exec_engine_id(&engine_id).unwrap_or(&engine_id),
-    ) {
-        clear_session_id(&state.conversation_engines, &conversation_id).await;
-        return Ok(None);
-    }
-
-    if engine_id == "claude" || engine_id == "codebuddy" {
-        let new_id = uuid::Uuid::new_v4().to_string();
-        remember_session_id(
-            &state.conversation_engines,
-            &conversation_id,
-            &engine_id,
-            &new_id,
-        )
-        .await;
-        log::info!(
-            "[reset_session] conv {} rebound to fresh session {}",
-            conversation_id,
-            new_id
-        );
-        Ok(Some(new_id))
-    } else {
-        clear_session_id(&state.conversation_engines, &conversation_id).await;
-        Ok(None)
-    }
-}
-
-/// Whether a live persistent session exists for the conversation (drives the
-/// compact button's enabled state in the UI). Checks both the native
-/// persistent-session map and the ACP session map (native engines aliased
-/// through the registry live there).
-#[tauri::command]
-async fn has_live_session(app: AppHandle, conversation_id: String) -> Result<bool, String> {
-    let sessions = state_sessions_ref(&app);
-    let mut sessions = sessions.lock().await;
-    if sessions
-        .get_mut(&conversation_id)
-        .map(|s| s.is_alive())
-        .unwrap_or(false)
-    {
-        return Ok(true);
-    }
-    drop(sessions);
-    let acp_sessions = state_acp_sessions_ref(&app);
-    let mut acp_sessions = acp_sessions.lock().await;
-    Ok(acp_sessions
-        .get_mut(&conversation_id)
-        .map(|s| s.is_alive())
-        .unwrap_or(false))
+    clear_session_id(&state.conversation_engines, &conversation_id).await;
+    Ok(None)
 }
 
 #[tauri::command]
@@ -6929,7 +6122,7 @@ async fn backfill_list(
                 let _engine = conv
                     .get("engine")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("claude");
+                    .unwrap_or("builtin");
 
                 if conv_id.is_empty() || existing_ids.contains(conv_id) {
                     continue;
@@ -7393,18 +6586,7 @@ struct HistoryPatch {
 
 #[tauri::command]
 async fn save_history_patch(patch: HistoryPatch, app: AppHandle) -> Result<(), String> {
-    let mut out = String::new();
-    for entry in &patch.upserts {
-        let line = serde_json::to_string(entry)
-            .map_err(|e| format!("Failed to serialize history entry: {e}"))?;
-        out.push_str(&line);
-        out.push('\n');
-    }
-    for id in &patch.remove_ids {
-        let id = serde_json::to_string(id)
-            .map_err(|e| format!("Failed to serialize history tombstone: {e}"))?;
-        out.push_str(&format!("{{\"delete\":{id}}}\n"));
-    }
+    let out = render_history_patch(&patch)?;
     if out.is_empty() {
         return Ok(());
     }
@@ -7420,13 +6602,150 @@ async fn save_history_patch(patch: HistoryPatch, app: AppHandle) -> Result<(), S
         .map_err(|e| format!("Failed to flush {}: {e}", path.display()))
 }
 
+/// The lines `save_history_patch` appends: one upsert line per changed
+/// conversation, then one `{"delete": "<id>"}` tombstone per removed id.
+/// Empty when there is nothing to write.
+fn render_history_patch(patch: &HistoryPatch) -> Result<String, String> {
+    let mut out = String::new();
+    for entry in &patch.upserts {
+        let line = serde_json::to_string(entry)
+            .map_err(|e| format!("Failed to serialize history entry: {e}"))?;
+        out.push_str(&line);
+        out.push('\n');
+    }
+    for id in &patch.remove_ids {
+        let id = serde_json::to_string(id)
+            .map_err(|e| format!("Failed to serialize history tombstone: {e}"))?;
+        out.push_str(&format!("{{\"delete\":{id}}}\n"));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod history_patch_tests {
+    use super::*;
+
+    /// What Tauri does for `async fn save_history_patch(patch: HistoryPatch, ..)`:
+    /// it takes `payload.get("patch")` and deserializes that value into
+    /// `HistoryPatch` (`CommandItem::parse` + the blanket `CommandArg` impl).
+    /// `CommandItem` wraps a live `InvokeMessage` (needs a webview), so the
+    /// lookup is reproduced here rather than run through Tauri itself.
+    fn extract_patch(payload: &serde_json::Value) -> Result<HistoryPatch, String> {
+        match payload.get("patch") {
+            Some(value) => serde_json::from_value(value.clone()).map_err(|e| e.to_string()),
+            None => Err("command save_history_patch missing required key patch".to_string()),
+        }
+    }
+
+    fn frontend_args() -> serde_json::Value {
+        // Exactly what storage.ts `historyPatchArgs` sends.
+        serde_json::json!({
+            "patch": {
+                "upserts": [
+                    { "workspace_id": "/tmp/ws", "conversation": { "id": "c1", "title": "Hi" } },
+                    { "workspace_id": "/tmp/ws2", "conversation": { "id": "c2" } }
+                ],
+                "remove_ids": ["c0"]
+            }
+        })
+    }
+
+    #[test]
+    fn accepts_the_argument_object_the_frontend_sends() {
+        let patch = extract_patch(&frontend_args()).expect("frontend payload must deserialize");
+        assert_eq!(patch.upserts.len(), 2);
+        assert_eq!(patch.upserts[0].workspace_id, "/tmp/ws");
+        assert_eq!(patch.upserts[0].conversation["id"], "c1");
+        assert_eq!(patch.upserts[1].conversation["id"], "c2");
+        // The struct field is snake_case on the wire.
+        assert_eq!(patch.remove_ids, vec!["c0".to_string()]);
+
+        // And the command body renders it as appended log lines.
+        assert_eq!(
+            render_history_patch(&patch).unwrap(),
+            concat!(
+                r#"{"workspace_id":"/tmp/ws","conversation":{"id":"c1","title":"Hi"}}"#,
+                "\n",
+                r#"{"workspace_id":"/tmp/ws2","conversation":{"id":"c2"}}"#,
+                "\n",
+                r#"{"delete":"c0"}"#,
+                "\n",
+            )
+        );
+    }
+
+    #[test]
+    fn empty_patch_round_trips_and_writes_nothing() {
+        for payload in [
+            serde_json::json!({ "patch": {} }),
+            serde_json::json!({ "patch": { "upserts": [], "remove_ids": [] } }),
+            serde_json::json!({ "patch": { "upserts": [] } }),
+        ] {
+            let patch = extract_patch(&payload).expect("empty patch must deserialize");
+            assert!(patch.upserts.is_empty());
+            assert!(patch.remove_ids.is_empty());
+            assert_eq!(render_history_patch(&patch).unwrap(), "");
+        }
+    }
+
+    #[test]
+    fn tombstones_only() {
+        let payload = serde_json::json!({ "patch": { "upserts": [], "remove_ids": ["a", "b"] } });
+        let patch = extract_patch(&payload).unwrap();
+        assert_eq!(
+            render_history_patch(&patch).unwrap(),
+            "{\"delete\":\"a\"}\n{\"delete\":\"b\"}\n"
+        );
+    }
+
+    /// The shape the frontend sent from 0d3168f to now: the fields at the top
+    /// level. Tauri looks up `patch` and does not find it — this is the
+    /// rejection that broke every incremental history save.
+    #[test]
+    fn flat_upserts_and_remove_ids_at_the_top_level_is_rejected() {
+        let old = serde_json::json!({
+            "upserts": [{ "workspace_id": "/tmp/ws", "conversation": { "id": "c1" } }],
+            "removeIds": ["c0"]
+        });
+        let err = extract_patch(&old).unwrap_err();
+        assert!(err.contains("missing required key patch"), "{err}");
+        // Same fields, camelCase inside the patch: not what the struct reads.
+        let camel = serde_json::json!({ "patch": { "upserts": [], "removeIds": ["c0"] } });
+        let patch = extract_patch(&camel).unwrap();
+        assert!(
+            patch.remove_ids.is_empty(),
+            "removeIds is not a known field"
+        );
+    }
+
+    /// An entry is `workspace_id` + the conversation object as-is.
+    #[test]
+    fn upsert_entry_shape_matches_the_full_snapshot_path() {
+        let entry: HistoryEntry = serde_json::from_value(serde_json::json!({
+            "workspace_id": "/ws",
+            "conversation": { "id": "c1", "messages": [], "engine": "acp/claude" }
+        }))
+        .unwrap();
+        assert_eq!(entry.workspace_id, "/ws");
+        assert_eq!(entry.conversation["engine"], "acp/claude");
+        assert!(serde_json::from_value::<HistoryEntry>(
+            serde_json::json!({ "workspaceId": "/ws", "conversation": {} })
+        )
+        .is_err());
+    }
+}
+
 #[tauri::command]
-async fn check_engines_available() -> Result<Vec<EngineStatusResponse>, String> {
-    Ok(check_all_engines()
-        .await
-        .into_iter()
-        .map(EngineStatusResponse::from)
-        .collect())
+async fn check_engines_available() -> Result<EnginesStatusResponse, String> {
+    let statuses = check_all_engines().await;
+    let install_reminder = engine::acp::install_reminder_target(&statuses).map(|s| s.id.clone());
+    Ok(EnginesStatusResponse {
+        engines: statuses
+            .into_iter()
+            .map(EngineStatusResponse::from)
+            .collect(),
+        install_reminder,
+    })
 }
 
 #[tauri::command]
@@ -7441,12 +6760,80 @@ async fn list_acp_agents() -> Result<Vec<engine::acp::AcpAgentConfig>, String> {
 
 /// Fetch the official ACP registry (cdn.agentclientprotocol.com, hourly
 /// updated, CI-verified) so Settings can offer one-click enablement of
-/// npx/uvx-distributed agents instead of manual command entry.
+/// npx/uvx-distributed agents instead of manual command entry. Binary-
+/// distributed agents are also listed; their `command` is the leaf binary name
+/// and `launchable` is true when that binary is already on the PATH.
 #[tauri::command]
 async fn list_acp_catalog() -> Result<Vec<engine::acp::AcpCatalogEntry>, String> {
     engine::acp::fetch_catalog()
         .await
         .map_err(|e| format!("Failed to fetch ACP catalog: {e:#}"))
+}
+
+/// Startup auto-enable: fetch the ACP catalog (best-effort) and enable any
+/// installed binary agents that aren't already configured or explicitly
+/// disabled, persisting the merged registry. Returns the registry so the
+/// frontend can refresh engine lists immediately. A missing catalog (offline)
+/// is not an error — built-in agents are unaffected.
+#[tauri::command]
+async fn auto_enable_installed_acp_agents(
+    app: AppHandle,
+) -> Result<Vec<engine::acp::AcpAgentConfig>, String> {
+    // Startup runs this before the first engine list is read, so bound the
+    // network fetch: offline/hung hosts fall back to the built-in registry
+    // quickly instead of stalling the UI's engine list behind `reqwest`'s
+    // (unbounded) connect timeout.
+    let catalog = match tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        engine::acp::fetch_catalog(),
+    )
+    .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            log::debug!("[acp] startup auto-enable skipped (catalog unavailable): {e:#}");
+            return Ok(engine::acp::registry_agents());
+        }
+        Err(_) => {
+            log::debug!("[acp] startup auto-enable skipped (catalog fetch timed out)");
+            return Ok(engine::acp::registry_agents());
+        }
+    };
+    // Entries enabled from the catalog before `source` was recorded get it
+    // now (pure registry edit below; persisted together with the additions).
+    let reclassified = engine::acp::backfill_catalog_sources(&catalog);
+    let additions = engine::acp::auto_enable_installed(&catalog).await;
+    if additions.is_empty() && !reclassified {
+        return Ok(engine::acp::registry_agents());
+    }
+    log::info!(
+        "[acp] startup auto-enable: enabling {} installed agent(s){}",
+        additions.len(),
+        if reclassified {
+            ", recording the catalog source of existing entries"
+        } else {
+            ""
+        }
+    );
+    let mut agents = load_app_config(app.clone())
+        .await?
+        .and_then(|c| c.acp_agents)
+        .and_then(|v| serde_json::from_value::<Vec<engine::acp::AcpAgentConfig>>(v).ok())
+        .unwrap_or_default();
+    if reclassified {
+        // Mirror what the registry just decided onto the persisted entries.
+        for agent in agents.iter_mut() {
+            if agent.source.is_none() {
+                agent.source = engine::acp::agent_by_key(&agent.key).and_then(|a| a.source);
+            }
+        }
+    }
+    for add in &additions {
+        if !agents.iter().any(|a| a.key == add.key) {
+            agents.push(add.clone());
+        }
+    }
+    save_acp_agents(agents, app).await
 }
 
 /// Enable a catalog agent: install it into the user registry as a launch
@@ -7478,6 +6865,8 @@ async fn enable_acp_catalog_agent(
         args: entry.args,
         env: env.unwrap_or_default(),
         probe_message: "ping".to_string(),
+        enabled: true,
+        source: Some(engine::acp::SOURCE_CATALOG.into()),
     });
     save_acp_agents(agents, app).await
 }
@@ -7491,6 +6880,21 @@ async fn save_acp_agents(
 ) -> Result<Vec<engine::acp::AcpAgentConfig>, String> {
     // Persist the user list (registry_agents() also contains built-ins; the
     // user blob is what round-trips — load_registry re-adds built-ins).
+    //
+    // Never replace a registry this build cannot read: every caller builds its
+    // list from what the backend already parsed, so saving it over an
+    // unparseable blob would silently drop whatever entries the blob holds.
+    if let Some(blob) = load_app_config(app.clone())
+        .await?
+        .and_then(|c| c.acp_agents)
+    {
+        if serde_json::from_value::<Vec<engine::acp::AcpAgentConfig>>(blob).is_err() {
+            return Err(
+                "config.json has an `acp_agents` entry Pixie cannot read; fix or remove it before changing agents"
+                    .to_string(),
+            );
+        }
+    }
     let user_blob = serde_json::to_value(&agents).map_err(|e| e.to_string())?;
     engine::acp::load_registry(agents);
     let mut cfg = load_app_config(app.clone()).await?.unwrap_or_default();
@@ -7503,9 +6907,54 @@ async fn save_acp_agents(
 /// the outcome. Cheap-checks the binary first; if absent, returns immediately
 /// with `available=false` (no probe). Otherwise this is a real, billable model
 /// call, so callers should cache a `Ready` result rather than re-probing freely.
+///
+/// One probe per engine at a time, process-wide: a second caller while one is
+/// in flight waits for and receives the same result instead of spawning another
+/// agent process (a dev HMR remount re-runs the frontend effect that asked).
 #[tauri::command]
 async fn probe_engine(engine: String) -> Result<EngineStatusResponse, String> {
-    Ok(engine::probe_engine(&engine).await.into())
+    let flight = probe_flight(&engine);
+    // Either we own this probe (Some) or we are waiting on the owner's result.
+    let (tx, mut rx) = flight;
+    let Some(tx) = tx else {
+        let _ = rx.changed().await;
+        let status = rx
+            .borrow()
+            .clone()
+            .ok_or_else(|| "probe was dropped before it finished".to_string())?;
+        return Ok(status);
+    };
+    let status: EngineStatusResponse = engine::probe_engine(&engine).await.into();
+    let _ = tx.send(Some(status.clone()));
+    probe_flights()
+        .lock()
+        .expect("probe flights poisoned")
+        .remove(&engine);
+    Ok(status)
+}
+
+/// In-flight readiness probes, keyed by engine id. Each holds the watcher the
+/// owner signals when done; see [`probe_flight`].
+static PROBE_FLIGHTS: OnceLock<StdMutex<HashMap<String, ProbeWatch>>> = OnceLock::new();
+
+type ProbeWatch = (ProbeWatchTx, ProbeWatchRx);
+type ProbeWatchTx = tokio::sync::watch::Sender<Option<EngineStatusResponse>>;
+type ProbeWatchRx = tokio::sync::watch::Receiver<Option<EngineStatusResponse>>;
+
+fn probe_flights() -> &'static StdMutex<HashMap<String, ProbeWatch>> {
+    PROBE_FLIGHTS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Join the in-flight probe for `engine` (returns `(None, rx)`), or claim the
+/// slot and return `(Some(tx), rx)`. The caller that got `Some` runs the probe.
+fn probe_flight(engine: &str) -> (Option<ProbeWatchTx>, ProbeWatchRx) {
+    let mut flights = probe_flights().lock().expect("probe flights poisoned");
+    if let Some((_, rx)) = flights.get(engine) {
+        return (None, rx.clone());
+    }
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    flights.insert(engine.to_string(), (tx.clone(), rx.clone()));
+    (Some(tx), rx)
 }
 
 /// Spawn an engine's login command (e.g. `cursor-agent login`) detached so it
@@ -7542,7 +6991,26 @@ async fn list_models(engine: String) -> Result<Vec<serde_json::Value>, String> {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// `PIXIE_DATA_DIR` override for the app data directory, when set to a
+/// non-empty path. It exists so a development build can run against a scratch
+/// profile — `PIXIE_DATA_DIR=/tmp/pixie-scratch pnpm tauri dev` — without
+/// reading or writing the installed app's `config.json` / `history.jsonl`
+/// (which a running release copy may be writing at the same moment).
+fn data_dir_override() -> Option<PathBuf> {
+    std::env::var_os("PIXIE_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// App data directory (config.json, history.jsonl, the log, tasks). Everything
+/// the app persists goes through here.
 fn get_data_dir(_app: &AppHandle) -> Result<PathBuf, String> {
+    if let Some(dir) = data_dir_override() {
+        // An operator-provided path may not exist yet (a fresh scratch dir).
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to create PIXIE_DATA_DIR {}: {e}", dir.display()))?;
+        return Ok(dir);
+    }
     let dirs = directories::ProjectDirs::from("com", "pixie", "Pixie")
         .ok_or_else(|| "Failed to determine app data directory".to_string())?;
     Ok(dirs.data_dir().to_path_buf())
@@ -7866,6 +7334,122 @@ enum AcpHeadlessOutcome {
 ///
 /// `on_events` receives every normalized event live (loop iterations stream
 /// into their conversation; scheduled tasks pass a no-op).
+/// `reason` carried by [`AcpStartError`] when the agent's CLI is missing.
+const NOT_INSTALLED: &str = "not_installed";
+/// `agent-error` reason for a turn that failed because the agent is signed out.
+const NOT_AUTHENTICATED: &str = "not_authenticated";
+
+/// Why an agent turn could not start, as the `agent-error` payload tells the
+/// frontend. `reason: "not_installed"` with the agent's label and install
+/// command lets the frontend show a localized "X is not installed" message
+/// (the composer shows its install hint) instead of a generic crash message —
+/// the frontend otherwise rewrites every backend error into one of its fixed
+/// texts, so an explanation phrased in English here would never be seen.
+#[derive(Debug, Clone, Serialize)]
+struct AcpStartError {
+    conversation_id: String,
+    /// Full text: the not-installed explanation first, the raw failure (with
+    /// its diagnosis) last.
+    error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install_command: Option<String>,
+    /// With `reason: "not_authenticated"`: the command `engine_login` runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    login_command: Option<String>,
+}
+
+/// "X is not installed (…). Install it with `…` or from the agent's own docs,
+/// then try again. (`base`)", with the agent's one-click install command.
+/// An adapter can launch through `npx` while the `claude` it drives is absent —
+/// the protocol error alone ("ACP session/new failed: …") does not tell the
+/// user what to do. Pure, so the wording is unit-tested.
+fn not_installed_message(
+    label: &str,
+    reason: &str,
+    install_command: Option<&str>,
+    base: &str,
+) -> String {
+    let hint = match install_command {
+        Some(cmd) => {
+            format!("Install it with `{cmd}` or from the agent's own docs, then try again.")
+        }
+        None => "Install it from the agent's own docs, then try again.".to_string(),
+    };
+    format!("{label} is not installed ({reason}). {hint} ({base})")
+}
+
+/// Detection says the agent's CLI is missing: the reason it reports. `None`
+/// when every required binary resolves (the turn failed for another reason) or
+/// the agent is switched off in Settings (then "not installed" would be wrong).
+/// Only ever consulted on a failure path, so a working setup is never blocked
+/// by a false negative.
+async fn missing_cli_reason(config: &engine::acp::AcpAgentConfig) -> Option<String> {
+    let status = engine::acp::check_available(config).await;
+    if status.available || status.disabled {
+        return None;
+    }
+    Some(status.error.unwrap_or_default())
+}
+
+fn install_command_of(config: &engine::acp::AcpAgentConfig) -> Option<&'static str> {
+    engine::acp::install_command_for(&config.key)
+}
+
+/// `agent-error` for an ACP turn that could not start (the process failed to
+/// spawn, or session setup failed). When the agent's CLI is missing the
+/// payload explains that and is flagged `not_installed`; otherwise it is the
+/// plain `base` failure.
+async fn emit_acp_start_error(
+    app: &AppHandle,
+    conversation_id: &str,
+    config: &engine::acp::AcpAgentConfig,
+    base: String,
+) {
+    let payload = match missing_cli_reason(config).await {
+        Some(reason) => AcpStartError {
+            conversation_id: conversation_id.to_string(),
+            error: not_installed_message(
+                config.display_name(),
+                &reason,
+                install_command_of(config),
+                &base,
+            ),
+            reason: Some(NOT_INSTALLED),
+            agent: Some(config.display_name().to_string()),
+            install_command: install_command_of(config).map(str::to_string),
+            login_command: None,
+        },
+        None => AcpStartError {
+            conversation_id: conversation_id.to_string(),
+            error: base,
+            reason: None,
+            agent: None,
+            install_command: None,
+            login_command: None,
+        },
+    };
+    let _ = app.emit("agent-error", payload);
+}
+
+/// The user-facing message for a failed ACP launch in the headless paths
+/// (scheduled tasks, loop iterations), which carry it as a string: the same
+/// explanation [`emit_acp_start_error`] gives the interactive path.
+async fn acp_start_failure_message(config: &engine::acp::AcpAgentConfig, base: &str) -> String {
+    match missing_cli_reason(config).await {
+        Some(reason) => not_installed_message(
+            config.display_name(),
+            &reason,
+            install_command_of(config),
+            base,
+        ),
+        None => base.to_string(),
+    }
+}
+
 async fn run_acp_headless_turn<F>(
     app: &AppHandle,
     engine_id: &str,
@@ -7918,7 +7502,8 @@ where
                     return AcpHeadlessOutcome::Errored(format!("Unknown ACP agent: {engine_id}"));
                 }
             };
-            match AcpSession::spawn(config, workspace).await {
+            // Cloned so the config stays available to explain a setup failure.
+            match AcpSession::spawn(config.clone(), workspace).await {
                 Ok(mut session) => {
                     // Resume a previously remembered agent-side id when there
                     // is one (loop continuity). Never feed the bare
@@ -7937,11 +7522,17 @@ where
                             .ensure_session(workspace, None, &initial_model_options)
                             .await;
                     }
-                    if let Err(e) = setup_result {
+                    if let Err(ref e) = setup_result {
                         let diagnosis = session.stderr_tail();
-                        return AcpHeadlessOutcome::Errored(format!(
-                            "Failed to establish ACP session: {e}. {diagnosis}"
-                        ));
+                        // Same explanation the interactive path shows: a
+                        // missing CLI reads as "not installed", with the fix.
+                        return AcpHeadlessOutcome::Errored(
+                            acp_start_failure_message(
+                                &config,
+                                &format!("Failed to establish ACP session: {e}. {diagnosis}"),
+                            )
+                            .await,
+                        );
                     }
                     if let Err(e) = session.send_message(prompt, &[]).await {
                         return AcpHeadlessOutcome::Errored(format!("Failed to send message: {e}"));
@@ -7964,9 +7555,13 @@ where
                     sessions.insert(conversation_id.to_string(), session);
                 }
                 Err(e) => {
-                    return AcpHeadlessOutcome::Errored(format!(
-                        "Failed to start {engine_id}: {e}"
-                    ));
+                    return AcpHeadlessOutcome::Errored(
+                        acp_start_failure_message(
+                            &config,
+                            &format!("Failed to start {engine_id}: {e}"),
+                        )
+                        .await,
+                    );
                 }
             }
         } else if let Err(e) = sessions
@@ -8050,7 +7645,7 @@ where
 }
 
 /// Run a task's prompt against its workspace headlessly: fire a notification on start,
-/// spawn a standalone ClaudeProcess (isolated from interactive chat state), read the
+/// spawn a standalone BuiltinSession (isolated from interactive chat state), read the
 /// full result, record it, fire a completion notification, and emit a `task-run-complete`
 /// event so an open window can refresh. Does NOT advance the schedule (the scheduler loop
 /// does that before spawning, and manual run-now must not advance).
@@ -8065,7 +7660,7 @@ async fn run_builtin_task_headless(
 
     let api_key = engine::builtin::get_api_key();
     if api_key.is_empty() {
-        let error = "No ANTHROPIC_API_KEY configured for builtin engine".to_string();
+        let error = engine::builtin::NO_API_KEY_ERROR.to_string();
         let _ = app
             .notification()
             .builder()
@@ -8174,7 +7769,7 @@ async fn run_builtin_task_headless(
                 .notification()
                 .builder()
                 .title(&title)
-                .body("Error: builtin engine returned an error event")
+                .body("Error: Pixie (built-in engine) returned an error event")
                 .show();
             record_task_run(
                 &app,
@@ -8293,10 +7888,10 @@ async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation
         return;
     }
 
-    // ACP path: native engines are aliased through the ACP registry, and
-    // acp/* ids never had a spawn_headless path — both route here.
-    let exec_engine = engine::resolve_exec_engine_id(&task.engine).unwrap_or(task.engine.as_str());
-    if engine::acp::is_acp_engine_id(exec_engine) {
+    // ACP agents (including legacy native ids mapped onto theirs) run through
+    // the shared headless ACP turn.
+    let exec_engine = engine::normalize_engine_id(&task.engine).ok();
+    if let Some(exec_engine) = exec_engine.filter(|e| engine::acp::is_acp_engine_id(e)) {
         let engine_id_owned = exec_engine.to_string();
         let conv = conversation_id.clone();
         let workspace_owned = task.workspace.clone();
@@ -8400,113 +7995,38 @@ async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation
         return;
     }
 
-    let child = match spawn_headless(
-        &task.engine,
-        &conversation_id,
-        &task.prompt,
-        Some(&task.workspace),
-        None,
-        false,
-    )
-    .await
-    {
-        Ok(child) => child,
-        Err(e) => {
-            log::error!("[scheduled] spawn failed for '{}': {}", task.name, e);
-            let _ = app
-                .notification()
-                .builder()
-                .title(&title)
-                .body(format!("Failed to start: {}", e))
-                .show();
-            record_task_run(
-                &app,
-                TaskRunRecord {
-                    id: conversation_id.clone(),
-                    task_id: task.id.clone(),
-                    task_name: task.name.clone(),
-                    workspace: task.workspace.clone(),
-                    prompt: task.prompt.clone(),
-                    result: String::new(),
-                    status: "error".into(),
-                    started_at: started.to_rfc3339(),
-                    finished_at: Utc::now().to_rfc3339(),
-                },
-            );
-            let _ = app.emit(
-                "task-run-complete",
-                serde_json::json!({ "task_id": task.id, "conversation_id": conversation_id, "status": "error" }),
-            );
-            return;
-        }
-    };
-
-    // Read the stream to completion. The on_event closure is intentionally a no-op:
-    // we surface scheduled runs via the recorded result + notification rather than
-    // streaming into an interactive chat keyed by the same conversation_id.
-    let result = read_child_stream(&task.engine, child, |_events| {}).await;
-    let finished = Utc::now();
-
-    match result {
-        Ok(full_text) => {
-            let preview = if full_text.is_empty() {
-                "Completed (no output).".to_string()
-            } else {
-                full_text.chars().take(160).collect::<String>()
-            };
-            let _ = app
-                .notification()
-                .builder()
-                .title(&title)
-                .body(preview)
-                .show();
-            record_task_run(
-                &app,
-                TaskRunRecord {
-                    id: conversation_id.clone(),
-                    task_id: task.id.clone(),
-                    task_name: task.name.clone(),
-                    workspace: task.workspace.clone(),
-                    prompt: task.prompt.clone(),
-                    result: full_text,
-                    status: "ok".into(),
-                    started_at: started.to_rfc3339(),
-                    finished_at: finished.to_rfc3339(),
-                },
-            );
-            let _ = app.emit(
-                "task-run-complete",
-                serde_json::json!({ "task_id": task.id, "conversation_id": conversation_id, "status": "ok" }),
-            );
-        }
-        Err(e) => {
-            log::error!("[scheduled] stream error for '{}': {}", task.name, e);
-            let _ = app
-                .notification()
-                .builder()
-                .title(&title)
-                .body(format!("Error: {}", e))
-                .show();
-            record_task_run(
-                &app,
-                TaskRunRecord {
-                    id: conversation_id.clone(),
-                    task_id: task.id.clone(),
-                    task_name: task.name.clone(),
-                    workspace: task.workspace.clone(),
-                    prompt: task.prompt.clone(),
-                    result: String::new(),
-                    status: "error".into(),
-                    started_at: started.to_rfc3339(),
-                    finished_at: finished.to_rfc3339(),
-                },
-            );
-            let _ = app.emit(
-                "task-run-complete",
-                serde_json::json!({ "task_id": task.id, "conversation_id": conversation_id, "status": "error" }),
-            );
-        }
-    }
+    // Not builtin and not a registry agent: the task names an engine that no
+    // longer exists (removed native id with no ACP agent behind it).
+    log::error!(
+        "[scheduled] unknown engine '{}' for task '{}'",
+        task.engine,
+        task.name
+    );
+    let message = format!("Unknown agent engine '{}'", task.engine);
+    let _ = app
+        .notification()
+        .builder()
+        .title(&title)
+        .body(&message)
+        .show();
+    record_task_run(
+        &app,
+        TaskRunRecord {
+            id: conversation_id.clone(),
+            task_id: task.id.clone(),
+            task_name: task.name.clone(),
+            workspace: task.workspace.clone(),
+            prompt: task.prompt.clone(),
+            result: String::new(),
+            status: "error".into(),
+            started_at: started.to_rfc3339(),
+            finished_at: Utc::now().to_rfc3339(),
+        },
+    );
+    let _ = app.emit(
+        "task-run-complete",
+        serde_json::json!({ "task_id": task.id, "conversation_id": conversation_id, "status": "error" }),
+    );
 }
 
 /// One scheduler tick: find enabled tasks whose next_run is due and fire them.
@@ -9365,14 +8885,10 @@ async fn run_loop_iteration(
         task.result_template.replace("{{previous_result}}", prev)
     };
 
-    // Spawn headless execution via the appropriate engine.
-    let engine_id = match task.engine {
-        AgentEngineId::Claude => "claude",
-        AgentEngineId::Cursor => "cursor",
-        AgentEngineId::Codebuddy => "codebuddy",
-        AgentEngineId::Builtin => "builtin",
-        AgentEngineId::Codex => "codex",
-    };
+    // Resolve the task's engine: legacy native ids map onto their ACP agent.
+    // An unresolvable one is handled AFTER `loop-iteration-started` below, so
+    // the iteration's conversation exists by the time its agent-error arrives.
+    let resolved_engine = engine::normalize_engine_id(&task.engine);
     let workspace = match ensure_directory_no_symlink(Path::new(&task.workspace), "Loop workspace")
     {
         Ok(path) => path.to_string_lossy().to_string(),
@@ -9419,7 +8935,10 @@ async fn run_loop_iteration(
         "[loop] '{}' iter {}: spawning {} (prompt_len={}, prev_result_len={})",
         task.name,
         task.iteration + 1,
-        engine_id,
+        resolved_engine
+            .as_ref()
+            .copied()
+            .unwrap_or(task.engine.as_str()),
         prompt.len(),
         task.last_result.as_deref().map(str::len).unwrap_or(0),
     );
@@ -9436,27 +8955,64 @@ async fn run_loop_iteration(
             "iteration": task.iteration + 1,
             "conversation_id": conversation_id,
             "workspace": workspace,
-            "engine": engine_id,
+            // The stored id when it no longer resolves, so the conversation
+            // still carries what the task asked for.
+            "engine": resolved_engine.as_ref().copied().unwrap_or(task.engine.as_str()),
             "prompt": prompt,
         }),
     );
+
+    let engine_id: &str = match resolved_engine {
+        Ok(id) => id,
+        Err(e) => {
+            // A task naming an engine that no longer exists (a removed native
+            // id with no ACP agent behind it): fail the iteration, loudly.
+            let message = format!("Unknown agent engine '{}': {e}", task.engine);
+            log::error!("[loop] '{}': {}", task.name, message);
+            let _ = app.emit(
+                "agent-error",
+                ResponseError {
+                    conversation_id: conversation_id.clone(),
+                    error: message.clone(),
+                },
+            );
+            record_loop_iteration(
+                app,
+                LoopIterationRecord {
+                    id: conversation_id,
+                    loop_task_id: task.id.clone(),
+                    iteration: task.iteration + 1,
+                    prompt: prompt.clone(),
+                    result: message,
+                    status: "error".into(),
+                    started_at: started.to_rfc3339(),
+                    finished_at: Utc::now().to_rfc3339(),
+                    exit_met: false,
+                    progress_snapshot: None,
+                },
+            );
+            return LoopIterationOutcome {
+                prompt,
+                result: String::new(),
+                status: "error".into(),
+                exit_met: false,
+                unchanged_streak: 0,
+            };
+        }
+    };
 
     if engine_id == "builtin" {
         return run_builtin_loop_iteration(app, task, &workspace, conversation_id, prompt, started)
             .await;
     }
 
-    // ACP path: native engines are aliased through the ACP registry, and
-    // acp/* ids never had a spawn_headless path — both route here. Events
-    // stream live into the iteration's conversation, like the child-process
-    // path below.
-    let exec_engine = engine::resolve_exec_engine_id(engine_id).unwrap_or(engine_id);
-    if engine::acp::is_acp_engine_id(exec_engine) {
-        let engine_id_owned = exec_engine.to_string();
+    // ACP agents: events stream live into the iteration's conversation, like
+    // an interactive turn.
+    if engine::acp::is_acp_engine_id(engine_id) {
+        let engine_id_owned = engine_id.to_string();
         let app_for_stream = app.clone();
         let conv_id_for_stream = conversation_id.clone();
         let mut stream_had_error = false;
-        let mut last_thinking: u64 = 0;
         let result = run_acp_headless_turn(
             &app_for_stream,
             &engine_id_owned,
@@ -9470,12 +9026,7 @@ async fn run_loop_iteration(
                         stream_had_error = true;
                     }
                 }
-                emit_agent_events(
-                    &app_for_stream,
-                    &conv_id_for_stream,
-                    events,
-                    &mut last_thinking,
-                );
+                emit_agent_events(&app_for_stream, &conv_id_for_stream, events);
             },
         )
         .await;
@@ -9563,192 +9114,14 @@ async fn run_loop_iteration(
         };
     }
 
-    let child = match spawn_headless(
-        engine_id,
-        &conversation_id,
-        &prompt,
-        Some(&workspace),
-        None,
-        false,
-    )
-    .await
-    {
-        Ok(child) => child,
-        Err(e) => {
-            log::error!("[loop] spawn failed for '{}': {}", task.name, e);
-            // Finalize the conversation so it isn't stuck "generating" and
-            // unclickable in the sidebar.
-            let _ = app.emit(
-                "agent-error",
-                ResponseError {
-                    conversation_id: conversation_id.clone(),
-                    error: format!("Failed to start agent: {}", e),
-                },
-            );
-            record_loop_iteration(
-                app,
-                LoopIterationRecord {
-                    id: conversation_id,
-                    loop_task_id: task.id.clone(),
-                    iteration: task.iteration + 1,
-                    prompt: prompt.clone(),
-                    result: String::new(),
-                    status: "error".into(),
-                    started_at: started.to_rfc3339(),
-                    finished_at: Utc::now().to_rfc3339(),
-                    exit_met: false,
-                    progress_snapshot: None,
-                },
-            );
-            if let Ok(mut active) = active_loop_conversations().lock() {
-                active.remove(&task.id);
-            }
-            return LoopIterationOutcome {
-                prompt,
-                result: String::new(),
-                status: "error".into(),
-                exit_met: false,
-                unchanged_streak: 0,
-            };
-        }
-    };
-
-    if let Some(pid) = child.id() {
-        log::info!(
-            "[loop] '{}' iter {}: registered pid {} for conv {}",
-            task.name,
-            task.iteration + 1,
-            pid,
-            conversation_id
-        );
-        app.state::<AppState>()
-            .kill_registry
-            .lock()
-            .await
-            .insert(conversation_id.clone(), pid);
-    }
-
-    // Stream the iteration's events into its chat conversation (keyed by
-    // conversation_id), exactly like send_message — tool calls, thinking and
-    // text render live, folded under the loop in the sidebar.
-    let conv_id_for_stream = conversation_id.clone();
-    let app_for_stream = app.clone();
-    let mut last_thinking: u64 = 0;
-    let mut stream_had_error = false;
-    let result = read_child_stream(engine_id, child, |events| {
-        for evt in events {
-            if matches!(evt, NormalizedEvent::Error { .. }) {
-                stream_had_error = true;
-            }
-        }
-        emit_agent_events(
-            &app_for_stream,
-            &conv_id_for_stream,
-            events,
-            &mut last_thinking,
-        );
-    })
-    .await;
-
-    app.state::<AppState>()
-        .kill_registry
-        .lock()
-        .await
-        .remove(&conversation_id);
-    if let Ok(mut active) = active_loop_conversations().lock() {
-        active.remove(&task.id);
-    }
-
-    // Finalize the conversation. An in-stream Error event already fired
-    // agent-error (and finalized the frontend), so don't double-finalize.
-    if !stream_had_error {
-        match &result {
-            Ok(text) => {
-                let _ = app.emit(
-                    "agent-done",
-                    ResponseDone {
-                        conversation_id: conversation_id.clone(),
-                        full_text: text.clone(),
-                    },
-                );
-            }
-            Err(e) => {
-                let _ = app.emit(
-                    "agent-error",
-                    ResponseError {
-                        conversation_id: conversation_id.clone(),
-                        error: e.to_string(),
-                    },
-                );
-            }
-        }
-    }
-
-    let finished = Utc::now();
-
-    let (full_text, status) = match result {
-        Ok(text) if !stream_had_error => (text, "ok"),
-        Ok(text) => (text, "error"),
-        Err(e) => {
-            log::error!("[loop] stream error for '{}': {}", task.name, e);
-            (String::new(), "error")
-        }
-    };
-
-    // Convergence: did this iteration's output match the previous one? The loop
-    // feeds last_result into the next prompt, so an unchanged output means the
-    // agent made no progress ("no new findings").
-    let prev = normalize_for_compare(task.last_result.as_deref().unwrap_or(""));
-    let new_streak: u32 =
-        if status == "ok" && !prev.is_empty() && prev == normalize_for_compare(&full_text) {
-            task.unchanged_streak.saturating_add(1)
-        } else {
-            0
-        };
-
-    let exit_met = check_exit_conditions(
-        &task.exit_conditions,
-        task.iteration + 1,
-        &full_text,
-        new_streak,
-    );
-    log::info!(
-        "[loop] '{}' iter {}: status={}, result_len={}, unchanged_streak={}, exit_met={} — preview: {:?}",
-        task.name,
-        task.iteration + 1,
-        status,
-        full_text.len(),
-        new_streak,
-        exit_met,
-        full_text.chars().take(200).collect::<String>(),
-    );
-    let progress_snapshot = read_progress_md(&workspace);
-
-    // Truncate result to 50KB for storage.
-    let truncated: String = full_text.chars().take(50_000).collect();
-
-    record_loop_iteration(
-        app,
-        LoopIterationRecord {
-            id: conversation_id,
-            loop_task_id: task.id.clone(),
-            iteration: task.iteration + 1,
-            prompt: prompt.clone(),
-            result: truncated.clone(),
-            status: status.into(),
-            started_at: started.to_rfc3339(),
-            finished_at: finished.to_rfc3339(),
-            exit_met,
-            progress_snapshot,
-        },
-    );
-
+    // Not builtin and not a registry agent — unreachable after the engine
+    // resolution above (normalize_engine_id already rejected unknown ids).
     LoopIterationOutcome {
         prompt,
-        result: truncated,
-        status: status.into(),
-        exit_met,
-        unchanged_streak: new_streak,
+        result: String::new(),
+        status: "error".into(),
+        exit_met: false,
+        unchanged_streak: 0,
     }
 }
 
@@ -9762,7 +9135,7 @@ async fn run_builtin_loop_iteration(
 ) -> LoopIterationOutcome {
     let api_key = engine::builtin::get_api_key();
     if api_key.is_empty() {
-        let error = "No ANTHROPIC_API_KEY configured for builtin engine".to_string();
+        let error = engine::builtin::NO_API_KEY_ERROR.to_string();
         let _ = app.emit(
             "agent-error",
             ResponseError {
@@ -9811,7 +9184,6 @@ async fn run_builtin_loop_iteration(
         &api_key,
         base_url.as_deref(),
     );
-    let mut last_thinking: u64 = 0;
     let app_for_stream = app.clone();
     let conv_id_for_stream = conversation_id.clone();
     let mut stream_had_error = false;
@@ -9820,12 +9192,7 @@ async fn run_builtin_loop_iteration(
             if matches!(evt, NormalizedEvent::Error { .. }) {
                 stream_had_error = true;
             }
-            emit_agent_events(
-                &app_for_stream,
-                &conv_id_for_stream,
-                &[evt],
-                &mut last_thinking,
-            );
+            emit_agent_events(&app_for_stream, &conv_id_for_stream, &[evt]);
         })
         .await;
 
@@ -10511,63 +9878,13 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
-            // Load the ACP agent registry from config.json (user-defined launch
-            // configs) before any engine command can reference an acp/* id.
-            match read_local_data_file_if_exists(app.handle(), APP_CONFIG_FILE, "config") {
-                Ok(Some(content)) => {
-                    let mut cfg: AppConfig = serde_json::from_str(&content).unwrap_or_default();
-                    let entries: Vec<engine::acp::AcpAgentConfig> = cfg
-                        .acp_agents
-                        .as_ref()
-                        .and_then(|v| serde_json::from_value(v.clone()).ok())
-                        .unwrap_or_default();
-                    // One-time migration: per-engine env overrides move onto
-                    // the matching registry agent's launch env.
-                    let mut entries = entries;
-                    let original_configs = cfg.engine_model_configs.clone();
-                    cfg.engine_model_configs =
-                        migrate_engine_env_into_acp_registry(cfg.engine_model_configs, &mut entries);
-                    let migrated = cfg.engine_model_configs != original_configs;
-                    if migrated {
-                        // The receiving agent entries changed too — persist
-                        // them so the moved env survives restarts.
-                        if let Ok(v) = serde_json::to_value(&entries) {
-                            cfg.acp_agents = Some(v);
-                        } else {
-                            log::warn!("[migrate] failed to serialize migrated ACP agents");
-                        }
-                    }
-                    engine::acp::load_registry(entries);
-                    log::info!(
-                        "[setup] ACP registry loaded: {} agents",
-                        engine::acp::registry_agents().len()
-                    );
-                    // Persist the migration so it runs only once.
-                    if migrated {
-                        if let Ok(json) = serde_json::to_string_pretty(&cfg) {
-                            match local_data_file_path(app.handle(), APP_CONFIG_FILE, "config") {
-                                Ok(path) => {
-                                    if let Err(e) = atomic_write(&path, &json) {
-                                        log::warn!("[migrate] failed to persist config: {e}");
-                                    }
-                                }
-                                Err(e) => log::warn!("[migrate] failed to resolve config path: {e}"),
-                            }
-                        }
-                    }
-                }
-                Ok(None) => {
-                    engine::acp::load_registry(Vec::new());
-                }
-                Err(e) => {
-                    log::warn!("[setup] failed to read config for ACP registry: {e}");
-                    engine::acp::load_registry(Vec::new());
-                }
-            }
-            // Logging: always write to a rotating file in the app data dir
-            // (alongside config.json / loop_tasks.json) so every run — including
-            // release and scheduled loops — is observable. Debug builds also
-            // mirror to stdout for the `pnpm tauri dev` terminal.
+            // Logging comes FIRST: the registry load and the legacy-env
+            // migration below report what they did (and what they refused to
+            // do) through `log`, and a logger installed later would drop it.
+            // Always write to a rotating file in the app data dir (alongside
+            // config.json / loop_tasks.json) so every run — including release
+            // and scheduled loops — is observable. Debug builds also mirror to
+            // stdout for the `pnpm tauri dev` terminal.
             {
                 let mut targets: Vec<tauri_plugin_log::Target> = Vec::new();
                 let mut log_path: Option<PathBuf> = None;
@@ -10599,6 +9916,38 @@ pub fn run() {
                     );
                     if let Some(p) = log_path {
                         log::info!("[startup] logging to {}", p.display());
+                    }
+                }
+            }
+
+            // Load the ACP agent registry from config.json (user-defined launch
+            // configs) before any engine command can reference an acp/* id.
+            let startup = match read_local_data_file_if_exists(app.handle(), APP_CONFIG_FILE, "config")
+            {
+                Ok(Some(content)) => prepare_startup_registry(
+                    serde_json::from_str(&content).unwrap_or_default(),
+                ),
+                Ok(None) => prepare_startup_registry(AppConfig::default()),
+                Err(e) => {
+                    log::warn!("[setup] failed to read config for ACP registry: {e}");
+                    prepare_startup_registry(AppConfig::default())
+                }
+            };
+            engine::acp::load_registry(startup.entries);
+            log::info!(
+                "[setup] ACP registry loaded: {} agents",
+                engine::acp::registry_agents().len()
+            );
+            // Persist a legacy-env migration so it runs only once.
+            if let Some(cfg) = startup.rewritten {
+                if let Ok(json) = serde_json::to_string_pretty(&cfg) {
+                    match local_data_file_path(app.handle(), APP_CONFIG_FILE, "config") {
+                        Ok(path) => {
+                            if let Err(e) = atomic_write(&path, &json) {
+                                log::warn!("[migrate] failed to persist config: {e}");
+                            }
+                        }
+                        Err(e) => log::warn!("[migrate] failed to resolve config path: {e}"),
                     }
                 }
             }
@@ -10643,68 +9992,9 @@ pub fn run() {
                 }
             });
 
-            // --- Idle persistent session cleanup ---
-            // Kill sessions that have been idle too long, and enforce the
-            // maximum concurrent session limit.
-            {
-                let sessions: SessionMap = app.state::<AppState>().sessions.clone();
-                tauri::async_runtime::spawn(async move {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-                    loop {
-                        interval.tick().await;
-                        let mut sessions = sessions.lock().await;
-                        // Snapshot each session's activity (an Arc refreshed by
-                        // the stream reader on every stdout line — a session
-                        // actively streaming a long turn must NOT look idle).
-                        let idle_keys: Vec<String> = sessions
-                            .iter()
-                            .filter(|(_, s)| {
-                                let active = s
-                                    .activity()
-                                    .lock()
-                                    .map(|t| *t)
-                                    .unwrap_or_else(|_| std::time::Instant::now());
-                                active.elapsed() > IDLE_TIMEOUT
-                            })
-                            .map(|(k, _)| k.clone())
-                            .collect();
-                        for key in idle_keys {
-                            log::info!("[cleanup] idle timeout: closing persistent session for {key}");
-                            if let Some(mut s) = sessions.remove(&key) {
-                                s.kill().await;
-                            }
-                        }
-                        // Enforce MAX_SESSIONS: evict the least recently used.
-                        if sessions.len() > MAX_SESSIONS {
-                            let mut entries: Vec<(String, std::time::Instant)> = sessions
-                                .iter()
-                                .map(|(k, s)| {
-                                    let active = s
-                                        .activity()
-                                        .lock()
-                                        .map(|t| *t)
-                                        .unwrap_or_else(|_| std::time::Instant::now());
-                                    (k.clone(), active)
-                                })
-                                .collect();
-                            entries.sort_by_key(|(_, t)| *t);
-                            while sessions.len() > MAX_SESSIONS {
-                                if let Some((oldest_id, _)) = entries.first() {
-                                    if let Some(mut s) = sessions.remove(oldest_id) {
-                                        log::info!(
-                                            "[cleanup] evicting LRU session for {}",
-                                            oldest_id
-                                        );
-                                        s.kill().await;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-
-            // --- Idle ACP session cleanup (same policy as persistent sessions) ---
+            // --- Idle ACP session cleanup ---
+            // Kill agent sessions idle too long, and enforce the maximum
+            // concurrent session limit (least recently used first).
             {
                 let acp_sessions: engine::acp::AcpSessionMap = app
                     .state::<AppState>()
@@ -10816,12 +10106,10 @@ pub fn run() {
             Ok(())
         })
         .manage(AppState {
-            processes: Arc::new(Mutex::new(HashMap::new())),
             conversation_engines: init_conversation_engine_map(),
             workspace: Arc::new(Mutex::new(None)),
             pty_map: pty::init_pty_map(),
             kill_registry: Arc::new(Mutex::new(HashMap::new())),
-            sessions: ps::init_session_map(),
             acp_sessions: engine::acp::init_acp_session_map(),
             builtin_sessions: init_builtin_sessions(),
             stopped_convs: Arc::new(Mutex::new(HashSet::new())),
@@ -10837,7 +10125,6 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             send_message,
             set_engine_model_config,
-            set_model_config,
             list_directory,
             read_file_content,
             open_external,
@@ -10870,9 +10157,7 @@ pub fn run() {
             pty_kill,
             stop_generation,
             respond_permission,
-            compact_session,
             reset_session,
-            has_live_session,
             get_default_workspace_path,
             set_default_workspace_path,
             pick_folder,
@@ -10895,6 +10180,7 @@ pub fn run() {
             save_acp_agents,
             list_acp_catalog,
             enable_acp_catalog_agent,
+            auto_enable_installed_acp_agents,
             probe_engine,
             engine_login,
             install_engine,
@@ -10959,6 +10245,122 @@ mod tests {
     use super::*;
 
     #[test]
+    fn not_installed_message_names_the_agent_the_reason_and_the_fix() {
+        let msg = not_installed_message(
+            "Gemini CLI",
+            "gemini not found (looked for gemini)",
+            Some("npm install -g @google/gemini-cli"),
+            "Failed to start acp/gemini: spawn failed",
+        );
+        assert!(
+            msg.starts_with(
+                "Gemini CLI is not installed (gemini not found (looked for gemini)). \
+                 Install it with `npm install -g @google/gemini-cli` or from the agent's own docs, \
+                 then try again."
+            ),
+            "{msg}"
+        );
+        // The raw failure is kept last, so the diagnosis is not lost.
+        assert!(
+            msg.ends_with("(Failed to start acp/gemini: spawn failed)"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn not_installed_message_without_a_known_install_command() {
+        let msg = not_installed_message("pi ACP", "pi-acp not found", None, "base");
+        assert!(
+            msg.starts_with(
+                "pi ACP is not installed (pi-acp not found). \
+                 Install it from the agent's own docs, then try again."
+            ),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn acp_start_error_serializes_the_reason_only_when_not_installed() {
+        let plain = AcpStartError {
+            conversation_id: "c1".into(),
+            error: "Failed to start acp/claude: x".into(),
+            reason: None,
+            agent: None,
+            install_command: None,
+            login_command: None,
+        };
+        let json = serde_json::to_value(&plain).unwrap();
+        // Same shape as every other `agent-error` payload: no extra keys.
+        assert_eq!(json["error"], "Failed to start acp/claude: x");
+        assert!(json.get("reason").is_none());
+        assert!(json.get("agent").is_none());
+        assert!(json.get("install_command").is_none());
+    }
+
+    #[test]
+    fn a_signed_out_turn_error_is_flagged_for_the_login_action() {
+        let claude = engine::acp::builtin_acp_agents()
+            .into_iter()
+            .find(|a| a.key == "claude")
+            .unwrap();
+        let payload = turn_error_payload(
+            "c1",
+            "ACP prompt failed: Not logged in: please run `claude login`",
+            Some(&claude),
+        );
+        assert_eq!(payload.reason, Some(NOT_AUTHENTICATED));
+        assert_eq!(payload.agent.as_deref(), Some("Claude Code"));
+        assert_eq!(payload.login_command.as_deref(), Some("claude auth login"));
+        assert!(payload.install_command.is_none());
+        // Same failure without a known agent, or not auth-shaped: a plain
+        // error — the raw text is kept for the frontend to translate.
+        let plain = turn_error_payload("c1", "ACP prompt failed: rate limited", Some(&claude));
+        assert_eq!((plain.reason, plain.agent.clone()), (None, None));
+        let no_agent = turn_error_payload("c1", "not logged in", None);
+        assert_eq!(no_agent.reason, None);
+    }
+
+    #[test]
+    fn one_probe_per_engine_and_waiters_share_its_result() {
+        let (owner, rx1) = probe_flight("acp/test-flight");
+        assert!(owner.is_some(), "first caller owns the probe");
+        // A second caller joins instead of starting another probe.
+        let (joined, rx2) = probe_flight("acp/test-flight");
+        assert!(joined.is_none());
+        // Another engine is independent.
+        assert!(probe_flight("acp/test-flight-2").0.is_some());
+        owner
+            .unwrap()
+            .send(Some(EngineStatusResponse {
+                id: "acp/test-flight".into(),
+                display_name: "Test".into(),
+                available: true,
+                version: None,
+                path: None,
+                error: None,
+                auth_state: engine::AuthState::Ready,
+                probe_error: None,
+                probe_raw_output: None,
+                install_command: None,
+                login_command: None,
+                recommended: false,
+                disabled: false,
+                source: None,
+            }))
+            .unwrap();
+        // A watch channel keeps the latest value: both receivers read it.
+        assert!(rx1.has_changed().is_ok());
+        assert_eq!(
+            rx2.borrow().as_ref().unwrap().auth_state,
+            engine::AuthState::Ready
+        );
+        // Once the owner is done the slot is free again.
+        probe_flights().lock().unwrap().clear();
+        assert!(probe_flight("acp/test-flight").0.is_some());
+        probe_flights().lock().unwrap().clear();
+    }
+
+    #[test]
     fn migrate_moves_env_vars_into_matching_registry_agents() {
         let engine_configs = serde_json::json!({
             "claude": {
@@ -10982,6 +10384,8 @@ mod tests {
             .into_iter()
             .collect(),
             probe_message: "ping".into(),
+            enabled: true,
+            source: None,
         }];
         let out = migrate_engine_env_into_acp_registry(engine_configs, &mut agents);
         let claude_agent = agents.iter().find(|a| a.key == "claude").unwrap();
@@ -11014,6 +10418,160 @@ mod tests {
             &mut no_agents,
         );
         assert!(out.as_object().unwrap().contains_key("claude"));
+    }
+
+    fn agent(key: &str, env: &[(&str, &str)]) -> engine::acp::AcpAgentConfig {
+        engine::acp::AcpAgentConfig {
+            key: key.into(),
+            label: key.into(),
+            command: format!("{key}-acp"),
+            args: vec![],
+            env: env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            probe_message: "ping".into(),
+            enabled: true,
+            source: None,
+        }
+    }
+
+    /// Keys that are neither `builtin` nor a legacy native id have nowhere to
+    /// go; they are left on disk untouched rather than silently dropped.
+    #[test]
+    fn migrate_leaves_unknown_engine_keys_alone() {
+        let engine_configs = serde_json::json!({
+            "some-old-engine": { "API_KEY": "keep-me" },
+            "gemini": { "GEMINI_API_KEY": "never-a-native-id" },
+            "claude": { "ANTHROPIC_API_KEY": "sk-move" }
+        });
+        let mut agents = vec![];
+        let out = migrate_engine_env_into_acp_registry(engine_configs, &mut agents);
+        let obj = out.as_object().unwrap();
+        assert_eq!(obj.get("some-old-engine").unwrap()["API_KEY"], "keep-me");
+        assert_eq!(
+            obj.get("gemini").unwrap()["GEMINI_API_KEY"],
+            "never-a-native-id"
+        );
+        assert!(obj.get("claude").unwrap().as_object().unwrap().is_empty());
+    }
+
+    /// No user entry for the legacy key yet: the built-in alias is cloned so
+    /// the migrated env has a persistent home.
+    #[test]
+    fn migrate_clones_the_builtin_entry_when_the_user_has_none() {
+        let mut agents = vec![];
+        let out = migrate_engine_env_into_acp_registry(
+            serde_json::json!({ "codex": { "OPENAI_BASE_URL": "https://relay" } }),
+            &mut agents,
+        );
+        assert!(out["codex"].as_object().unwrap().is_empty());
+        let codex = agents
+            .iter()
+            .find(|a| a.key == "codex")
+            .expect("codex entry cloned from the built-in list");
+        assert_eq!(
+            codex.env.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("https://relay")
+        );
+        assert_eq!(
+            codex.command, "npx",
+            "cloned from the built-in launch config"
+        );
+    }
+
+    /// Registry env is the more specific source, so it wins; the legacy value
+    /// is dropped (by name in the log) and the key is still drained.
+    #[test]
+    fn migrate_registry_env_wins_over_legacy_value() {
+        let mut agents = vec![agent(
+            "claude",
+            &[("ANTHROPIC_BASE_URL", "https://registry")],
+        )];
+        let out = migrate_engine_env_into_acp_registry(
+            serde_json::json!({ "claude": { "ANTHROPIC_BASE_URL": "https://legacy" } }),
+            &mut agents,
+        );
+        assert!(out["claude"].as_object().unwrap().is_empty());
+        assert_eq!(
+            agents[0].env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("https://registry")
+        );
+    }
+
+    fn config_with(
+        acp_agents: Option<serde_json::Value>,
+        engine_model_configs: serde_json::Value,
+    ) -> AppConfig {
+        AppConfig {
+            acp_agents,
+            engine_model_configs,
+            ..AppConfig::default()
+        }
+    }
+
+    /// Startup with no registry blob + a legacy claude key: the migration
+    /// clones the built-in entry, moves the key there and asks for a rewrite.
+    #[test]
+    fn startup_migrates_legacy_env_into_a_fresh_registry_entry() {
+        let startup = prepare_startup_registry(config_with(
+            None,
+            serde_json::json!({ "claude": { "ANTHROPIC_API_KEY": "sk-moved" } }),
+        ));
+        assert!(startup.rewritten.is_some(), "config must be rewritten");
+        let claude = startup
+            .entries
+            .iter()
+            .find(|a| a.key == "claude")
+            .expect("claude entry");
+        assert_eq!(
+            claude.env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("sk-moved")
+        );
+        let cfg = startup.rewritten.unwrap();
+        assert!(cfg.engine_model_configs["claude"]
+            .as_object()
+            .unwrap()
+            .is_empty());
+        assert_eq!(cfg.acp_agents.unwrap()[0]["key"], "claude");
+    }
+
+    /// Nothing to migrate: the config is not rewritten (so a user blob is
+    /// never re-serialized needlessly).
+    #[test]
+    fn startup_does_not_rewrite_when_nothing_moved() {
+        let blob = serde_json::json!([{ "key": "myagent", "command": "my-agent-bin" }]);
+        let startup = prepare_startup_registry(config_with(
+            Some(blob.clone()),
+            serde_json::json!({ "builtin": { "ANTHROPIC_API_KEY": "sk" } }),
+        ));
+        assert!(startup.rewritten.is_none());
+        assert!(startup.entries.iter().any(|a| a.key == "myagent"));
+    }
+
+    /// A registry this build cannot parse must not be overwritten by a list
+    /// rebuilt without its entries — the migration is skipped for that file.
+    #[test]
+    fn startup_skips_the_migration_when_the_registry_is_unreadable() {
+        let startup = prepare_startup_registry(config_with(
+            // `command` is mandatory: this entry does not deserialize.
+            Some(serde_json::json!([{ "key": "hand-edited" }])),
+            serde_json::json!({ "claude": { "ANTHROPIC_API_KEY": "sk-stays-put" } }),
+        ));
+        assert!(startup.rewritten.is_none(), "config.json must stay as is");
+        assert!(startup.entries.is_empty());
+    }
+
+    /// A hand-edited entry without a label must not make the whole blob
+    /// unreadable (`load_registry` fills the label in from the key).
+    #[test]
+    fn agent_config_label_defaults_so_a_partly_valid_registry_still_parses() {
+        let agents: Vec<engine::acp::AcpAgentConfig> = serde_json::from_value(serde_json::json!([
+            { "key": "custom", "command": "custom-acp", "args": ["--acp"] }
+        ]))
+        .expect("parses without a label");
+        assert_eq!(agents[0].label, "");
+        assert!(agents[0].enabled);
     }
 
     #[test]
@@ -12393,7 +11951,7 @@ mod tests {
             id: id.to_string(),
             name: "Test loop".to_string(),
             workspace: std::env::temp_dir().to_string_lossy().to_string(),
-            engine: AgentEngineId::Builtin,
+            engine: "builtin".to_string(),
             initial_prompt: "Run the first pass".to_string(),
             result_template: "Continue from:\n{{previous_result}}".to_string(),
             exit_conditions: vec![LoopExitCondition::MaxIterations { max: 5 }],

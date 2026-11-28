@@ -37,6 +37,7 @@ import type {
   SkillEntry,
   TaskRunRecord,
 } from "./types";
+import { canonicalEngineId, pickDefaultEngine, shouldAutoProbe } from "./types";
 import type { ApplicationChatTarget } from "./components/ApplicationChat";
 import { bootstrap, getConfig, getHistory, updateConfig, UI_SCALE_OPTIONS, type AppTheme, type UiScale } from "./lib/storage";
 
@@ -139,6 +140,9 @@ function AppShell() {
   // Which full-page view the main column shows. The sidebar buttons switch
   // this; New Agent / selecting a conversation returns to "chat".
   const [mainView, setMainView] = useState<MainView>("chat");
+  /** Settings opened for this engine's environment block — where the composer's
+   *  "Pixie is not configured" row lands. null = plain Settings. */
+  const [settingsFocusEngine, setSettingsFocusEngine] = useState<AgentEngineId | null>(null);
   const [displayMainView, setDisplayMainView] = useState<MainView>("chat");
   const [mainViewLoading, setMainViewLoading] = useState(false);
   const mainViewLoadTokenRef = useRef(0);
@@ -171,8 +175,11 @@ function AppShell() {
     isGenerating,
     generatingIds,
     engineStatuses,
+    installReminder,
+    installedEngineIds,
     readyEngineIds,
     knownReadyEngines,
+    probingEngineIds,
     isProbeBackedOff,
     defaultEngine,
     setDefaultEngine,
@@ -198,10 +205,10 @@ function AppShell() {
     retryFailedMessage,
     stopGeneration,
     respondPermission,
-    compactSession,
     resetSession,
-    compactingIds,
     probeEngineStatus,
+    installEngine,
+    engineLogin,
     clearError,
     addScheduledRun,
     addRunningTask,
@@ -249,6 +256,15 @@ function AppShell() {
     setMainViewLoading(false);
   }, [displayMainView]);
 
+  /** Engine a brand-new conversation starts on: the preferred engine when it
+   *  is installed, else the first installed agent, else builtin (same rule as
+   *  the sidebar's "new" button). The stored preference may name an engine
+   *  whose CLI is gone — a removed native id mapped onto its ACP agent, or an
+   *  agent since disabled — and a fresh chat must not silently open on a dead
+   *  engine. Readiness is not the test: an installed agent is usable from the
+   *  first frame, login state shows as a note. */
+  const newConversationEngine: AgentEngineId = pickDefaultEngine(defaultEngine, installedEngineIds);
+
   // Stable sidebar callbacks: the sidebar's rows are memoized, but App
   // re-renders on every stream flush (useChat state lives here). Inline arrows
   // would hand every row a fresh callback each flush and defeat that memo.
@@ -259,10 +275,13 @@ function AppShell() {
 
   const handleNewConversation = useCallback((opts?: { workspaceId?: string; engine?: AgentEngineId; model?: string }) => {
     setMainView("chat");
-    createConversation(opts?.workspaceId, opts?.engine ?? defaultEngine, opts?.model);
-  }, [createConversation, defaultEngine]);
+    createConversation(opts?.workspaceId, opts?.engine ?? newConversationEngine, opts?.model);
+  }, [createConversation, newConversationEngine]);
 
-  const openMainView = useCallback((view: MainView) => setMainView(view), []);
+  const openMainView = useCallback((view: MainView, focusEngine: AgentEngineId | null = null) => {
+    setSettingsFocusEngine(focusEngine);
+    setMainView(view);
+  }, []);
   const closeSidebar = useCallback(() => setSidebarOpen(false), []);
 
   // Per-conversation composer draft. Keyed by the active conversation id so each
@@ -275,32 +294,32 @@ function AppShell() {
     [draftKey]
   );
 
-  // Probe any installed engine whose readiness is still unknown — on first load
-  // and whenever the engine list changes (so an agent enabled in Settings or a
-  // dropped/stale probe is retried instead of staying stuck on "unknown" and
-  // hidden from the pickers). The in-flight guard prevents concurrent duplicate
-  // pings; resolved engines (auth_state != unknown) are skipped, so there is no
-  // re-probe loop.
-  const probingEnginesRef = useRef<Set<string>>(new Set());
+  // Lazy readiness probe. A probe is a real prompt through the agent (usage,
+  // 2–15 s, a CLI process), so the app starts at most ONE on its own: the
+  // agent the active conversation runs on, and only while its readiness is
+  // unknown (see `shouldAutoProbe`). Agents remembered as ready are never
+  // re-pinged; recently failed ones back off; everything else is probed on
+  // request from Settings or proves itself when a real turn completes. The
+  // backend runs one probe per agent at a time, so a re-run after a dev
+  // remount joins the in-flight one instead of spawning a second process.
+  const autoProbedRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     if (!engineStatuses) return;
-    for (const s of engineStatuses) {
-      if (!s.available) continue;
-      // Engines we already know are ready are skipped: re-probing on every
-      // launch costs a billable ping, and a transient failure would clear the
-      // persisted ready flag (`probeEngineStatus`) and drop the engine from the
-      // pickers until re-probed. `knownReadyEngines` is exactly that memory.
-      if (knownReadyEngines.includes(s.id)) continue;
-      // Recently-failed engines (non-auth) are left alone: re-probing a broken
-      // engine every launch just re-runs a billable, up-to-60s probe.
-      if (isProbeBackedOff(s.id)) continue;
-      if ((s.auth_state ?? "unknown") !== "unknown") continue;
-      if (probingEnginesRef.current.has(s.id)) continue;
-      probingEnginesRef.current.add(s.id);
-      void probeEngineStatus(s.id).finally(() => probingEnginesRef.current.delete(s.id));
-    }
-  }, [engineStatuses, probeEngineStatus, knownReadyEngines, isProbeBackedOff]);
+    const engine = activeConversation
+      ? (canonicalEngineId(activeConversation.engine) as AgentEngineId)
+      : null;
+    if (!engine) return;
+    if (probingEngineIds.has(engine)) return;
+    const status = engineStatuses.find((s) => s.id === engine);
+    const knownReady = knownReadyEngines.includes(engine);
+    // Never re-probe an agent this session already settled (ready, or not):
+    // a settled state only changes through an explicit re-detect or a turn.
+    if (autoProbedRef.current.has(engine)) return;
+    if (!shouldAutoProbe(status, knownReady, isProbeBackedOff(engine))) return;
+    autoProbedRef.current.add(engine);
+    void probeEngineStatus(engine);
+  }, [engineStatuses, activeConversation, probeEngineStatus, knownReadyEngines, isProbeBackedOff, probingEngineIds]);
 
   const isApplicationStudioSession =
     activeConversation?.mode === "application-studio" ||
@@ -312,7 +331,7 @@ function AppShell() {
     await invoke("application_ensure_studio_defaults", { path });
     const workspaceId = addWorkspacePath(path);
     if (!workspaceId) return;
-    const id = createConversation(workspaceId, defaultEngine, undefined, {
+    const id = createConversation(workspaceId, newConversationEngine, undefined, {
       mode: "application-studio",
       applicationPath: path,
       templateId: "single-action-form",
@@ -322,7 +341,7 @@ function AppShell() {
     setDrafts((prev) => ({ ...prev, [id]: applicationStudioPrompt(brief) }));
     setFileExplorerOpen(true);
     setMainView("chat");
-  }, [addWorkspacePath, createConversation, defaultEngine, renameConversation]);
+  }, [addWorkspacePath, createConversation, newConversationEngine, renameConversation]);
 
   const commitHeaderEdit = useCallback(() => {
     const trimmed = headerEditValue.trim();
@@ -456,7 +475,7 @@ function AppShell() {
       if (shortcutMatches(shortcuts.newChat, e)) {
         e.preventDefault();
         setMainView("chat");
-        createConversation(undefined, defaultEngine);
+        createConversation(undefined, newConversationEngine);
         return;
       }
       if (shortcutMatches(shortcuts.toggleSidebar, e)) {
@@ -505,7 +524,7 @@ function AppShell() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [createConversation, defaultEngine, isGenerating, stopGeneration, shortcuts, searchOpen]);
+  }, [createConversation, newConversationEngine, isGenerating, stopGeneration, shortcuts, searchOpen]);
 
   const handleThemeChange = useCallback((t: AppTheme) => setTheme(t), []);
   const handleUiScaleChange = useCallback((scale: UiScale) => setUiScale(scale), []);
@@ -522,9 +541,15 @@ function AppShell() {
     if (activeConversation) setConversationModel(activeConversation.id, model);
   }, [activeConversation, setConversationModel]);
 
+  // Picking an agent in the composer is also the remembered choice for NEW
+  // conversations (persisted as `default_engine`): there is no separate
+  // "preferred engine" setting any more. Existing conversations keep the agent
+  // they are bound to; a new one starts on this choice when it is installed,
+  // else on the first installed agent, else Pixie (`pickDefaultEngine`).
   const handleEngineChange = useCallback((engine: AgentEngineId) => {
+    setDefaultEngine(engine);
     if (activeConversation) setConversationEngine(activeConversation.id, engine);
-  }, [activeConversation, setConversationEngine]);
+  }, [activeConversation, setConversationEngine, setDefaultEngine]);
 
   const handlePickDefaultWorkspace = useCallback(async () => {
     try {
@@ -727,7 +752,7 @@ ${entries}
         onSelect={handleSelectConversation}
         onNew={handleNewConversation}
         defaultEngine={defaultEngine}
-        readyEngineIds={readyEngineIds}
+        installedEngineIds={installedEngineIds}
         onDelete={deleteConversation}
         onRename={renameConversation}
         onOpenSettings={() => openMainView("settings")}
@@ -766,7 +791,7 @@ ${entries}
                   <button
                     onClick={() => {
                       setMainView("chat");
-                      createConversation(undefined, defaultEngine);
+                      createConversation(undefined, newConversationEngine);
                     }}
                     className="p-1.5 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] transition-colors"
                     title={t('header.newSession', { shortcut: formatShortcut(shortcuts.newChat, t) })}
@@ -987,20 +1012,25 @@ ${entries}
               workspaces={recentWorkspaces}
               onSelectWorkspace={selectExistingWorkspace}
               engine={activeConversation?.engine}
+              conversationId={activeId}
               engineLocked={
                 !!activeConversation && activeConversation.messages.length > 0
               }
               onEngineChange={handleEngineChange}
               readyEngineIds={readyEngineIds}
+              onRedetectEngine={probeEngineStatus}
+              engineStatuses={engineStatuses}
+              installReminder={installReminder}
+              onInstallEngine={installEngine}
+              onLoginEngine={engineLogin}
+              onOpenSettings={() => openMainView("settings")}
+              onConfigureEngine={(engine) => openMainView("settings", engine)}
               model={activeConversation?.model}
               onModelChange={handleModelChange}
               engineModelConfigs={engineModelConfigs}
               kbEnabled={kbEnabled}
               onToggleKb={() => setKbEnabled((v) => !v)}
-              conversationId={activeConversation?.id}
               usage={lastAssistantUsage}
-              compacting={activeId ? compactingIds.has(activeId) : false}
-              onCompactContext={() => void compactSession(activeId ?? undefined)}
               onNewSession={() => void resetSession(activeId ?? undefined)}
             />
           </>
@@ -1069,7 +1099,7 @@ ${entries}
             onSkillsChanged={() => reloadSkills({ force: true })}
             onStartApplicationStudio={startApplicationStudio}
             defaultEngine={defaultEngine}
-            readyEngineIds={readyEngineIds}
+            installedEngineIds={installedEngineIds}
             engineModelConfigs={engineModelConfigs}
           />
           </Suspense>
@@ -1083,7 +1113,7 @@ ${entries}
             onSkillsChanged={() => reloadSkills({ force: true })}
             onStartApplicationStudio={startApplicationStudio}
             defaultEngine={defaultEngine}
-            readyEngineIds={readyEngineIds}
+            installedEngineIds={installedEngineIds}
             engineModelConfigs={engineModelConfigs}
             openApplicationId={applicationToOpen}
             onOpenedApplication={() => setApplicationToOpen(null)}
@@ -1096,8 +1126,11 @@ ${entries}
           <Suspense fallback={<LoadingPanel />}>
           <Settings
             readyEngineIds={readyEngineIds}
-            defaultEngine={defaultEngine}
-            onDefaultEngineChange={setDefaultEngine}
+            probingEngineIds={probingEngineIds}
+            engineStatuses={engineStatuses}
+            installEngine={installEngine}
+            engineLogin={engineLogin}
+            probeEngineStatus={probeEngineStatus}
             theme={theme}
             onThemeChange={handleThemeChange}
             uiScale={uiScale}
@@ -1118,6 +1151,7 @@ ${entries}
             backfillStatus={backfillStatus}
             shortcuts={shortcuts}
             onShortcutsChange={setShortcuts}
+            focusEngine={settingsFocusEngine}
           />
           </Suspense>
         )}
@@ -1135,7 +1169,7 @@ ${entries}
             previewTarget={previewTarget}
             applicationMode={isApplicationStudioSession}
             defaultEngine={defaultEngine}
-            readyEngineIds={readyEngineIds}
+            installedEngineIds={installedEngineIds}
             engineModelConfigs={engineModelConfigs}
             onApplicationInstalled={(id) => {
               setApplicationToOpen(id);
@@ -1168,7 +1202,7 @@ ${entries}
           <ApplicationChat
             target={appChatTarget}
             defaultEngine={defaultEngine}
-            readyEngineIds={readyEngineIds}
+            installedEngineIds={installedEngineIds}
           />
         </Suspense>
       )}

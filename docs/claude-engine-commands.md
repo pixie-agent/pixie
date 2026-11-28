@@ -1,5 +1,9 @@
 # Pixie 调用 Claude Code 的完整命令清单
 
+> **历史文档（已过时）**：本文描述的原生 Claude 引擎（`engine/claude.rs`、`engine/persistent.rs`，`--print` / stream-json 直连）已随 "所有 CLI agent 走 ACP" 的重构移除。
+> 现在的 Claude Code 由 ACP 注册表条目 `claude`（`npx @agentclientprotocol/claude-agent-acp`）驱动，见 `src-tauri/src/engine/acp.rs`。
+> 下文仅作历史参考，其中的源码位置与命令行参数均已不存在。
+
 > 调研日期: 2026-06-28
 > 分支: `feature/builtin-engine`
 > 范围: Claude 引擎（`engine_id == "claude"`）实际启动 `claude` CLI 时使用的命令与参数

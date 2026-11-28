@@ -14,29 +14,27 @@ function engineAbbr(id: AgentEngineId): string {
     const key = id.slice(4);
     return key.slice(0, 2).toUpperCase() || "Ac";
   }
-  if (id === "builtin") return "Px";
-  if (id === "claude") return "Cl";
-  if (id === "cursor") return "Cu";
-  if (id === "codex") return "Cx";
-  return "Cb";
+  return "Px";
 }
 
 function engineColorClasses(id: AgentEngineId): string {
-  if (id.startsWith("acp/")) return "bg-sky-500/15 text-sky-200 ring-sky-400/30";
   if (id === "builtin") return "bg-violet-500/15 text-violet-200 ring-violet-400/30";
-  if (id === "claude") return "bg-violet-500/15 text-violet-200 ring-violet-400/30";
-  if (id === "cursor") return "bg-emerald-500/15 text-emerald-200 ring-emerald-400/30";
-  if (id === "codex") return "bg-teal-500/15 text-teal-200 ring-teal-400/30";
-  return "bg-amber-500/15 text-amber-200 ring-amber-400/30";
+  return "bg-sky-500/15 text-sky-200 ring-sky-400/30";
 }
+
+/** Brand icons for the ACP agents that ship with one (keyed by registry key).
+ *  Other agents fall back to their two-letter abbreviation. */
+const ACP_AGENT_ICONS: Record<string, string> = {
+  claude: CLAUDE_ICON,
+  cursor: CURSOR_ICON,
+  codebuddy: CODEBUDDY_ICON,
+  codex: CODEX_ICON,
+};
 
 function engineIconHref(id: AgentEngineId): string | null {
   if (id === "builtin") return BUILTIN_ICON;
-  if (id === "cursor") return CURSOR_ICON;
-  if (id === "claude") return CLAUDE_ICON;
-  if (id === "codebuddy") return CODEBUDDY_ICON;
-  if (id === "codex") return CODEX_ICON;
-  return null;
+  if (!id.startsWith("acp/")) return null;
+  return ACP_AGENT_ICONS[id.slice(4)] ?? null;
 }
 
 export default function EngineBadge({

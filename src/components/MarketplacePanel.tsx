@@ -11,6 +11,7 @@ import type {
   PluginCatalog,
   PluginInfo,
 } from "../types";
+import { pickDefaultEngine } from "../types";
 import { useDragRegion } from "../hooks/useDragRegion";
 import { useTranslation } from "../hooks/useTranslation";
 import EngineModelPicker from "./EngineModelPicker";
@@ -28,8 +29,9 @@ interface MarketplacePanelProps {
   onSkillsChanged: () => void;
   onStartApplicationStudio: (brief: string) => void;
   defaultEngine: AgentEngineId;
-  /** Engines that are installed + ready; limits the application run picker. */
-  readyEngineIds: AgentEngineId[];
+  /** Engine ids selectable right now (installed + builtin); limits the
+   *  application run picker. */
+  installedEngineIds: AgentEngineId[];
   engineModelConfigs: EngineModelConfigs;
   /** One-shot: auto-expand this application once listed, then report back so
    *  the caller can clear it (otherwise reopening the view re-expands it). */
@@ -129,7 +131,7 @@ function latestApplicationRuns(
   }, {});
 }
 
-export default function MarketplacePanel({ onClose, section, onSkillsChanged, onStartApplicationStudio, defaultEngine, readyEngineIds, engineModelConfigs, openApplicationId, onOpenedApplication, onAppChatTargetChange }: MarketplacePanelProps) {
+export default function MarketplacePanel({ onClose, section, onSkillsChanged, onStartApplicationStudio, defaultEngine, installedEngineIds, engineModelConfigs, openApplicationId, onOpenedApplication, onAppChatTargetChange }: MarketplacePanelProps) {
   const { t } = useTranslation();
   const handleDragRegion = useDragRegion();
   const [marketplaces, setMarketplaces] = useState<MarketplaceInfo[]>([]);
@@ -422,15 +424,15 @@ export default function MarketplacePanel({ onClose, section, onSkillsChanged, on
   }, [applications, openApplication, pendingOpenApplicationId]);
 
   // Resolve the engine a run should use: the app's picked engine if still
-  // ready, else the global default if ready, else the first ready engine.
+  // installed, else the global default if installed, else the first installed
+  // agent. Readiness is not a gate.
   const effectiveRunEngine = useCallback(
     (appId: string): AgentEngineId => {
       const picked = appRunEngines[appId];
-      if (picked && readyEngineIds.includes(picked)) return picked;
-      if (readyEngineIds.includes(defaultEngine)) return defaultEngine;
-      return readyEngineIds[0] ?? defaultEngine;
+      if (picked && installedEngineIds.includes(picked)) return picked;
+      return pickDefaultEngine(defaultEngine, installedEngineIds);
     },
-    [appRunEngines, defaultEngine, readyEngineIds],
+    [appRunEngines, defaultEngine, installedEngineIds],
   );
 
   // Keep picks readable through the handler closure without stale-state bugs.
@@ -489,11 +491,9 @@ export default function MarketplacePanel({ onClose, section, onSkillsChanged, on
       if (!appId) return;
       const picked = appRunEnginesRef.current[appId];
       const engine =
-        picked && readyEngineIds.includes(picked)
+        picked && installedEngineIds.includes(picked)
           ? picked
-          : readyEngineIds.includes(defaultEngine)
-            ? defaultEngine
-            : (readyEngineIds[0] ?? defaultEngine);
+          : pickDefaultEngine(defaultEngine, installedEngineIds);
       void invoke<PixieApplicationRunRecord>("application_run", {
         id: appId,
         actionId: message.actionId,
@@ -517,7 +517,7 @@ export default function MarketplacePanel({ onClose, section, onSkillsChanged, on
     };
     window.addEventListener("message", handleApplicationMessage);
     return () => window.removeEventListener("message", handleApplicationMessage);
-  }, [defaultEngine, expandedAppId, readyEngineIds]);
+  }, [defaultEngine, expandedAppId, installedEngineIds]);
 
   const ensureApplicationInputs = useCallback((app: PixieApplicationEntry) => {
     setAppInputs((prev) => {
@@ -964,7 +964,7 @@ export default function MarketplacePanel({ onClose, section, onSkillsChanged, on
                             )}
                             <div className="flex flex-wrap items-center gap-2">
                               <EngineModelPicker
-                                readyEngineIds={readyEngineIds}
+                                installedEngineIds={installedEngineIds}
                                 engineModelConfigs={engineModelConfigs}
                                 engine={effectiveRunEngine(app.id)}
                                 onEngineChange={(engine) =>

@@ -782,7 +782,7 @@ function PermissionCard({
 }
 
 function ThinkingCard({ message }: { message: Message }) {
-  const { t, currentLanguage } = useTranslation();
+  const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const hasRunningTool = (message.tools ?? []).some((t) => t.status === "running");
   // Show the card while the model is reasoning (streaming, no answer text yet,
@@ -808,11 +808,6 @@ function ThinkingCard({ message }: { message: Message }) {
           <span className="thinking-card-icon">💭</span>
         )}
         <span className="thinking-card-title">{t("chat.thinking")}</span>
-        {message.thinkingTokens ? (
-          <span className="thinking-card-tokens">
-            {formatTokenCount(message.thinkingTokens, currentLanguage)} {t("messageBubble.tokens")}
-          </span>
-        ) : null}
         {hasText && <span className="tool-chevron">{open ? "▾" : "▸"}</span>}
       </button>
       {open && hasText && <pre className="thinking-card-body">{message.thinking}</pre>}

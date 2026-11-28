@@ -10,6 +10,7 @@ import type {
   ResponseDone,
   ResponseError,
 } from "../types";
+import { pickDefaultEngine } from "../types";
 import { useTranslation } from "../hooks/useTranslation";
 import {
   APPLICATION_STATE_UPDATE_MESSAGE_TYPE,
@@ -60,7 +61,8 @@ interface ChatMessage {
 interface ApplicationChatProps {
   target: ApplicationChatTarget;
   defaultEngine: AgentEngineId;
-  readyEngineIds: AgentEngineId[];
+  /** Engine ids selectable right now (installed + builtin). */
+  installedEngineIds: AgentEngineId[];
 }
 
 /** Reserved action id resolved by the backend (`resolve_application_action`):
@@ -193,7 +195,7 @@ function persistHistory(target: ApplicationChatTarget, messages: ChatMessage[]) 
 
 /** Collapsed floating action button. The shell stays mounted across target
  *  switches so the expand/collapse choice survives. */
-export default function ApplicationChat({ target, defaultEngine, readyEngineIds }: ApplicationChatProps) {
+export default function ApplicationChat({ target, defaultEngine, installedEngineIds }: ApplicationChatProps) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
 
@@ -220,7 +222,7 @@ export default function ApplicationChat({ target, defaultEngine, readyEngineIds 
       key={historyKey(target)}
       target={target}
       defaultEngine={defaultEngine}
-      readyEngineIds={readyEngineIds}
+      installedEngineIds={installedEngineIds}
       onCollapse={() => setExpanded(false)}
     />
   );
@@ -229,7 +231,7 @@ export default function ApplicationChat({ target, defaultEngine, readyEngineIds 
 function ChatPanel({
   target,
   defaultEngine,
-  readyEngineIds,
+  installedEngineIds,
   onCollapse,
 }: ApplicationChatProps & { onCollapse: () => void }) {
   const { t } = useTranslation();
@@ -266,8 +268,7 @@ function ChatPanel({
 
   const canChat = chatActionAvailable(target);
   const isBuildMode = target.kind === "studio";
-  const effectiveEngine: AgentEngineId =
-    readyEngineIds.includes(defaultEngine) ? defaultEngine : "builtin";
+  const effectiveEngine: AgentEngineId = pickDefaultEngine(defaultEngine, installedEngineIds);
 
   // Build mode: the reply streams back over the regular agent events, routed
   // by conversation id. Accumulate deltas; done/error finalize the turn.

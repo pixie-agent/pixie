@@ -1,6 +1,7 @@
 import type { TFunction } from "i18next";
-import { isAcpEngineId, type ScheduleSpec, type AgentEngineId } from "../types";
+import { canonicalEngineId, isAcpEngineId, type ScheduleSpec, type AgentEngineId } from "../types";
 import { AGENT_ENGINES } from "../types";
+import { tidyAgentName } from "./agentName";
 
 const MODEL_FIELD_LABEL_KEYS: Record<string, string> = {
   "API Key": "modelFields.apiKey",
@@ -36,22 +37,32 @@ export function appLocale(language: string): string {
   return "en-US";
 }
 
-export function engineLabel(id: AgentEngineId, t: TFunction): string {
-  const acpLabel = isAcpEngineId(id) ? acpEngineLabel(id) : undefined;
-  return t(`engines.${id}`, {
+/** Registry label per ACP agent key ("claude" → "Claude Code"), seeded by
+ *  useAcpAgents so engineLabel can name an agent before the first status probe. */
+let acpAgentLabels: ReadonlyMap<string, string> = new Map();
+
+export function setAcpAgentLabels(agents: { key: string; label: string }[]): void {
+  acpAgentLabels = new Map(agents.map((a) => [a.key, a.label]));
+}
+
+export function engineLabel(id: AgentEngineId | string, t: TFunction): string {
+  const canonical = canonicalEngineId(id);
+  const acpLabel = isAcpEngineId(canonical) ? acpEngineLabel(canonical) : undefined;
+  return t(`engines.${canonical}`, {
     defaultValue:
-      AGENT_ENGINES.find((e) => e.id === id)?.label ??
+      AGENT_ENGINES.find((e) => e.id === canonical)?.label ??
       acpLabel ??
-      id,
+      canonical,
   });
 }
 
-/** Label for an ACP agent id ("acp/gemini" → "Gemini"), derived from the key.
- *  Prefer the `display_name` from check_engines_available when available. */
+/** Label for an ACP agent id ("acp/gemini" → "Gemini"): the registry label
+ *  without its transport suffix ("Kiro CLI" → "Kiro"), else the key
+ *  capitalized. */
 export function acpEngineLabel(id: `acp/${string}` | string): string {
   const key = id.startsWith("acp/") ? id.slice(4) : id;
   if (!key) return String(id);
-  return key.charAt(0).toUpperCase() + key.slice(1);
+  return tidyAgentName(acpAgentLabels.get(key) ?? key.charAt(0).toUpperCase() + key.slice(1));
 }
 
 export function modelFieldLabel(label: string, t: TFunction): string {
