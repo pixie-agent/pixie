@@ -343,10 +343,14 @@ export default function Settings({
               className="w-full text-sm rounded-xl px-3 py-2 bg-[var(--bg-primary)] border border-[var(--border-color)] text-[var(--text-primary)]"
             >
               {allEngines
-                .filter((e) => readyEngineIds.includes(e.id))
+                // Ready engines, plus the stored preference itself when it is
+                // not usable right now — otherwise the select would display a
+                // different engine than the one actually saved.
+                .filter((e) => readyEngineIds.includes(e.id) || e.id === defaultEngine)
                 .map((e) => (
                   <option key={e.id} value={e.id}>
                     {engineLabel(e.id, t)}
+                    {readyEngineIds.includes(e.id) ? "" : ` (${t("engines.notReady")})`}
                   </option>
                 ))}
             </select>

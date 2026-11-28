@@ -250,6 +250,15 @@ function AppShell() {
     setMainViewLoading(false);
   }, [displayMainView]);
 
+  /** Engine a brand-new conversation starts on: the preferred engine when it
+   *  is usable right now, else the first ready one (same rule as the sidebar's
+   *  "new" button). The stored preference may name an engine whose CLI is gone
+   *  — a removed native id mapped onto its ACP agent, or an agent since
+   *  disabled — and a fresh chat must not silently open on a dead engine. */
+  const newConversationEngine: AgentEngineId = readyEngineIds.includes(defaultEngine)
+    ? defaultEngine
+    : (readyEngineIds[0] ?? defaultEngine);
+
   // Stable sidebar callbacks: the sidebar's rows are memoized, but App
   // re-renders on every stream flush (useChat state lives here). Inline arrows
   // would hand every row a fresh callback each flush and defeat that memo.
@@ -260,8 +269,8 @@ function AppShell() {
 
   const handleNewConversation = useCallback((opts?: { workspaceId?: string; engine?: AgentEngineId; model?: string }) => {
     setMainView("chat");
-    createConversation(opts?.workspaceId, opts?.engine ?? defaultEngine, opts?.model);
-  }, [createConversation, defaultEngine]);
+    createConversation(opts?.workspaceId, opts?.engine ?? newConversationEngine, opts?.model);
+  }, [createConversation, newConversationEngine]);
 
   const openMainView = useCallback((view: MainView) => setMainView(view), []);
   const closeSidebar = useCallback(() => setSidebarOpen(false), []);
@@ -313,7 +322,7 @@ function AppShell() {
     await invoke("application_ensure_studio_defaults", { path });
     const workspaceId = addWorkspacePath(path);
     if (!workspaceId) return;
-    const id = createConversation(workspaceId, defaultEngine, undefined, {
+    const id = createConversation(workspaceId, newConversationEngine, undefined, {
       mode: "application-studio",
       applicationPath: path,
       templateId: "single-action-form",
@@ -323,7 +332,7 @@ function AppShell() {
     setDrafts((prev) => ({ ...prev, [id]: applicationStudioPrompt(brief) }));
     setFileExplorerOpen(true);
     setMainView("chat");
-  }, [addWorkspacePath, createConversation, defaultEngine, renameConversation]);
+  }, [addWorkspacePath, createConversation, newConversationEngine, renameConversation]);
 
   const commitHeaderEdit = useCallback(() => {
     const trimmed = headerEditValue.trim();
@@ -457,7 +466,7 @@ function AppShell() {
       if (shortcutMatches(shortcuts.newChat, e)) {
         e.preventDefault();
         setMainView("chat");
-        createConversation(undefined, defaultEngine);
+        createConversation(undefined, newConversationEngine);
         return;
       }
       if (shortcutMatches(shortcuts.toggleSidebar, e)) {
@@ -506,7 +515,7 @@ function AppShell() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [createConversation, defaultEngine, isGenerating, stopGeneration, shortcuts, searchOpen]);
+  }, [createConversation, newConversationEngine, isGenerating, stopGeneration, shortcuts, searchOpen]);
 
   const handleThemeChange = useCallback((t: AppTheme) => setTheme(t), []);
   const handleUiScaleChange = useCallback((scale: UiScale) => setUiScale(scale), []);
@@ -767,7 +776,7 @@ ${entries}
                   <button
                     onClick={() => {
                       setMainView("chat");
-                      createConversation(undefined, defaultEngine);
+                      createConversation(undefined, newConversationEngine);
                     }}
                     className="p-1.5 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] transition-colors"
                     title={t('header.newSession', { shortcut: formatShortcut(shortcuts.newChat, t) })}
