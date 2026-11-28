@@ -632,4 +632,30 @@ mod tests {
             Some("/with-cli".to_string())
         );
     }
+
+    #[test]
+    #[cfg(unix)]
+    fn nvm_symlinked_cli_is_found_under_launchd_path_without_login_shell() {
+        // An nvm-installed CLI (`npm i -g @google/gemini-cli`) lives in
+        // ~/.nvm/versions/node/<v>/bin and is a symlink into lib/node_modules.
+        // A GUI-launched app has PATH=/usr/bin:/bin:/usr/sbin:/sbin and, when
+        // the login-shell PATH is unavailable, only the managed-dir scan to
+        // rely on — the symlink must be followed and the file reported.
+        let home = tmp_dir("nvm-home");
+        let bin = home.join(".nvm/versions/node/v22.22.1/bin");
+        let lib =
+            home.join(".nvm/versions/node/v22.22.1/lib/node_modules/@google/gemini-cli/bundle");
+        std::fs::create_dir_all(&bin).expect("mkdir bin");
+        std::fs::create_dir_all(&lib).expect("mkdir lib");
+        let target = lib.join("gemini.js");
+        std::fs::write(&target, "#!/usr/bin/env node\n").expect("write target");
+        let link = bin.join("gemini");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        let dirs = resolve_candidate_dirs(Some("/usr/bin:/bin:/usr/sbin:/sbin"), None, &home);
+        let found = search_dirs(&dirs, &["gemini"]).expect("nvm CLI must be found");
+        assert_eq!(found, link);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
