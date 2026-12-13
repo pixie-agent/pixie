@@ -113,6 +113,8 @@
     "searchKb": "搜索知识库 ({{shortcut}})",
     "openKbObsidian": "在 Obsidian 中打开知识库",
     "togglePreview": "切换预览面板",
+    "toggleCliTerminal": "切换 CLI 终端（{{shortcut}}）",
+    "toggleCliTerminalNone": "当前 Agent 没有可交互的 CLI",
     "addWorkspaceFirst": "请先添加工作区"
   },
   "sidebar": {
@@ -136,6 +138,8 @@
     "history": "历史",
     "newAgent": "新建 Agent",
     "newAgentDefaults": "新建 Agent（默认 {{engine}}）",
+    "terminalBadge": "CLI",
+    "terminalSession": "这个会话的 CLI。引擎和工作区跟页面一致，有会话记录时会恢复。",
     "generating": "生成中...",
     "deleteConversation": "删除对话",
     "removeWorkspace": "移除工作区",
@@ -216,6 +220,7 @@
     "workspaceBrowse": "选择其他文件夹…",
     "appliesNextTurn": "下一轮生效",
     "engineLocked": "开始对话后不能切换引擎",
+    "workspaceLocked": "开始对话后不能切换工作区",
     "engineNotInstalled": "{{name}} 未安装",
     "engineNotConfigured": "{{name}} 尚未配置 Anthropic API Key",
     "engineConfigure": "去配置",
@@ -317,6 +322,7 @@
       "newLine": "新起一行",
       "toggleSidebar": "切换侧边栏",
       "toggleSettings": "设置",
+      "toggleCliTerminal": "切换 CLI 终端",
       "toggleSearch": "搜索知识库",
       "zoomIn": "放大",
       "zoomOut": "缩小",
@@ -747,6 +753,15 @@
   },
   "terminal": {
     "spawnFailed": "PTY 启动失败：{{error}}"
+  },
+  "cliTerminal": {
+    "resolving": "正在启动 CLI…",
+    "fresh": "新会话",
+    "needWorkspace": "先选择一个工作区，再启动 CLI。",
+    "failedHint": "安装并登录该 CLI 后重试。",
+    "retry": "重试",
+    "exited": "CLI 已退出",
+    "restart": "重新启动"
   },
   "engines": {
     "builtin": "Pixie",

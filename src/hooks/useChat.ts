@@ -12,6 +12,9 @@ import type {
   ResponseChunk,
   ResponseDone,
   ResponseSession,
+  ResponseSessionTitle,
+  ResponseHistoryReplay,
+  ReplayedTurn,
   ResponseError,
   ResponseTool,
   ResponseUsage,
@@ -198,6 +201,53 @@ function patchConversation(
     ...prev,
     [wsId]: (prev[wsId] ?? []).map((c) => (c.id === convId ? updater(c) : c)),
   };
+}
+
+/**
+ * The replayed turns the page does not show yet.
+ *
+ * The agent replays the session's WHOLE history, including the turns the page
+ * sent itself, so the replay is aligned against the page's own history: the
+ * last finished user message on the page (skipping the turn in flight at the
+ * tail, if any) is the high-water mark, and everything the agent has after
+ * the matching replayed turn is new. Matching is by exact user text — a
+ * replayed user message and the page's copy of it are the same string.
+ *
+ * Nothing matches (a page whose history was trimmed, or a conversation whose
+ * first turn is the one in flight): every replayed turn that is not already
+ * on the page by text is kept, so a terminal-only session still shows up.
+ */
+function missingReplayedTurns(messages: Message[], turns: ReplayedTurn[]): ReplayedTurn[] {
+  // The turn in flight leaves a trailing user message and a streaming
+  // placeholder; neither is history.
+  let end = messages.length;
+  if (end >= 2) {
+    const last = messages[end - 1];
+    const before = messages[end - 2];
+    if (last.role === "assistant" && last.status === "streaming" && before.role === "user") {
+      end -= 2;
+    }
+  }
+  const shown = messages.slice(0, end);
+  for (let i = shown.length - 1; i >= 0; i--) {
+    const m = shown[i];
+    if (m.role !== "user") continue;
+    let at = -1;
+    for (let j = turns.length - 1; j >= 0; j--) {
+      if (turns[j].user === m.content) {
+        at = j;
+        break;
+      }
+    }
+    if (at >= 0) return turns.slice(at + 1);
+  }
+  // No anchor: keep what the page does not have by text — counting the turn
+  // in flight too, so a prompt that happens to repeat an earlier one is not
+  // added a second time.
+  const shownText = new Set(
+    messages.filter((m) => m.role === "user").map((m) => m.content),
+  );
+  return turns.filter((turn) => !shownText.has(turn.user));
 }
 
 function rebuildConversationIndex(
@@ -1066,6 +1116,23 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
    *  re-subscribing or closing over stale state. Assigned after sendMessage. */
   const drainNextQueuedRef = useRef<(convId: string) => void>(() => {});
 
+  /** Adopt a title the AGENT generated for its session (ACP
+   *  `session_info_update`, or the native CLI's own ai-title read back from
+   *  its transcript). The agent knows what the conversation is about better
+   *  than the first-words heuristic — but a user rename always wins, and
+   *  loop iterations keep their product-formatted titles. Hoisted above the
+   *  event-listener effect: the `agent-session-title` listener calls it. */
+  const adoptAgentTitle = useCallback((convId: string, title: string) => {
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    setAllConversations((prev) =>
+      patchConversation(prev, convId, (conv) => {
+        if (conv.titleSource === "user" || conv.title === trimmed || conv.loopTaskId) return conv;
+        return { ...conv, title: trimmed };
+      }, convIndexRef),
+    );
+  }, []);
+
   // Listen to Tauri events — route updates by conversation_id, not active workspace.
   useEffect(() => {
     let mounted = true;
@@ -1353,6 +1420,64 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         );
       });
 
+      // The agent replayed the loaded session's history before the turn began
+      // (see `ReplayedTurn`). The page already shows the turns it sent; the
+      // ones it is missing were typed into the session's native CLI terminal.
+      // They are spliced in above the turn now in flight — that turn's user
+      // message and streaming placeholder are the last two messages, and the
+      // replay's own turns all predate them.
+      const u11 = await listen<ResponseHistoryReplay>("agent-history-replay", (event) => {
+        const { conversation_id, turns } = event.payload;
+        if (turns.length === 0) return;
+        setAllConversations((prev) =>
+          patchConversation(prev, conversation_id, (conv) => {
+            const missing = missingReplayedTurns(conv.messages, turns);
+            if (missing.length === 0) return conv;
+            const now = Date.now();
+            const spliced: Message[] = missing.flatMap((turn, i) => {
+              const at = now - (missing.length - i) * 1000;
+              return [
+                {
+                  id: generateId(),
+                  role: "user",
+                  content: turn.user,
+                  timestamp: at,
+                  status: "done",
+                },
+                {
+                  id: generateId(),
+                  role: "assistant",
+                  content: turn.assistant,
+                  timestamp: at + 500,
+                  status: "done",
+                  ...(turn.thinking ? { thinking: turn.thinking } : {}),
+                  ...(turn.tools.length > 0
+                    ? {
+                        tools: turn.tools.map((tool) => ({
+                          id: tool.id,
+                          name: tool.name ?? "tool",
+                          status: tool.is_error ? "error" : "done",
+                          ...(tool.input !== undefined && tool.input !== null
+                            ? { rawInput: tool.input }
+                            : {}),
+                          ...(tool.result !== undefined && tool.result !== null
+                            ? { result: tool.result }
+                            : {}),
+                        })),
+                      }
+                    : {}),
+                },
+              ];
+            });
+            // The in-flight turn (user message + streaming placeholder) is the
+            // tail; everything before it is settled history.
+            const tail = conv.messages.slice(-2);
+            const settled = conv.messages.slice(0, -2);
+            return { ...conv, messages: [...settled, ...spliced, ...tail] };
+          }, convIndexRef),
+        );
+      });
+
       // ACP compaction lifecycle (`compaction_update`): in_progress shows a
       // "compacting…" state; completion marks the boundary for the chat
       // divider (so it renders before the first message at/after it), stores
@@ -1424,8 +1549,16 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         });
       });
 
-      if (!mounted) { u1(); u2(); u3(); u4(); u6(); u7(); u8(); u9(); u10(); u12(); u13(); u14(); u15(); u16(); return; }
-      unlistenRefs.current = [u1, u2, u3, u4, u6, u7, u8, u9, u10, u12, u13, u14, u15, u16];
+      // The agent titled its own session (Claude Code's AI summary, pushed a
+      // few seconds into a session). Better than the first-words heuristic —
+      // adopt it unless the user renamed the conversation.
+      const u17 = await listen<ResponseSessionTitle>("agent-session-title", (event) => {
+        const { conversation_id, title } = event.payload;
+        adoptAgentTitle(conversation_id, title);
+      });
+
+      if (!mounted) { u1(); u2(); u3(); u4(); u6(); u7(); u8(); u9(); u10(); u11(); u12(); u13(); u14(); u15(); u16(); u17(); return; }
+      unlistenRefs.current = [u1, u2, u3, u4, u6, u7, u8, u9, u10, u11, u12, u13, u14, u15, u16, u17];
     }
 
     setup();
@@ -1436,7 +1569,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       batches.clear();
       streamFlushScheduledRef.current = false;
     };
-  }, [queueStreamUpdate, flushStreamBatches, applyPendingOverrides, clearQueue]);
+  }, [queueStreamUpdate, flushStreamBatches, applyPendingOverrides, clearQueue, adoptAgentTitle]);
 
   const resolveTargetWorkspace = useCallback((preferredWorkspaceId?: string | null): string | null => {
     return preferredWorkspaceId ?? newConversationWorkspaceId ?? defaultWorkspacePath ?? activeWorkspaceId ?? sortedWorkspacesRef.current[0]?.id ?? null;
@@ -1495,13 +1628,15 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     workspaceId?: string,
     engine?: AgentEngineId,
     model?: string,
-    metadata?: Partial<Pick<Conversation, "mode" | "applicationPath" | "templateId" | "origin">>,
+    metadata?: Partial<
+      Pick<Conversation, "mode" | "applicationPath" | "templateId" | "origin" | "interaction">
+    >,
   ) => {
     // Reuse an existing draft (unbound, no messages) instead of stacking a
     // new one every click — the user's staged engine/model/workspace choices
     // in that draft are preserved. Metadata means the conversation is
-    // purpose-built (e.g. a companion dispatch) — never reuse for those,
-    // and never reuse a draft that already carries metadata.
+    // purpose-built (e.g. a companion dispatch, a terminal session) — never
+    // reuse for those, and never reuse a draft that already carries metadata.
     const drafts = allConversationsRef.current[UNBOUND_WORKSPACE_ID] ?? [];
     const reusable = metadata
       ? undefined
@@ -1512,6 +1647,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
             !c.applicationPath &&
             !c.templateId &&
             !c.origin &&
+            c.interaction !== "terminal" &&
             !generatingIdsRef.current.has(c.id),
         );
     if (reusable) {
@@ -1522,7 +1658,9 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
 
     const id = generateId();
     const conv: Conversation = {
-      id, title: i18n.t("sidebar.newAgent"), messages: [],
+      id,
+      title: i18n.t("sidebar.newAgent"),
+      messages: [],
       createdAt: Date.now(), updatedAt: Date.now(),
       engine: engine ?? defaultEngine,
       model,
@@ -1592,7 +1730,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     setAllConversations((prev) => ({
       ...prev,
       [wsId]: (prev[wsId] ?? []).map((c) =>
-        c.id === id ? { ...c, title: newTitle } : c
+        c.id === id ? { ...c, title: newTitle, titleSource: "user" } : c
       ),
     }));
     // Title is persisted via the debounced history save (setHistory in the persist effect).
@@ -1688,6 +1826,21 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         ),
       }));
     });
+  }, []);
+
+  /** Show or hide the native-CLI pane on this conversation. The page keeps
+   *  working either way; the flag is only which pane is open. */
+  const setConversationInteraction = useCallback((id: string, interaction: "acp" | "terminal") => {
+    const wsId = findWorkspaceForConversation(allConversationsRef.current, id, convIndexRef);
+    if (!wsId) return;
+    setAllConversations((prev) => ({
+      ...prev,
+      [wsId]: (prev[wsId] ?? []).map((c) =>
+        c.id === id
+          ? { ...c, interaction: interaction === "terminal" ? "terminal" : undefined }
+          : c
+      ),
+    }));
   }, []);
 
   const deleteConversation = useCallback((id: string, workspaceId?: string) => {
@@ -2323,12 +2476,14 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     renameConversation,
     setConversationModel,
     setConversationEngine,
+    setConversationInteraction,
     deleteConversation,
     sendMessage,
     retryFailedMessage,
     stopGeneration,
     respondPermission,
     resetSession,
+    adoptAgentTitle,
     refreshEngineStatuses,
     probeEngineStatus,
     engineLogin,

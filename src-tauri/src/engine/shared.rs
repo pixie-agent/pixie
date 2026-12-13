@@ -6,6 +6,23 @@ use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+/// Environment variables that mark a Claude Code process as nested inside
+/// another agent's session. Pixie itself can carry them when it was launched
+/// from inside a coding agent (a dev loop, a nested shell), and the `CLAUDE`
+/// pass-through prefix would hand them to every agent it spawns. The CLI then
+/// turns transcript saving off and reuses the parent's session id/socket —
+/// which silently breaks "the page and the terminal share one session", since
+/// a session whose transcript is never written cannot be resumed. They are
+/// stripped at the single point where an agent's environment is assembled, so
+/// the ACP process, the interactive PTY and the login flow all agree.
+pub const NESTED_SESSION_MARKERS: &[&str] = &[
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_ENTRYPOINT",
+];
+
 pub const ENV_EXACT: &[&str] = &[
     "HOME",
     "USER",
@@ -401,6 +418,14 @@ pub fn detach_from_controlling_terminal(_cmd: &mut tokio::process::Command) {}
 /// Merge process env + login-shell env, filtered by prefix/exact keys. This
 /// is what makes an agent CLI find the API keys and endpoints the user set in
 /// their shell profile, no matter which engine launches it.
+/// Whether an environment variable travels with an agent: it is in `exact`, or
+/// starts with one of `prefixes` — unless it is a nested-session marker, which
+/// never does (see [`NESTED_SESSION_MARKERS`]).
+pub fn env_passes_filter(key: &str, exact: &[&str], prefixes: &[&str]) -> bool {
+    !NESTED_SESSION_MARKERS.contains(&key)
+        && (exact.contains(&key) || prefixes.iter().any(|prefix| key.starts_with(prefix)))
+}
+
 pub async fn collect_env(
     engine_id: &str,
     prefixes: &[&str],
@@ -409,9 +434,7 @@ pub async fn collect_env(
     let shell_env = get_shell_env().await;
     let mut merged: HashMap<String, String> = HashMap::new();
 
-    let should_include = |key: &str| -> bool {
-        exact.contains(&key) || prefixes.iter().any(|prefix| key.starts_with(prefix))
-    };
+    let should_include = |key: &str| env_passes_filter(key, exact, prefixes);
 
     for (k, v) in std::env::vars() {
         if should_include(&k) {
@@ -537,6 +560,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn nested_session_markers_never_travel_with_an_agent() {
+        // Claude's pass-through prefix is `CLAUDE`, which would match these.
+        let exact = ENV_EXACT;
+        let prefixes = ["ANTHROPIC_", "CLAUDE", "AWS_"];
+        for marker in NESTED_SESSION_MARKERS {
+            assert!(
+                !env_passes_filter(marker, exact, &prefixes),
+                "{marker} passed the filter"
+            );
+        }
+        // Everything else under the prefix still does.
+        assert!(env_passes_filter("CLAUDE_CONFIG_DIR", exact, &prefixes));
+        assert!(env_passes_filter("ANTHROPIC_API_KEY", exact, &prefixes));
+        assert!(env_passes_filter("HOME", exact, &prefixes));
+        assert!(!env_passes_filter("UNRELATED", exact, &prefixes));
     }
 
     #[test]

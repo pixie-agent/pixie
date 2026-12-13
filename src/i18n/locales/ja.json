@@ -113,6 +113,8 @@
     "searchKb": "ナレッジベースを検索 ({{shortcut}})",
     "openKbObsidian": "Obsidian でナレッジベースを開く",
     "togglePreview": "プレビューパネルを切り替え",
+    "toggleCliTerminal": "CLI ターミナルを切り替え（{{shortcut}}）",
+    "toggleCliTerminalNone": "この Agent には対話型 CLI がありません",
     "addWorkspaceFirst": "最初にワークスペースを追加"
   },
   "sidebar": {
@@ -136,6 +138,8 @@
     "history": "履歴",
     "newAgent": "新しい Agent",
     "newAgentDefaults": "新しい Agent（デフォルト: {{engine}}）",
+    "terminalBadge": "CLI",
+    "terminalSession": "この会話の CLI。エンジンとワークスペースはページと同じで、保存されたセッションがあれば再開します。",
     "generating": "生成中...",
     "deleteConversation": "会話を削除",
     "removeWorkspace": "ワークスペースを削除",
@@ -216,6 +220,7 @@
     "workspaceBrowse": "別のフォルダを選択…",
     "appliesNextTurn": "次のターンで適用",
     "engineLocked": "会話を開始するとエンジンは変更できません",
+    "workspaceLocked": "会話を開始するとワークスペースは変更できません",
     "engineNotInstalled": "{{name}} は未インストールです",
     "engineNotConfigured": "{{name}} には Anthropic API キーがまだ設定されていません",
     "engineConfigure": "設定する",
@@ -317,6 +322,7 @@
       "newLine": "改行",
       "toggleSidebar": "サイドバーを切り替え",
       "toggleSettings": "設定",
+      "toggleCliTerminal": "CLI ターミナルを切り替え",
       "toggleSearch": "ナレッジベースを検索",
       "zoomIn": "拡大",
       "zoomOut": "縮小",
@@ -747,6 +753,15 @@
   },
   "terminal": {
     "spawnFailed": "PTY の起動に失敗: {{error}}"
+  },
+  "cliTerminal": {
+    "resolving": "CLI を起動しています…",
+    "fresh": "新しいセッション",
+    "needWorkspace": "ワークスペースを選ぶと CLI を起動できます。",
+    "failedHint": "CLI をインストールしてログインしてから、もう一度試してください。",
+    "retry": "再試行",
+    "exited": "CLI が終了しました",
+    "restart": "再起動"
   },
   "engines": {
     "builtin": "Pixie",

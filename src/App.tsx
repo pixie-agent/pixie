@@ -16,6 +16,7 @@ import EngineBadge from "./components/EngineBadge";
 // indicator) immediately, giving the user a responsive feel while the chunk
 // loads or the component re-mounts after a workspace switch.
 const ChatView = lazy(() => import("./components/ChatView"));
+const CliTerminal = lazy(() => import("./components/CliTerminal"));
 const Settings = lazy(() => import("./components/Settings"));
 const MarketplacePanel = lazy(() => import("./components/MarketplacePanel"));
 const ScheduledTasksPanel = lazy(() => import("./components/ScheduledTasksPanel"));
@@ -38,6 +39,7 @@ import type {
   TaskRunRecord,
 } from "./types";
 import { canonicalEngineId, pickDefaultEngine, shouldAutoProbe } from "./types";
+import { engineLabel } from "./lib/i18nFormat";
 import type { ApplicationChatTarget } from "./components/ApplicationChat";
 import { bootstrap, getConfig, getHistory, updateConfig, UI_SCALE_OPTIONS, type AppTheme, type UiScale } from "./lib/storage";
 
@@ -200,12 +202,14 @@ function AppShell() {
     renameConversation,
     setConversationModel,
     setConversationEngine,
+    setConversationInteraction,
     deleteConversation,
     sendMessage,
     retryFailedMessage,
     stopGeneration,
     respondPermission,
     resetSession,
+    adoptAgentTitle,
     probeEngineStatus,
     installEngine,
     engineLogin,
@@ -277,6 +281,35 @@ function AppShell() {
     setMainView("chat");
     createConversation(opts?.workspaceId, opts?.engine ?? newConversationEngine, opts?.model);
   }, [createConversation, newConversationEngine]);
+
+  /** Show or hide the native CLI pane on the conversation already open on this
+   *  page. The pane uses that conversation's engine and workspace, which its
+   *  own bar lets the user change. With no conversation yet, start one on the
+   *  page's default engine with the pane open. */
+  const handleToggleCliTerminal = useCallback(() => {
+    setMainView("chat");
+    if (!activeConversation) {
+      const id = createConversation(undefined, newConversationEngine);
+      setConversationInteraction(id, "terminal");
+      return;
+    }
+    setConversationInteraction(
+      activeConversation.id,
+      activeConversation.interaction === "terminal" ? "acp" : "terminal",
+    );
+  }, [activeConversation, createConversation, newConversationEngine, setConversationInteraction]);
+
+  /** The engine the terminal toggle acts on: the open conversation's, else the
+   *  one a new conversation would start on. `builtin` is in-process and has no
+   *  CLI, and an agent whose binary is missing cannot be launched, so in those
+   *  cases the toggle is disabled rather than failing after a click. */
+  const cliTargetEngine: AgentEngineId = activeConversation
+    ? (canonicalEngineId(activeConversation.engine) as AgentEngineId)
+    : newConversationEngine;
+  const canToggleCli = (engineStatuses ?? []).some(
+    (s) => s.id === cliTargetEngine && s.available && !s.disabled,
+  );
+  const cliTerminalOpen = activeConversation?.interaction === "terminal";
 
   const openMainView = useCallback((view: MainView, focusEngine: AgentEngineId | null = null) => {
     setSettingsFocusEngine(focusEngine);
@@ -488,6 +521,12 @@ function AppShell() {
         setMainView((prev) => (prev === "settings" ? "chat" : "settings"));
         return;
       }
+      if (shortcutMatches(shortcuts.toggleCliTerminal, e)) {
+        if (!canToggleCli) return;
+        e.preventDefault();
+        handleToggleCliTerminal();
+        return;
+      }
       if (shortcutMatches(shortcuts.toggleSearch, e)) {
         e.preventDefault();
         setSearchOpen((prev) => !prev);
@@ -524,7 +563,7 @@ function AppShell() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [createConversation, newConversationEngine, isGenerating, stopGeneration, shortcuts, searchOpen]);
+  }, [createConversation, newConversationEngine, isGenerating, stopGeneration, shortcuts, searchOpen, canToggleCli, handleToggleCliTerminal]);
 
   const handleThemeChange = useCallback((t: AppTheme) => setTheme(t), []);
   const handleUiScaleChange = useCallback((scale: UiScale) => setUiScale(scale), []);
@@ -888,6 +927,27 @@ ${entries}
                 </svg>
               </button>
               <button
+                onClick={handleToggleCliTerminal}
+                disabled={!canToggleCli}
+                className={`shrink-0 ml-2 p-1.5 rounded-lg bg-[var(--bg-primary)] transition-colors disabled:opacity-30 disabled:cursor-not-allowed ${
+                  cliTerminalOpen
+                    ? "text-[var(--accent)] hover:bg-[var(--bg-tertiary)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]"
+                }`}
+                title={
+                  canToggleCli
+                    ? `${t('header.toggleCliTerminal', { shortcut: formatShortcut(shortcuts.toggleCliTerminal, t) })} · ${engineLabel(cliTargetEngine, t)}`
+                    : t('header.toggleCliTerminalNone')
+                }
+                aria-label={t('header.toggleCliTerminal')}
+                aria-pressed={cliTerminalOpen}
+              >
+                <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+                  <rect x="2.5" y="3.5" width="15" height="13" rx="2" stroke="currentColor" strokeWidth="1.5" />
+                  <path d="M5.5 7.5l2.5 2.5-2.5 2.5M9.5 12.5h4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </button>
+              <button
                 onClick={() => setFileExplorerOpen((prev) => !prev)}
                 disabled={!activeWorkspace}
                 className={`shrink-0 ml-2 p-1.5 rounded-lg bg-[var(--bg-primary)] transition-colors ${
@@ -906,11 +966,59 @@ ${entries}
               </button>
             </header>
 
-            <Suspense fallback={<LoadingPanel />}>
-              <ChatView conversation={activeConversation} isGenerating={isGenerating} onOpenPreview={handleOpenPreview} onRespondPermission={respondPermission} onRetry={retryFailedMessage} />
-            </Suspense>
+            {activeConversation?.interaction === "terminal" ? (
+              composerWorkspacePath ? (
+                <Suspense fallback={<LoadingPanel />}>
+                  <CliTerminal
+                    conversationId={activeConversation.id}
+                    engineId={activeConversation.engine}
+                    cwd={composerWorkspacePath}
+                    // The CLI titles its own session; offer that title to the
+                    // conversation (a user rename still wins).
+                    onSessionTitle={(title) =>
+                      adoptAgentTitle(activeConversation.id, title)
+                    }
+                    selectedWorkspaceId={composerWorkspaceId}
+                    selectedWorkspaceName={composerWorkspaceName}
+                    // What the header already names: only a NON-default
+                    // workspace is shown there, so when it is the default the
+                    // pane is the only place the workspace can be seen/switched.
+                    headerWorkspaceId={
+                      activeWorkspace && activeWorkspace.path !== defaultWorkspacePath
+                        ? activeWorkspace.path
+                        : null
+                    }
+                    workspaces={recentWorkspaces}
+                    onPickWorkspace={chooseActiveConversationWorkspace}
+                    onSelectWorkspace={selectExistingWorkspace}
+                    // Same rule as the composer: once the conversation has
+                    // messages and a workspace of its own, the CLI is running
+                    // in that directory and a pick here would change nothing
+                    // but the sidebar.
+                    workspaceLocked={
+                      activeConversation.messages.length > 0 &&
+                      activeConversationWorkspaceId !== "__pixie_unbound__"
+                    }
+                    engineLocked={
+                      activeConversation.messages.length > 0
+                    }
+                    onEngineChange={handleEngineChange}
+                    engineStatuses={engineStatuses}
+                  />
+                </Suspense>
+              ) : (
+                <div className="flex-1 flex items-center justify-center text-xs text-[var(--text-secondary)]">
+                  {t("cliTerminal.needWorkspace")}
+                </div>
+              )
+            ) : (
+              <>
+            <div className="flex-1 min-h-0 flex flex-col">
+              <Suspense fallback={<LoadingPanel />}>
+                <ChatView conversation={activeConversation} isGenerating={isGenerating} onOpenPreview={handleOpenPreview} onRespondPermission={respondPermission} onRetry={retryFailedMessage} />
+              </Suspense>
+            </div>
 
-            {/* Queue tray: messages staged while the current turn streams. */}
             {activeId && (
               <QueueTray
                 items={messageQueues[activeId] ?? []}
@@ -1033,6 +1141,8 @@ ${entries}
               usage={lastAssistantUsage}
               onNewSession={() => void resetSession(activeId ?? undefined)}
             />
+              </>
+            )}
           </>
         )}
 

@@ -1703,7 +1703,7 @@ function RightPanelImpl({ workspacePath, previewTarget, applicationMode = false,
                         <Terminal
                           id={inst.id}
                           cwd={ws}
-                          onExit={(tid) => handleTerminalExit(ws, tid)}
+                          onExit={({ id: tid }) => handleTerminalExit(ws, tid)}
                         />
                       )}
                     </div>
