@@ -149,6 +149,14 @@ const ConversationRow = memo(function ConversationRow({
               🐾
             </span>
           )}
+          {conv.interaction === "terminal" && (
+            <span
+              className="shrink-0 text-[9px] uppercase px-1 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+              title={t('sidebar.terminalSession')}
+            >
+              {t('sidebar.terminalBadge')}
+            </span>
+          )}
         </div>
         <p className="text-[10px] mt-0.5 opacity-60 truncate flex items-center gap-1.5">
           {workspaceLabel ? (
@@ -683,7 +691,7 @@ export default function Sidebar({
             <button
               type="button"
               onClick={() => onNew({ engine: effectiveDefaultEngine })}
-              className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
               title={t('sidebar.newAgentDefaults', { engine: engineLabel(effectiveDefaultEngine, t) })}
             >
               {t('sidebar.newAgent')}

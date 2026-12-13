@@ -233,6 +233,13 @@ pub enum NormalizedEvent {
     SessionEstablished {
         session_id: String,
     },
+    /// The agent generated a title for its own session (ACP
+    /// `session_info_update` carrying `title` — Claude Code's AI-written
+    /// summary). Better than the page's first-words title, so the UI adopts
+    /// it for the conversation unless the user renamed it.
+    SessionTitle {
+        title: String,
+    },
     /// ACP ID-addressed compaction lifecycle (`compaction_update`): status
     /// transitions and the post-compaction summary the model retained.
     /// `status`: "in_progress" | "completed" | "failed" | "cancelled".

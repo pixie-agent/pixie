@@ -113,6 +113,8 @@
     "searchKb": "Search knowledge base ({{shortcut}})",
     "openKbObsidian": "Open knowledge base in Obsidian",
     "togglePreview": "Toggle preview panel",
+    "toggleCliTerminal": "Toggle CLI terminal ({{shortcut}})",
+    "toggleCliTerminalNone": "This agent has no interactive CLI",
     "addWorkspaceFirst": "Add a workspace first"
   },
   "sidebar": {
@@ -136,6 +138,8 @@
     "history": "History",
     "newAgent": "New Agent",
     "newAgentDefaults": "New agent (default: {{engine}})",
+    "terminalBadge": "CLI",
+    "terminalSession": "This conversation's native CLI. Same engine and workspace as the chat; resumes its saved session.",
     "generating": "Generating...",
     "deleteConversation": "Delete conversation",
     "removeWorkspace": "Remove workspace",
@@ -216,6 +220,7 @@
     "workspaceBrowse": "Choose another folder…",
     "appliesNextTurn": "applies next turn",
     "engineLocked": "Engine can't be changed once the conversation has started",
+    "workspaceLocked": "Workspace can't be changed once the conversation has started",
     "engineNotInstalled": "{{name}} is not installed",
     "engineNotConfigured": "{{name}} has no Anthropic API key configured yet",
     "engineConfigure": "Configure",
@@ -317,6 +322,7 @@
       "newLine": "New line",
       "toggleSidebar": "Toggle sidebar",
       "toggleSettings": "Settings",
+      "toggleCliTerminal": "Toggle CLI terminal",
       "toggleSearch": "Search knowledge base",
       "zoomIn": "Zoom in",
       "zoomOut": "Zoom out",
@@ -747,6 +753,15 @@
   },
   "terminal": {
     "spawnFailed": "Failed to spawn PTY: {{error}}"
+  },
+  "cliTerminal": {
+    "resolving": "Starting the CLI…",
+    "fresh": "New session",
+    "needWorkspace": "Pick a workspace to start the CLI.",
+    "failedHint": "Install the CLI and log in, then try again.",
+    "retry": "Try again",
+    "exited": "The CLI exited",
+    "restart": "Restart"
   },
   "engines": {
     "builtin": "Pixie",

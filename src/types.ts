@@ -120,6 +120,10 @@ export interface Conversation {
   /** When present, this conversation is a loop iteration and belongs to the
    *  loop task with this id. The sidebar uses this to group iterations under their parent. */
   loopTaskId?: string;
+  /** Where the title came from. `"user"`: renamed by hand — agent-generated
+   *  titles (`session_info_update`, the CLI's own ai-title) never overwrite
+   *  it. Absent: derived automatically and replaceable by a better title. */
+  titleSource?: "user";
   /** Display name of the parent loop task (for sidebar grouping header). */
   loopTaskName?: string;
   /** Product-level mode marker. Keeps specialized sessions stable even if users rename them. */
@@ -131,6 +135,11 @@ export interface Conversation {
   /** Set when the companion pet dispatched this conversation (task proposal
    * accepted in the pet's action card). Sidebar shows a paw badge. */
   origin?: "companion";
+  /** When `terminal`, this conversation also shows its agent's interactive CLI
+   *  in a pane under the chat. The page (messages, composer, workspace and
+   *  engine) stays. Absent means chat only, which is every conversation stored
+   *  before the field existed. `builtin` has no CLI, so the pane cannot open. */
+  interaction?: "acp" | "terminal";
   /** One-shot: the next send spawns a fresh CLI session instead of resuming
    *  (set by "new session"); cleared after the first successful turn. */
   freshSession?: boolean;
@@ -502,6 +511,40 @@ export interface ResponseDone {
 export interface ResponseSession {
   conversation_id: string;
   session_id: string;
+}
+
+/** The title the agent generated for its own session (`session_info_update`
+ *  carrying `title`, e.g. Claude Code's AI-written summary). Adopted for the
+ *  conversation unless the user renamed it (`titleSource: "user"`). */
+export interface ResponseSessionTitle {
+  conversation_id: string;
+  title: string;
+}
+
+/** A tool call in a replayed turn, in its finished state. */
+export interface ReplayedTool {
+  id: string;
+  name?: string | null;
+  input?: string | null;
+  result?: string | null;
+  is_error: boolean;
+}
+
+/** One past turn of the loaded ACP session, as the agent replayed it on
+ *  `session/load`. Turns typed in the native CLI terminal exist only there. */
+export interface ReplayedTurn {
+  user: string;
+  assistant: string;
+  thinking?: string | null;
+  tools: ReplayedTool[];
+}
+
+/** Emitted once before the first live turn of a (re)connected ACP session,
+ *  carrying the session's whole history. The page appends the turns after the
+ *  last one it already shows. */
+export interface ResponseHistoryReplay {
+  conversation_id: string;
+  turns: ReplayedTurn[];
 }
 
 export interface ResponseTool {

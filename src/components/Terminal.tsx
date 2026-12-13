@@ -6,19 +6,37 @@ import { FitAddon } from "@xterm/addon-fit";
 import "xterm/css/xterm.css";
 import i18n from "../i18n";
 
+/** A command to run instead of the login shell. `env` is layered over the
+ *  process environment by the backend (the agent's API keys and base URLs). */
+export interface TerminalCommand {
+  program: string;
+  args: string[];
+  env: [string, string][];
+}
+
+export interface TerminalExit {
+  id: string;
+  /** How long the process ran before exiting, in ms. */
+  ranMs: number;
+  /** Rough output size — a CLI that fails before drawing its UI emits little. */
+  bytes: number;
+}
+
 interface TerminalProps {
   id: string;
   cwd: string;
-  onExit?: (id: string) => void;
+  /** When set, the PTY runs this program directly instead of a login shell.
+   *  Changing it respawns the PTY (it is part of the effect's identity). */
+  command?: TerminalCommand;
+  onExit?: (exit: TerminalExit) => void;
 }
 
-export default function Terminal({ id, cwd, onExit }: TerminalProps) {
+export default function Terminal({ id, cwd, command, onExit }: TerminalProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<XTerm | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
-  // True once the backend reported the child process exited. Used by cleanup to
-  // avoid calling `pty_kill` on an already-dead session (the reader thread has
-  // ended and the map entry may already be gone, so a kill call would error).
+  // True once the backend reported the child process exited, so `onExit` fires
+  // at most once per spawn.
   const exitedRef = useRef(false);
   // Keep the latest onExit without adding it to the effect deps — an inline
   // parent callback would otherwise retrigger the effect (and respawn the PTY)
@@ -27,12 +45,23 @@ export default function Terminal({ id, cwd, onExit }: TerminalProps) {
   useEffect(() => {
     onExitRef.current = onExit;
   }, [onExit]);
+  // Counts effect runs, so each one gets its own backend session id. The
+  // same `id` can run twice in a row (React StrictMode's mount-unmount-mount
+  // in dev, a hot reload): the first run's cleanup sends `pty_kill(id)` while
+  // the second is still about to `pty_spawn(id)`, and the two IPC calls race.
+  // A kill that lands first finds nothing, and the spawn then starts a
+  // process nobody will ever end. Distinct ids make them independent.
+  const runRef = useRef(0);
 
   useEffect(() => {
     // Reset on each (re)spawn — a remount with a new id starts a fresh process.
     exitedRef.current = false;
     const container = containerRef.current;
     if (!container) return;
+    runRef.current += 1;
+    // The id the backend knows this PTY by. Events and IPC all use it; the
+    // caller still receives `id` in `onExit`, which is what it compares.
+    const ptyId = `${id}#${runRef.current}`;
 
     const term = new XTerm({
       cursorBlink: true,
@@ -105,66 +134,113 @@ export default function Terminal({ id, cwd, onExit }: TerminalProps) {
 
     fitRef.current = fitAddon;
 
-    // Fit on mount and resize
+    // Fit on mount and resize. xterm renders asynchronously (requestAnimationFrame),
+    // and its RenderService dereferences the renderer on every resize/char-size
+    // event — including ones queued just before a dispose. Fitting a 0-size
+    // container (hidden, mid-unmount) is what queues those, so skip it, and
+    // cancel any pending fit on cleanup rather than letting it run after dispose.
+    let disposed = false;
+    let fitFrame = 0;
     const fit = () => {
-      try { fitAddon.fit(); } catch { /* ignore */ }
+      if (disposed) return;
+      if (container.clientWidth === 0 || container.clientHeight === 0) return;
+      cancelAnimationFrame(fitFrame);
+      fitFrame = requestAnimationFrame(() => {
+        if (disposed) return;
+        try { fitAddon.fit(); } catch { /* ignore */ }
+      });
     };
-    fit();
 
     const resizeObserver = new ResizeObserver(() => {
       fit();
       // Notify Rust of resize
       const dims = fitAddon.proposeDimensions();
-      if (dims) {
-        invoke("pty_resize", { id, rows: dims.rows, cols: dims.cols }).catch(() => {});
+      if (dims && !disposed) {
+        invoke("pty_resize", { id: ptyId, rows: dims.rows, cols: dims.cols }).catch(() => {});
       }
     });
     resizeObserver.observe(container);
 
     termRef.current = term;
 
-    // Spawn PTY
-    invoke("pty_spawn", { id, cwd, rows: term.rows, cols: term.cols }).catch((e) => {
-      term.write(`\r\n${i18n.t("terminal.spawnFailed", { error: e })}\r\n`);
-    });
-
-    // Listen for PTY output
+    // Listen for PTY output.
     let unlisten: UnlistenFn | null = null;
-    listen<{ id: string; data: string }>("pty-output", (event) => {
-      if (event.payload.id === id) {
+    // Output size and start time let the caller tell a CLI that failed before
+    // drawing its UI (a bad resume id) from one the user used and left.
+    let outputBytes = 0;
+    let startedAt = 0;
+    const outputReady = listen<{ id: string; data: string }>("pty-output", (event) => {
+      if (event.payload.id === ptyId) {
+        outputBytes += event.payload.data.length;
         term.write(event.payload.data);
       }
     }).then((fn) => { unlisten = fn; });
 
-    // Listen for process exit so the parent can respawn / show an overlay.
+    // A respawn (cwd, engine, resume) kills this process on purpose. That
+    // exit must not surface as "the CLI exited". Only an exit while this
+    // effect is still the live one should. The flag is local to the effect:
+    // the next spawn's listener is a different closure, and it filters on its own id.
+    let ignoreExit = false;
     let unlistenExit: UnlistenFn | null = null;
-    listen<{ id: string }>("pty-exit", (event) => {
-      if (event.payload.id === id && !exitedRef.current) {
+    const exitReady = listen<{ id: string }>("pty-exit", (event) => {
+      if (event.payload.id === ptyId && !exitedRef.current && !ignoreExit) {
         exitedRef.current = true;
-        onExitRef.current?.(id);
+        onExitRef.current?.({
+          id,
+          ranMs: startedAt ? Date.now() - startedAt : 0,
+          bytes: outputBytes,
+        });
       }
     }).then((fn) => { unlistenExit = fn; });
 
     // Send user input to PTY
     term.onData((data) => {
-      invoke("pty_write", { id, data }).catch(() => {});
+      invoke("pty_write", { id: ptyId, data }).catch(() => {});
+    });
+
+    // Spawn only once (a) the terminal has its real size, so the CLI draws
+    // its first frame for the actual viewport instead of 80x24 and then
+    // resizing, and (b) both listeners are registered, so no early output or
+    // exit is missed.
+    // The promise is kept so cleanup can order `pty_kill` AFTER the spawn:
+    // both are async IPC, and a kill that reaches the backend first finds no
+    // session — the process then starts and nothing ever ends it.
+    const spawned: Promise<unknown> = Promise.all([outputReady, exitReady]).then(() => {
+      if (disposed) return;
+      try { fitAddon.fit(); } catch { /* ignore */ }
+      if (disposed) return;
+      startedAt = Date.now();
+      return invoke("pty_spawn", {
+        id: ptyId,
+        cwd,
+        rows: term.rows,
+        cols: term.cols,
+        command: command ?? null,
+      });
+    }).catch((e) => {
+      if (disposed) return;
+      term.write(`\r\n${i18n.t("terminal.spawnFailed", { error: e })}\r\n`);
     });
 
     return () => {
+      ignoreExit = true;
+      disposed = true;
+      cancelAnimationFrame(fitFrame);
       container.removeEventListener("mousedown", markPressDown, true);
       document.removeEventListener("mouseup", markPressUp, true);
       document.removeEventListener("mousemove", guardMove, true);
       resizeObserver.disconnect();
-      // Only kill if the process is still alive — if it exited on its own the
-      // backend reader thread has ended and the session may already be gone.
-      if (!exitedRef.current) {
-        invoke("pty_kill", { id }).catch(() => {});
-      }
+      // Always ask the backend to end this PTY — `kill_pty` is a no-op for an
+      // id it does not know (the process exited on its own), so there is
+      // nothing to guard. Await the spawn first: a spawn still in flight must
+      // land before the kill, or the backend would have nothing to kill and
+      // the CLI would outlive this terminal.
+      void spawned.then(() => invoke("pty_kill", { id: ptyId })).catch(() => {});
       if (unlisten) unlisten();
       if (unlistenExit) unlistenExit();
       term.dispose();
     };
-  }, [id, cwd]);
+  }, [id, cwd, command]);
 
   return (
     <div
