@@ -10,6 +10,7 @@ import { isPreviewableFile } from "../preview";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import type { TFunction } from "i18next";
 import { useTranslation } from "../hooks/useTranslation";
+import RichCard from "./RichCard";
 
 interface MessageBubbleProps {
   message: Message;
@@ -1092,8 +1093,19 @@ function MessageBubbleImpl({ message, onOpenPreview, onRespondPermission, onRetr
         children,
         ...props
       }: ComponentPropsWithoutRef<"code"> & { className?: string }) {
-        const match = /language-(\w+)/.exec(className || "");
+        // [\w-] so hyphenated fence labels like `pixie-html` match in full
+        // (\w alone would capture just "pixie").
+        const match = /language-([\w-]+)/.exec(className || "");
         const codeString = String(children).replace(/\n$/, "");
+
+        // `pixie-html` blocks (requested from the agent by the rendering
+        // contract, see RENDERING_CONTRACT in lib.rs) render as sandboxed
+        // cards, not as highlighted code. Streaming messages render as plain
+        // text (see isStreamingAssistant above), so a card only ever mounts
+        // for a complete block.
+        if (match && match[1] === "pixie-html") {
+          return <RichCard html={codeString} />;
+        }
 
         if (match) {
           return (

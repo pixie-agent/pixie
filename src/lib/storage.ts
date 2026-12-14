@@ -33,6 +33,11 @@ export interface AppConfig {
   theme: AppTheme;
   uiScale: UiScale;
   systemPrompt: string;
+  /** Rich-rendering contract: when on, Pixie appends a fixed output contract
+   *  to every interactive prompt so agents emit `pixie-html` blocks for
+   *  data-heavy answers; MessageBubble renders those as sandboxed cards
+   *  (RichCard). Default true — mirrors AppConfig::rich_render in lib.rs. */
+  richRender: boolean;
   defaultEngine: AgentEngineId;
   engineModelConfigs: EngineModelConfigs;
   workspaces: WorkspaceState[];
@@ -60,6 +65,7 @@ const EMPTY_CONFIG: AppConfig = {
   theme: "cyber-teal",
   uiScale: 1,
   systemPrompt: "",
+  richRender: true,
   defaultEngine: "builtin",
   engineModelConfigs: {},
   workspaces: [],
@@ -234,6 +240,7 @@ interface ConfigWire {
   theme?: string | null;
   ui_scale?: number | null;
   system_prompt?: string | null;
+  rich_render?: boolean | null;
   default_engine?: string | null;
   engine_model_configs?: unknown;
   workspaces?: unknown;
@@ -373,6 +380,8 @@ function wireToConfig(w: ConfigWire | null): AppConfig {
     theme: isValidTheme(w.theme) ? w.theme : EMPTY_CONFIG.theme,
     uiScale: isValidUiScale(w.ui_scale) ? w.ui_scale : EMPTY_CONFIG.uiScale,
     systemPrompt: typeof w.system_prompt === "string" ? w.system_prompt : "",
+    // Absent field (config.json from an older build) means the default: on.
+    richRender: w.rich_render !== false,
     defaultEngine: persistedEngineId(w.default_engine),
     engineModelConfigs: coerceEngineModelConfigs(w.engine_model_configs),
     workspaces: coerceWorkspaces(w.workspaces),
@@ -390,6 +399,7 @@ function configToWire(c: AppConfig): ConfigWire {
     theme: c.theme,
     ui_scale: c.uiScale,
     system_prompt: c.systemPrompt,
+    rich_render: c.richRender,
     default_engine: c.defaultEngine,
     // Nested by engine id — the shape both readers expect (`r.builtin` here,
     // `engine_model_configs.builtin` / `.<legacy id>` in the backend's
@@ -506,6 +516,7 @@ function migrateFromLocalStorage(): { config: AppConfig; history: HistoryEntry[]
     theme: isValidTheme(localStorage.getItem("pixie-theme")) ? localStorage.getItem("pixie-theme") as AppTheme : EMPTY_CONFIG.theme,
     uiScale: EMPTY_CONFIG.uiScale,
     systemPrompt: localStorage.getItem("pixie-system-prompt") ?? "",
+    richRender: true,
     defaultEngine: persistedEngineId(storedEngine),
     engineModelConfigs,
     workspaces,

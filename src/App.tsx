@@ -151,6 +151,7 @@ function AppShell() {
   const [theme, setTheme] = useState<AppTheme>(() => getConfig().theme);
   const [uiScale, setUiScale] = useState<UiScale>(() => getConfig().uiScale);
   const [systemPrompt, setSystemPrompt] = useState(() => getConfig().systemPrompt);
+  const [richRender, setRichRender] = useState(() => getConfig().richRender);
   const [shortcuts, setShortcuts] = useState<ShortcutsConfig>(
     () => getConfig().keyboardShortcuts,
   );
@@ -449,6 +450,10 @@ function AppShell() {
   useEffect(() => {
     updateConfig({ systemPrompt });
   }, [systemPrompt]);
+
+  useEffect(() => {
+    updateConfig({ richRender });
+  }, [richRender]);
 
   useEffect(() => {
     updateConfig({ keyboardShortcuts: shortcuts });
@@ -1248,6 +1253,8 @@ ${entries}
             onClose={() => setMainView("chat")}
             systemPrompt={systemPrompt}
             onSystemPromptChange={handleSystemPromptChange}
+            richRender={richRender}
+            onRichRenderChange={setRichRender}
             engineModelConfigs={engineModelConfigs}
             onEngineModelConfigChange={handleEngineModelConfigChange}
             defaultWorkspacePath={defaultWorkspacePath}
