@@ -301,6 +301,8 @@
     "deleteConfirm": "确认删除",
     "systemPrompt": "系统提示词",
     "systemPromptPlaceholder": "输入代理的系统提示词...",
+    "richRender": "富渲染",
+    "richRenderHint": "让 Agent 把数据类回答渲染成可视化卡片（每次提问自动附加一段固定的输出契约）。",
     "about": "关于",
     "aboutDescription": "一个通用的桌面 AI 代理工作区。支持 Claude、Cursor 和 CodeBuddy 引擎。",
     "builtWith": "基于 Tauri v2 + React + TypeScript 构建",
@@ -612,6 +614,7 @@
   "messageBubble": {
     "copy": "复制",
     "copied": "已复制",
+    "openInBrowser": "在浏览器打开",
     "openPreview": "在预览中打开",
     "kbContext": "知识库上下文",
     "starting": "启动中…",

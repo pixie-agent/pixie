@@ -40,6 +40,13 @@ pub struct AppConfig {
     pub ui_scale: Option<f64>,
     #[serde(default)]
     pub system_prompt: Option<String>,
+    /// Rich-rendering contract: when on, every interactive prompt gets a fixed
+    /// output-contract appendix asking the agent to emit a `pixie-html` fenced
+    /// block for data-heavy answers; MessageBubble renders those blocks as
+    /// sandboxed cards. Defaults to on — config.json written by older builds
+    /// simply lacks the field and deserializes to the default.
+    #[serde(default = "default_true")]
+    pub rich_render: bool,
     #[serde(default)]
     pub default_engine: Option<String>,
     #[serde(default)]
@@ -71,6 +78,11 @@ pub struct AppConfig {
     /// serialization when absent so a stale `null` never round-trips.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_agents: Option<serde_json::Value>,
+}
+
+/// Serde default for `AppConfig::rich_render` — the feature ships enabled.
+fn default_true() -> bool {
+    true
 }
 
 /// One-time migration: every agent CLI launches through the ACP registry, so
@@ -1332,6 +1344,27 @@ fn emit_agent_events_for(
 // Tauri commands
 // ---------------------------------------------------------------------------
 
+/// The output contract appended to interactive prompts when `rich_render` is
+/// on. Written in English deliberately: instruction-following for the agent
+/// CLIs is steadier in English, and the contract is consumed by the agent —
+/// never shown to the user. MessageBubble renders the resulting `pixie-html`
+/// blocks as sandboxed cards; see `RichCard.tsx` for the render side.
+const RENDERING_CONTRACT: &str = "[Output rendering contract]\n\
+After your normal answer: when the reply contains data, comparisons, trends, rankings or step-by-step results, additionally emit ONE fenced code block labeled `pixie-html` containing a self-contained HTML fragment that renders that data as a compact visual card. Rules: inline CSS/JS only, no external resources, view-only interactivity (no side effects), do not repeat the full answer text inside the block. When there is nothing data-like to render, do not emit the block.";
+
+/// Whether the rendering contract should be appended this turn. Read fresh
+/// from `config.json` per turn: the file is small, and the frontend may flip
+/// the setting between turns via `save_app_config`. Any read/parse failure
+/// falls back to the feature default (enabled).
+fn rich_render_enabled(app: &AppHandle) -> bool {
+    match read_local_data_file_if_exists(app, APP_CONFIG_FILE, "config") {
+        Ok(Some(content)) => serde_json::from_str::<AppConfig>(&content)
+            .map(|c| c.rich_render)
+            .unwrap_or(true),
+        _ => true,
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // Tauri command: params + app/state boilerplate
 async fn send_message(
@@ -1405,13 +1438,23 @@ async fn send_message(
     // Absolute paths of image attachments, sent as native image content blocks.
     let images_owned = images.unwrap_or_default();
 
+    // Rendering contract: appended here — AFTER the persisted history was
+    // written by the frontend and after the length log above — so the stored
+    // user message stays exactly what the user typed and only the prompt the
+    // agent sees carries the contract. Both engine paths below clone `prompt`.
+    let prompt = if rich_render_enabled(&app) && !message.trim().is_empty() {
+        format!("{}\n\n{}", message, RENDERING_CONTRACT)
+    } else {
+        message
+    };
+
     // --- Builtin engine path (in-process agent loop) ---
     if engine_id == "builtin" {
         let builtin_sessions = state.builtin_sessions.clone();
         let builtin_cancels = state.builtin_cancels.clone();
         let app_handle = app.clone();
         let conv_id = conversation_id.clone();
-        let message_owned = message.clone();
+        let message_owned = prompt.clone();
         let images_for_builtin = images_owned.clone();
         let workspace_owned = workspace.clone();
         let model_owned = model.clone();
@@ -1539,7 +1582,7 @@ async fn send_message(
         let app_handle = app.clone();
         let conv_id = conversation_id.clone();
         let engine_id_owned = engine_id.to_string();
-        let message_owned = message.clone();
+        let message_owned = prompt.clone();
         let workspace_owned = workspace.clone();
         // The conversation's persisted model choice becomes the session's
         // initial config option (UNSTABLE initial-session configOptions) —
@@ -1974,6 +2017,72 @@ fn open_file_external(path: &std::path::Path) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Failed to open file '{}': {e}", path.display()))?;
     Ok(())
+}
+
+/// Wrap a card HTML fragment in a standalone document for opening in a
+/// browser: no width/height constraints of our own — the fragment fills the
+/// window, and any centering or max-width comes from the fragment itself.
+/// Background follows the system color scheme. Used only when the card is a
+/// fragment — a card that is already a full document (`<!doctype` / `<html`)
+/// is written as-is.
+const CARD_BROWSER_WRAP_HEAD: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Pixie card</title><style>
+html, body { margin: 0; padding: 0; }
+body { background: #f6f6f8; }
+@media (prefers-color-scheme: dark) { body { background: #1c1c26; } }
+/* same normalization as the in-app card frame: models emit fixed-width
+   roots, force top-level elements to fill the window */
+body > * { width: 100% !important; max-width: none !important; margin: 0 !important; }
+</style></head><body>"#;
+const CARD_BROWSER_WRAP_TAIL: &str = "</body></html>";
+
+/// Write model-emitted card HTML to a fresh temp file and open it in the
+/// system default browser. Only ever invoked from host chrome (the RichCard
+/// header button) — the sandboxed card frame cannot reach Tauri commands, so
+/// the user's click is the consent step that takes the content out of the
+/// sandbox. Stale card files (>24 h old) are opportunistically removed.
+#[tauri::command]
+fn open_html_in_browser(html: String) -> Result<(), String> {
+    const MAX_CARD_HTML_BYTES: usize = 10 * 1024 * 1024;
+    if html.len() > MAX_CARD_HTML_BYTES {
+        return Err(format!(
+            "Card html too large to open externally: {} bytes",
+            html.len()
+        ));
+    }
+    let trimmed = html.trim_start();
+    let lower = trimmed.get(..16).unwrap_or("").to_ascii_lowercase();
+    let is_full_document = lower.starts_with("<!doctype") || lower.starts_with("<html");
+    let content = if is_full_document {
+        html
+    } else {
+        format!(
+            "{}{}{}",
+            CARD_BROWSER_WRAP_HEAD, html, CARD_BROWSER_WRAP_TAIL
+        )
+    };
+    let now = std::time::SystemTime::now();
+    if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !(name.starts_with("pixie-card-") && name.ends_with(".html")) {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .map(|d| d.as_secs() > 24 * 3600)
+                .unwrap_or(false);
+            if stale {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    let path = std::env::temp_dir().join(format!("pixie-card-{}.html", uuid::Uuid::new_v4()));
+    fs::write(&path, content).map_err(|e| format!("Failed to write card html: {e}"))?;
+    open_file_external(&path)
 }
 
 fn create_dir_all_no_symlink(path: &Path, label: &str) -> Result<(), String> {
@@ -10128,6 +10237,7 @@ pub fn run() {
             list_directory,
             read_file_content,
             open_external,
+            open_html_in_browser,
             reveal_in_file_manager,
             list_skills,
             plugin_marketplace_list,

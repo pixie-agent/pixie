@@ -301,6 +301,8 @@
     "deleteConfirm": "Confirm",
     "systemPrompt": "System Prompt",
     "systemPromptPlaceholder": "Enter a system prompt for the agent...",
+    "richRender": "Rich rendering",
+    "richRenderHint": "Let agents render data-heavy answers as visual cards (a fixed output contract is appended to each prompt).",
     "about": "About",
     "aboutDescription": "A general-purpose desktop AI agent workspace. Supports Claude, Cursor, and CodeBuddy engines.",
     "builtWith": "Built with Tauri v2 + React + TypeScript",
@@ -612,6 +614,7 @@
   "messageBubble": {
     "copy": "Copy",
     "copied": "Copied",
+    "openInBrowser": "Open in browser",
     "openPreview": "Open in preview",
     "kbContext": "Knowledge Base Context",
     "starting": "starting…",

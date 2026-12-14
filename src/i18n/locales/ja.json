@@ -301,6 +301,8 @@
     "deleteConfirm": "削除確認",
     "systemPrompt": "システムプロンプト",
     "systemPromptPlaceholder": "エージェントのシステムプロンプトを入力...",
+    "richRender": "リッチレンダリング",
+    "richRenderHint": "データを含む回答をカードとして描画するようエージェントに指示します（各プロンプトに出力契約を自動付加）。",
     "about": "について",
     "aboutDescription": "汎用デスクトップ AI エージェントワークスペース。Claude、Cursor、CodeBuddy エンジンをサポート。",
     "builtWith": "Tauri v2 + React + TypeScript で構築",
@@ -612,6 +614,7 @@
   "messageBubble": {
     "copy": "コピー",
     "copied": "コピーしました",
+    "openInBrowser": "ブラウザで開く",
     "openPreview": "プレビューで開く",
     "kbContext": "ナレッジベースコンテキスト",
     "starting": "起動中…",

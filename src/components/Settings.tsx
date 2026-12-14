@@ -211,6 +211,9 @@ interface SettingsProps {
   onClose: () => void;
   systemPrompt: string;
   onSystemPromptChange: (prompt: string) => void;
+  /** Rich-rendering contract (see AppConfig::rich_render in lib.rs). */
+  richRender: boolean;
+  onRichRenderChange: (value: boolean) => void;
   engineModelConfigs: EngineModelConfigs;
   onEngineModelConfigChange: (
     engine: AgentEngineId,
@@ -248,6 +251,8 @@ export default function Settings({
   onClose,
   systemPrompt,
   onSystemPromptChange,
+  richRender,
+  onRichRenderChange,
   engineModelConfigs,
   onEngineModelConfigChange,
   defaultWorkspacePath,
@@ -854,6 +859,25 @@ export default function Settings({
               rows={4}
               className="w-full bg-[var(--bg-primary)] border border-[var(--border-color)] rounded-xl px-4 py-3 text-sm text-[var(--text-primary)] placeholder-[var(--text-secondary)] resize-none outline-none focus:border-[var(--accent)] transition-colors"
             />
+            <label
+              className="mt-3 flex items-start gap-2 cursor-pointer select-none"
+              title={t('settings.richRenderHint')}
+            >
+              <input
+                type="checkbox"
+                checked={richRender}
+                onChange={(e) => onRichRenderChange(e.target.checked)}
+                className="accent-[var(--accent)] mt-0.5"
+              />
+              <span>
+                <span className="text-sm text-[var(--text-primary)] block">
+                  {t('settings.richRender')}
+                </span>
+                <span className="block text-[11px] text-[var(--text-secondary)]">
+                  {t('settings.richRenderHint')}
+                </span>
+              </span>
+            </label>
           </section>
 
           {/* About */}
