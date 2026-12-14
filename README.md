@@ -65,7 +65,7 @@ Pixie searches `PATH` plus common locations (`/usr/local/bin`, Homebrew, `~/.loc
 ## Installation
 
 ```bash
-git clone https://github.com/white1or1black/pixie.git
+git clone https://github.com/pixie-agent/pixie.git
 cd pixie
 
 pnpm install      # frontend dependencies
