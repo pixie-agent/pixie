@@ -501,6 +501,27 @@ pub struct ResponseSession {
     pub session_id: String,
 }
 
+/// The title the agent generated for its own session (`session_info_update`
+/// carrying `title`, e.g. Claude Code's AI-written summary). The page adopts
+/// it for the conversation unless the user renamed it by hand.
+#[derive(Debug, Clone, Serialize)]
+pub struct ResponseSessionTitle {
+    pub conversation_id: String,
+    pub title: String,
+}
+
+/// A loaded session's whole history, replayed by the agent on `session/load`
+/// and emitted once before the first live turn starts. The page already has
+/// the turns it sent itself; what it is missing are the turns typed into this
+/// session's native CLI terminal, which exist only in the agent's transcript.
+/// The page finds where its own history ends inside `turns` and appends the
+/// rest. Emitted only when there is something to replay.
+#[derive(Debug, Clone, Serialize)]
+pub struct ResponseHistoryReplay {
+    pub conversation_id: String,
+    pub turns: Vec<engine::acp::ReplayedTurn>,
+}
+
 /// Live tool-use activity (a tool starting or its result arriving) for real-time progress.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseTool {
@@ -1101,6 +1122,16 @@ fn emit_agent_events_for(
             );
         }
 
+        if let NormalizedEvent::SessionTitle { title } = evt {
+            let _ = app.emit(
+                "agent-session-title",
+                ResponseSessionTitle {
+                    conversation_id: conversation_id.to_string(),
+                    title: title.clone(),
+                },
+            );
+        }
+
         if let Some(thinking) = evt.streaming_thinking() {
             let _ = app.emit(
                 "agent-thinking-text",
@@ -1622,6 +1653,10 @@ async fn send_message(
             };
 
             let prompt_id;
+            // History the agent replayed while (re)connecting — see the spawn
+            // branch below. Empty on a reused live session (it already streamed
+            // everything) and on a fresh session/new.
+            let mut replayed: Vec<engine::acp::ReplayedTurn> = Vec::new();
             if needs_spawn {
                 let config = match engine::acp::agent_by_engine_id(&engine_id_owned) {
                     Some(c) => c,
@@ -1673,22 +1708,29 @@ async fn send_message(
                                 )
                                 .await;
                         }
-                        if let Err(ref e) = setup_result {
-                            let diagnosis = session.stderr_tail();
-                            log::error!(
-                                "[send_message] ACP session setup failed: {} ({})",
-                                e,
-                                diagnosis
-                            );
-                            emit_acp_start_error(
-                                &app_handle,
-                                &conv_id,
-                                &config,
-                                format!("Failed to establish ACP session: {e}. {diagnosis}"),
-                            )
-                            .await;
-                            return;
-                        }
+                        // History the agent replayed on `session/load` (empty on
+                        // `session/new`). The fallback above already replaced it
+                        // with the fresh session's — nothing — so this is never
+                        // an abandoned load's turns.
+                        replayed = match setup_result {
+                            Ok(replayed) => replayed,
+                            Err(e) => {
+                                let diagnosis = session.stderr_tail();
+                                log::error!(
+                                    "[send_message] ACP session setup failed: {} ({})",
+                                    e,
+                                    diagnosis
+                                );
+                                emit_acp_start_error(
+                                    &app_handle,
+                                    &conv_id,
+                                    &config,
+                                    format!("Failed to establish ACP session: {e}. {diagnosis}"),
+                                )
+                                .await;
+                                return;
+                            }
+                        };
                         if let Err(e) = session.send_message(&message_owned, &images_owned).await {
                             log::error!("[send_message] ACP prompt send failed: {}", e);
                             let _ = app_handle.emit(
@@ -1750,6 +1792,23 @@ async fn send_message(
             let turn_ctx = sessions.get(&conv_id).map(|s| s.turn_ctx()).unwrap();
             let activity = sessions.get(&conv_id).map(|s| s.activity()).unwrap();
             drop(sessions);
+
+            // Hand the page the turns that happened in the native CLI terminal
+            // since it last spoke to this session — before the live stream
+            // begins, so they land above the turn that is about to stream.
+            if !replayed.is_empty() {
+                log::info!(
+                    "[send_message] {conv_id}: session replayed {} turn(s)",
+                    replayed.len()
+                );
+                let _ = app_handle.emit(
+                    "agent-history-replay",
+                    ResponseHistoryReplay {
+                        conversation_id: conv_id.clone(),
+                        turns: replayed,
+                    },
+                );
+            }
 
             // Stream client-managed terminal output (live Bash) into the tool
             // cards while the turn runs.
@@ -2334,12 +2393,17 @@ fn reveal_in_file_manager(path: String, workspace_path: Option<String>) -> Resul
     Ok(())
 }
 
+/// Spawn a PTY. Without `command` it runs the user's login shell (the side
+/// panel terminal). With one, it runs that program directly — a conversation
+/// opening an agent's native CLI. `command.env` is layered over the process
+/// environment, which is how the agent's API keys reach its CLI.
 #[tauri::command]
 async fn pty_spawn(
     id: String,
     cwd: Option<String>,
     rows: Option<u16>,
     cols: Option<u16>,
+    command: Option<PtySpawnCommand>,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
@@ -2351,14 +2415,33 @@ async fn pty_spawn(
         ),
         None => None,
     };
-    pty::spawn_pty(
+    let pty_command = match command {
+        Some(c) => pty::PtyCommand::program(c.program, c.args, c.env),
+        None => pty::PtyCommand::shell(),
+    };
+    let result = pty::spawn_pty(
         &state.pty_map,
         &id,
         cwd.as_deref(),
         rows.unwrap_or(24),
         cols.unwrap_or(80),
+        pty_command,
         app,
-    )
+    );
+    if let Err(e) = &result {
+        log::warn!("[pty] spawn {id} failed: {e}");
+    }
+    result
+}
+
+/// A program the frontend asks a PTY to run directly (a native agent CLI).
+#[derive(Debug, Clone, Deserialize)]
+struct PtySpawnCommand {
+    program: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: Vec<(String, String)>,
 }
 
 #[tauri::command]
@@ -2384,6 +2467,88 @@ async fn pty_resize(
 async fn pty_kill(id: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
     pty::kill_pty(&state.pty_map, &id);
     Ok(())
+}
+
+/// How to launch an agent's native CLI inside a terminal, resolved the same
+/// way a turn is: the binary is found on the login-shell PATH (so a
+/// GUI-launched app sees CLIs installed in the user's shell profile) and the
+/// process gets the agent's own environment (API keys, base URLs).
+#[derive(Debug, Clone, Serialize)]
+struct CliLaunch {
+    program: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    /// The agent's display name, so the terminal can title itself.
+    label: String,
+}
+
+/// Resolve the interactive CLI for an ACP agent (`acp/claude` → `claude`).
+/// The CLI always starts a NEW session: `new_session_id`, when the CLI
+/// accepts a caller-chosen id, is what later lets [`cli_session_title`] fetch
+/// the CLI's own generated title for it — nothing else depends on the id.
+/// Errors when the agent has no interactive CLI of its own, or when its
+/// binary is not installed — the message is what the terminal prints.
+#[tauri::command]
+async fn resolve_cli_launch(
+    engine_id: String,
+    new_session_id: Option<String>,
+) -> Result<CliLaunch, String> {
+    let key = engine::acp::acp_key_of(&engine_id).ok_or_else(|| "not an ACP agent".to_string())?;
+    let config = engine::acp::agent_by_key(key);
+    let label = config
+        .as_ref()
+        .map(|c| c.display_name().to_string())
+        .unwrap_or_else(|| key.to_string());
+    let (program, args) = engine::acp::interactive_cli_command(key)
+        .ok_or_else(|| format!("{label} has no interactive CLI"))?;
+    let names =
+        engine::acp::native_cli_binary_names(engine::acp::native_cli_key(key).unwrap_or(program));
+    // `interactive_cli_command` names one binary; the resolver also accepts
+    // the agent's aliases (codebuddy/cbc, cursor-agent/agent).
+    let binary = engine::shared::find_binary_with_shell(names, &label)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let mut env_map = engine::shared::collect_env(
+        key,
+        engine::acp::env_prefixes_for(key),
+        engine::shared::ENV_EXACT,
+    )
+    .await;
+    if let Some(config) = &config {
+        for (k, v) in &config.env {
+            if !v.is_empty() {
+                env_map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let mut env: Vec<(String, String)> = env_map.into_iter().collect();
+    env.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut args: Vec<String> = args.into_iter().map(str::to_string).collect();
+    args.extend(engine::acp::interactive_new_session_args(
+        key,
+        new_session_id.as_deref().unwrap_or(""),
+    ));
+    Ok(CliLaunch {
+        program: binary.to_string_lossy().to_string(),
+        args,
+        env,
+        label,
+    })
+}
+
+/// The title the CLI itself generated for its session, if any. Claude Code
+/// writes an `ai-title` entry into the transcript a few seconds after the
+/// first prompt; the native CLI terminal runs the CLI as a plain PTY with no
+/// ACP connection, so reading the transcript afterwards is the only way to
+/// learn it. Agents that do not generate titles return `None` — the page
+/// keeps its own.
+#[tauri::command]
+async fn cli_session_title(
+    engine_id: String,
+    session_id: String,
+) -> Result<Option<String>, String> {
+    let key = engine::acp::acp_key_of(&engine_id).ok_or_else(|| "not an ACP agent".to_string())?;
+    Ok(engine::acp::cli_session_title(key, &session_id))
 }
 
 #[tauri::command]
@@ -10265,6 +10430,8 @@ pub fn run() {
             pty_write,
             pty_resize,
             pty_kill,
+            resolve_cli_launch,
+            cli_session_title,
             stop_generation,
             respond_permission,
             reset_session,

@@ -24,6 +24,7 @@ export type ShortcutAction =
   | "toggleSidebar"
   | "toggleSearch"
   | "toggleSettings"
+  | "toggleCliTerminal"
   | "findInPage"
   | "stopGeneration"
   | "zoomIn"
@@ -37,6 +38,7 @@ export const SHORTCUT_ACTIONS: ShortcutAction[] = [
   "toggleSearch",
   "findInPage",
   "toggleSettings",
+  "toggleCliTerminal",
   "stopGeneration",
   "zoomIn",
   "zoomOut",
@@ -56,6 +58,7 @@ function platformDefaultShortcuts(): ShortcutsConfig {
     toggleSearch: `${mod}+K`,
     findInPage: `${mod}+F`,
     toggleSettings: `${mod}+,`,
+    toggleCliTerminal: `${mod}+J`,
     stopGeneration: "Escape",
     zoomIn: `${mod}+=`,
     zoomOut: `${mod}+-`,

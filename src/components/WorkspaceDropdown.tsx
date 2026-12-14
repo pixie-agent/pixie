@@ -11,6 +11,9 @@ interface WorkspaceDropdownProps {
   /** Open the native folder picker for a workspace not in the list. */
   onBrowse: () => void;
   onClose: () => void;
+  /** Which way the list unfolds from its trigger. `up` (default) suits a
+   *  trigger on the bottom composer; `down` suits one in a top bar. */
+  placement?: "up" | "down";
 }
 
 /**
@@ -18,7 +21,7 @@ interface WorkspaceDropdownProps {
  * active first) with keyboard navigation, plus a trailing "choose another
  * folder…" row that falls back to the OS native dialog.
  */
-export default function WorkspaceDropdown({ workspaces, selectedId, onSelect, onBrowse, onClose }: WorkspaceDropdownProps) {
+export default function WorkspaceDropdown({ workspaces, selectedId, onSelect, onBrowse, onClose, placement = "up" }: WorkspaceDropdownProps) {
   const { t } = useTranslation();
   // Flat index over rows: one per workspace, then the trailing browse row.
   const [activeIndex, setActiveIndex] = useState(0);
@@ -63,7 +66,9 @@ export default function WorkspaceDropdown({ workspaces, selectedId, onSelect, on
       ref={listRef}
       tabIndex={-1}
       onKeyDown={handleKeyDown}
-      className="absolute bottom-full left-0 mb-1 w-72 bg-[var(--bg-primary)] border border-[var(--border-color)] rounded-xl shadow-lg max-h-80 overflow-y-auto flex flex-col z-20 py-1"
+      className={`absolute left-0 w-72 bg-[var(--bg-primary)] border border-[var(--border-color)] rounded-xl shadow-lg max-h-80 overflow-y-auto flex flex-col z-20 py-1 ${
+        placement === "down" ? "top-full mt-1" : "bottom-full mb-1"
+      }`}
     >
       <div className="px-3 pt-1 pb-2 text-[10px] uppercase tracking-wide text-[var(--text-secondary)] opacity-70">
         {t('inputBar.workspaceRecent')}

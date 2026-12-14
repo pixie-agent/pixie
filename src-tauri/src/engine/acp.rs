@@ -398,6 +398,207 @@ impl TurnState {
     }
 }
 
+/// One past turn of an ACP session, as replayed by the agent on
+/// `session/load`. Agents that advertise `loadSession` restore a session by
+/// streaming its whole history as `session/update` notifications BEFORE the
+/// `session/load` response — the same shape as a live turn, just already
+/// finished. The Claude adapter does exactly that (one `user_message_chunk`
+/// per turn, then that turn's thought / text / tool-call updates).
+///
+/// This is the bridge that makes a session shared with the native CLI
+/// terminal bidirectional: turns typed in the terminal exist only in the
+/// agent's transcript, and this is how they reach the page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ReplayedTurn {
+    /// The user's prompt for this turn.
+    pub user: String,
+    /// The agent's reply (all `agent_message_chunk` text concatenated).
+    pub assistant: String,
+    /// The agent's reasoning, when the agent replays it.
+    pub thinking: Option<String>,
+    /// Tool calls made during the turn, in order. Only the final state per
+    /// tool call id is kept (title / raw input / result), so a replayed turn
+    /// renders like a completed live one.
+    pub tools: Vec<ReplayedTool>,
+}
+
+/// A tool call seen in a replayed turn, in its finished state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ReplayedTool {
+    pub id: String,
+    pub name: Option<String>,
+    pub input: Option<String>,
+    pub result: Option<String>,
+    pub is_error: bool,
+}
+
+/// Fold one `session/update` notification into the history being replayed.
+///
+/// Returns `true` when the envelope was consumed (it was a `session/update`,
+/// mapped or deliberately ignored), `false` when it is something else — a
+/// response or an agent->client request the caller must handle itself.
+fn collect_replayed_update(envelope: &IncomingEnvelope, history: &mut Vec<ReplayedTurn>) -> bool {
+    let Some(params) = envelope.params.as_ref() else {
+        return false;
+    };
+    if envelope.method.as_deref() != Some("session/update") {
+        return false;
+    }
+    let Some(update) = params.get("update") else {
+        return true;
+    };
+    let kind = update.get("sessionUpdate").and_then(Value::as_str);
+    match kind {
+        Some("user_message_chunk") => {
+            let text = content_block_text(update.get("content")).unwrap_or_default();
+            if text.is_empty() {
+                return true;
+            }
+            // A user message that arrives after the agent has already replied
+            // (or acted) opens a new turn; consecutive user chunks with no
+            // agent activity between them are one message split in pieces.
+            let opens_turn = history
+                .last()
+                .map(|last| {
+                    !last.assistant.is_empty() || !last.tools.is_empty() || last.thinking.is_some()
+                })
+                .unwrap_or(true);
+            if opens_turn {
+                history.push(ReplayedTurn {
+                    user: text,
+                    ..Default::default()
+                });
+            } else {
+                history.last_mut().expect("checked").user.push_str(&text);
+            }
+            true
+        }
+        Some("agent_message_chunk") => {
+            let text = content_block_text(update.get("content")).unwrap_or_default();
+            if !text.is_empty() {
+                if let Some(last) = history.last_mut() {
+                    last.assistant.push_str(&text);
+                }
+            }
+            true
+        }
+        Some("agent_thought_chunk") => {
+            let text = content_block_text(update.get("content")).unwrap_or_default();
+            if !text.is_empty() {
+                if let Some(last) = history.last_mut() {
+                    last.thinking
+                        .get_or_insert_with(String::new)
+                        .push_str(&text);
+                }
+            }
+            true
+        }
+        Some("tool_call") => {
+            let Some(id) = update.get("toolCallId").and_then(Value::as_str) else {
+                return true;
+            };
+            // ACP agents may omit `name` and only send a human-readable
+            // `title` (or a `kind`). Prefer the programmatic name, fall back
+            // to title/kind so the UI never renders a bare "tool".
+            let name = update
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    update
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    update
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            let input = update
+                .get("rawInput")
+                .cloned()
+                .filter(|v| !v.is_null())
+                .map(|v| v.to_string());
+            if let Some(last) = history.last_mut() {
+                last.tools.push(ReplayedTool {
+                    id: id.to_string(),
+                    name,
+                    input,
+                    result: None,
+                    is_error: false,
+                });
+            }
+            true
+        }
+        Some("tool_call_update") => {
+            let Some(id) = update.get("toolCallId").and_then(Value::as_str) else {
+                return true;
+            };
+            let status = update.get("status").and_then(Value::as_str);
+            match status {
+                Some("completed") | Some("failed") => {
+                    let content = tool_result_text(update.get("content"));
+                    if let Some(last) = history.last_mut() {
+                        if let Some(tool) = last.tools.iter_mut().rev().find(|t| t.id == id) {
+                            tool.result = content;
+                            tool.is_error = status == Some("failed");
+                        }
+                    }
+                }
+                // `pending` / `in_progress` carry no finished result; a
+                // replayed turn is over, so the terminal update is the one
+                // that matters.
+                _ => {}
+            }
+            true
+        }
+        // Everything else a live turn also drops or that has no history
+        // meaning (usage, plan, notices, available commands).
+        _ => true,
+    }
+}
+
+/// Read envelopes until the `session/load` (or `session/new`) response for
+/// `id` arrives, folding every `session/update` that arrives first into
+/// `history`. Returns the response's `sessionId`.
+///
+/// On `session/load` the agent replays the loaded session's history as those
+/// updates (see [`ReplayedTurn`]); on `session/new` nothing is replayed and
+/// the history comes back empty. Either way the notifications are consumed
+/// here so they never leak into the first live turn's read loop.
+async fn read_session_response(
+    session: &mut AcpSession,
+    id: i64,
+    history: &mut Vec<ReplayedTurn>,
+) -> Result<(String, Value)> {
+    loop {
+        let envelope = session.read_envelope().await?;
+        if collect_replayed_update(&envelope, history) {
+            continue;
+        }
+        if envelope.id.as_ref().and_then(as_i64) == Some(id) {
+            if let Some(err) = envelope.error {
+                anyhow::bail!("ACP session/new failed: {err}");
+            }
+            let result = envelope.result.unwrap_or(Value::Null);
+            let session_id = result
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .context("ACP session/new response missing sessionId")?
+                .to_string();
+            return Ok((session_id, result));
+        }
+        // An agent->client request (e.g. a permission ask) that arrives during
+        // setup cannot be answered yet — no session exists to route it to.
+        // Leave it pending; the agent's own timeout handles it.
+    }
+}
+
 // ---------------------------------------------------------------------------
 // AcpSession — the persistent, bidirectional agent connection
 // ---------------------------------------------------------------------------
@@ -583,6 +784,13 @@ impl AcpSession {
     /// `resume_id` is Some, calls `session/load` with that agent-side id
     /// (requires the agent's `loadSession` capability); otherwise `session/new`.
     ///
+    /// Returns the history the agent replayed while loading, one
+    /// [`ReplayedTurn`] per past turn in order — empty on `session/new`, or
+    /// for an agent that does not replay. The page already shows the turns it
+    /// sent itself; what it does not have are the turns typed into the
+    /// session's native CLI terminal, which exist only in the agent's
+    /// transcript. Those are in here.
+    ///
     /// `config_options` are the initial session config selections (UNSTABLE
     /// `InitialSessionConfigOption`) — e.g. the conversation's persisted model
     /// choice, applied on `session/new` in order. Agents ignore unknown
@@ -594,9 +802,9 @@ impl AcpSession {
         cwd: Option<&str>,
         resume_id: Option<&str>,
         config_options: &[(String, Value)],
-    ) -> Result<()> {
+    ) -> Result<Vec<ReplayedTurn>> {
         if self.acp_session_id.is_some() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let cwd = cwd
             .map(PathBuf::from)
@@ -644,35 +852,22 @@ impl AcpSession {
         let id = request.id.expect("session/new has an id");
         self.write_message(&request).await?;
 
-        loop {
-            let envelope = self.read_envelope().await?;
-            if envelope.id.as_ref().and_then(as_i64) == Some(id) {
-                if let Some(err) = envelope.error {
-                    anyhow::bail!("ACP session/new failed: {err}");
-                }
-                let result = envelope.result.unwrap_or(Value::Null);
-                let session_id = result
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .context("ACP session/new response missing sessionId")?
-                    .to_string();
-                if let Ok(mut cached) = self.config_options.lock() {
-                    *cached = result
-                        .get("configOptions")
-                        .and_then(|c| {
-                            serde_json::from_value::<Vec<SessionConfigOption>>(c.clone()).ok()
-                        })
-                        .unwrap_or_default();
-                }
-                log::info!(
-                    "[acp] {} session established: {}",
-                    self.engine_id,
-                    session_id
-                );
-                self.acp_session_id = Some(session_id);
-                return Ok(());
-            }
+        let mut history = Vec::new();
+        let (session_id, result) = read_session_response(self, id, &mut history).await?;
+        if let Ok(mut cached) = self.config_options.lock() {
+            *cached = result
+                .get("configOptions")
+                .and_then(|c| serde_json::from_value::<Vec<SessionConfigOption>>(c.clone()).ok())
+                .unwrap_or_default();
         }
+        log::info!(
+            "[acp] {} session established: {} ({} replayed turns)",
+            self.engine_id,
+            session_id,
+            history.len()
+        );
+        self.acp_session_id = Some(session_id);
+        Ok(history)
     }
 
     /// List the session's config options without creating one, via the
@@ -1609,6 +1804,16 @@ where
     let mut consecutive_heartbeat_timeouts = 0usize;
     let engine_id = ctx.engine_id.clone();
 
+    // The session exists by now (`ensure_session` ran), so announce it before
+    // the first update: the backend remembers it for the next resume, and the
+    // frontend stores it on the conversation — which is what lets the native
+    // CLI terminal reopen THIS session rather than a new one.
+    if let Some(sid) = ctx.session_id.as_deref() {
+        on_events(&[NormalizedEvent::SessionEstablished {
+            session_id: sid.to_string(),
+        }]);
+    }
+
     loop {
         if is_stopped() {
             return TurnOutcome::Stopped {
@@ -2151,10 +2356,23 @@ fn map_session_update(envelope: &IncomingEnvelope) -> Option<Vec<NormalizedEvent
                 state_detail,
             }])
         }
+        "session_info_update" => {
+            // The agent's own session metadata. The interesting field is a
+            // generated `title` (Claude Code's AI-written summary, pushed a
+            // few seconds into the session) — better than the page's
+            // first-words title, so the UI adopts it. Updates without a title
+            // (mode/state pushes, replay-end markers) map to nothing.
+            let title = update
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string);
+            title.map(|title| vec![NormalizedEvent::SessionTitle { title }])
+        }
         "user_message_chunk"
         | "available_commands_update"
         | "current_mode_update"
-        | "session_info_update"
         | "compaction_summary_chunk"
         | "session_message"
         | "session_message_chunk" => {
@@ -2711,6 +2929,7 @@ pub fn native_cli_key(key: &str) -> Option<&'static str> {
         "codex" | "codex-acp" => Some("codex"),
         "codebuddy" | "codebuddy-code" => Some("codebuddy"),
         "cursor" => Some("cursor"),
+        "gemini" => Some("gemini"),
         _ => None,
     }
 }
@@ -2722,8 +2941,100 @@ pub fn native_cli_binary_names(engine_id: &str) -> &'static [&'static str] {
         "codex" => &["codex"],
         "codebuddy" => &["codebuddy", "cbc"],
         "cursor" => &["cursor-agent", "agent"],
+        "gemini" => &["gemini"],
         _ => &[],
     }
+}
+
+/// The command a terminal runs to open the agent's own interactive CLI, as
+/// `(program, args)`. This is the raw TUI — not the ACP adapter — so the
+/// terminal gets every capability the CLI has (slash commands, its own
+/// permission prompts, plan mode) that the ACP session cannot surface.
+///
+/// `None` for agents that have no interactive CLI of their own: an
+/// `npx`-launched adapter is a protocol bridge, and running it in a terminal
+/// would just start another ACP server that nothing is speaking to.
+pub fn interactive_cli_command(key: &str) -> Option<(&'static str, Vec<&'static str>)> {
+    match native_cli_key(key) {
+        Some("claude") => Some(("claude", vec![])),
+        Some("codex") => Some(("codex", vec![])),
+        Some("codebuddy") => Some(("codebuddy", vec![])),
+        Some("cursor") => Some(("cursor-agent", vec![])),
+        _ => match key {
+            "gemini" => Some(("gemini", vec![])),
+            _ => None,
+        },
+    }
+}
+
+/// The title the CLI itself generated for its session, if any.
+///
+/// Claude Code writes an `ai-title` entry into the transcript JSONL a few
+/// seconds after the first prompt ({"type":"ai-title","aiTitle":…}). The
+/// native CLI terminal runs the CLI as a plain PTY with no ACP connection,
+/// so reading the transcript afterwards is the only way to learn the title.
+/// Over ACP the same title arrives live as a `session_info_update`; this
+/// covers the terminal path. No transcript convention is known for the other
+/// CLIs — they return `None` and the page keeps its own title.
+pub fn cli_session_title(key: &str, session_id: &str) -> Option<String> {
+    let Some("claude") = native_cli_key(key) else {
+        return None;
+    };
+    let id = session_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let home = shared::home_dir();
+    let root = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".claude")))
+        .map(|p| p.join("projects"))?;
+    let transcript = format!("{id}.jsonl");
+    let entries = std::fs::read_dir(&root).ok()?;
+    // The entry is written once; the LAST one wins (the CLI does not rewrite
+    // it, but scanning to the end costs nothing for the sizes involved).
+    let mut title: Option<String> = None;
+    for entry in entries.flatten() {
+        let path = entry.path().join(&transcript);
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in content.lines() {
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if v.get("type").and_then(Value::as_str) == Some("ai-title") {
+                if let Some(t) = v.get("aiTitle").and_then(Value::as_str) {
+                    let t = t.trim();
+                    if !t.is_empty() {
+                        title = Some(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    title
+}
+
+/// Whether the CLI lets its caller name a brand-new session (`--session-id`).
+/// The terminal mints the id up front so [`cli_session_title`] can find the
+/// CLI's own generated title afterwards. Codex and Cursor only name ids they
+/// minted themselves; for them the id is theirs and no title is fetched.
+pub fn interactive_accepts_session_id(key: &str) -> bool {
+    matches!(
+        native_cli_key(key),
+        Some("claude") | Some("codebuddy") | Some("gemini")
+    )
+}
+
+/// Argv that starts a NEW session under a caller-chosen id. Empty when the CLI
+/// cannot be told which id to use (see [`interactive_accepts_session_id`]).
+pub fn interactive_new_session_args(key: &str, session_id: &str) -> Vec<String> {
+    let id = session_id.trim();
+    if id.is_empty() || !interactive_accepts_session_id(key) {
+        return Vec::new();
+    }
+    vec!["--session-id".to_string(), id.to_string()]
 }
 
 /// One-click install command for an agent's CLI, or `None` when Pixie has no
@@ -2736,10 +3047,8 @@ pub fn install_command_for(key: &str) -> Option<&'static str> {
         Some("codex") => Some("npm install -g @openai/codex"),
         Some("codebuddy") => Some("npm install -g @tencent-ai/codebuddy-code"),
         Some("cursor") => Some("curl https://cursor.com/install -fsS | bash"),
-        _ => match key {
-            "gemini" => Some("npm install -g @google/gemini-cli"),
-            _ => None,
-        },
+        Some("gemini") => Some("npm install -g @google/gemini-cli"),
+        _ => None,
     }
 }
 
@@ -2753,10 +3062,8 @@ pub fn login_command_for(key: &str) -> Option<&'static str> {
         Some("codex") => Some("codex login"),
         Some("codebuddy") => Some("codebuddy login"),
         Some("cursor") => Some("cursor-agent login"),
-        _ => match key {
-            "gemini" => Some("gemini"),
-            _ => None,
-        },
+        Some("gemini") => Some("gemini"),
+        _ => None,
     }
 }
 
@@ -2834,6 +3141,9 @@ pub fn login_hint(key: &str, display_name: &str) -> String {
 /// the registry entry's env, where migrated API keys and base URLs live).
 /// Agents whose login only works in an interactive TUI are a hard error
 /// carrying the instruction the UI shows — nothing is spawned.
+///
+/// `gemini` signs in inside its own TUI, so it has no detached login: the
+/// caller gets [`login_hint`] and the user runs it from a terminal instead.
 pub async fn spawn_login(engine_id: &str) -> Result<()> {
     let key = acp_key_of(engine_id).context("not an ACP agent id")?;
     let config = agent_by_key(key);
@@ -2841,7 +3151,10 @@ pub async fn spawn_login(engine_id: &str) -> Result<()> {
         .as_ref()
         .map(|c| c.display_name().to_string())
         .unwrap_or_else(|| key.to_string());
-    let Some(cli) = native_cli_key(key) else {
+    // Only CLIs whose login is a non-interactive browser flow can be spawned
+    // detached. Gemini's login lives inside its TUI (`login_command_for`
+    // returns the bare program), so it falls through to the hint.
+    let Some(cli) = native_cli_key(key).filter(|cli| *cli != "gemini") else {
         anyhow::bail!("{}", login_hint(key, &display_name));
     };
     let names = native_cli_binary_names(cli);
@@ -3169,7 +3482,8 @@ pub async fn list_models_for_agent(
     let model = match model {
         Some(m) => Some(m),
         None => match session.ensure_session(cwd, None, &[]).await {
-            Ok(()) => session.model_option(),
+            // A fresh session/new replays nothing.
+            Ok(_) => session.model_option(),
             Err(e) => {
                 let diagnosis = session.stderr_tail();
                 log::warn!(
@@ -3241,6 +3555,256 @@ mod tests {
             NormalizedEvent::TextDelta { text, .. } => assert_eq!(text, "hello world"),
             other => panic!("expected TextDelta, got {other:?}"),
         }
+    }
+
+    /// One `session/update` notification as the adapter replays it.
+    fn replay(kind: &str, update: Value) -> IncomingEnvelope {
+        let mut inner = update;
+        inner
+            .as_object_mut()
+            .expect("object")
+            .insert("sessionUpdate".into(), Value::String(kind.to_string()));
+        envelope(json!({ "update": inner }))
+    }
+
+    fn fold(history: &mut Vec<ReplayedTurn>, envelopes: &[IncomingEnvelope]) {
+        for env in envelopes {
+            assert!(
+                collect_replayed_update(env, history),
+                "not a session/update"
+            );
+        }
+    }
+
+    /// The raw `session/update` notifications the Claude adapter
+    /// (@agentclientprotocol/claude-agent-acp) sent for `session/load` of a
+    /// real two-turn session, verbatim off the wire, response omitted. The
+    /// first turn was sent from the page, the second from the native CLI
+    /// terminal — the case the replay exists for.
+    const CLAUDE_REPLAY_RAW: &str = r#"{"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "7403c100-9271-4480-b7d3-efb1c796d421", "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "今天星期几"}, "messageId": "b924e664-6cbc-441d-ad88-96320a45b828"}}}
+{"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "7403c100-9271-4480-b7d3-efb1c796d421", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "The user asks \"今天星期几\" (What day of the week is it today?). I know today's date is 2026-12-03 from the environment. Let me compute the day of the week.\n\n2026-12-03. Let me compute. January 1, 2026 is a Thursday. (2025-01-01 was Wednesday; 2025 is not a leap year, so 2026-01-01 is Thursday.)\n\nNow day of year for Dec 3, 2026: Jan 31, Feb 28, Mar 31, Apr 30, May 31, Jun 30, Jul 31, Aug 31, Sep 30, Oct 31, Nov 30 = 31+28=59, +31=90, +30=120, +31=151, +30=181, +31=212, +31=243, +30=273, +31=304, +30=334. So Dec 1 is day 335, Dec 3 is day 337.\n\nOffset from Jan 1: 337 - 1 = 336 days. 336 mod 7 = 0. So Dec 3, 2026 is the same weekday as Jan 1, 2026: Thursday.\n\nVerify Jan 1, 2026 is Thursday: Jan 1, 2025 was Wednesday (I recall 2025-01-01 was Wednesday). 2024-01-01 was Monday; 2024 is leap year (366 days), 366 mod 7 = 2, so 2025-01-01 = Wednesday. 2025 has 365 days, mod 7 = 1, so 2026-01-01 = Thursday. Good.\n\nAlso cross-check: 2026-12-03 Thursday. Known: 2026-12-25 is a Friday (Christmas 2026 is on Friday). Dec 25 - Dec 3 = 22 days, 22 mod 7 = 1, so Dec 3 is Thursday. Consistent.\n\nI could verify with a shell command, but it's a simple calculation. I'm confident. But the user's memory says they prefer a friendly tone with humor, like friends, not cheesy; and be crisp with work. The language is Chinese, so respond in Chinese.\n\nShould I verify with Bash? It's cheap — `date +%A` would give the system's local date. But the system date could differ from \"today's date\" given... Actually the environment says today's date is 2026-12-03. The machine's date might be the same. A quick check is cheap, but unnecessary — I've double-computed it. I'll just answer.\n\nAnswer: 星期四, 2026年12月3日."}, "messageId": "msg_64d4a608e3ae11e89e9a963e"}}}
+{"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "7403c100-9271-4480-b7d3-efb1c796d421", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "今天星期四（2026 年 12 月 3 日），这周已经过半了。"}, "messageId": "msg_64d4a608e3ae11e89e9a963e"}}}
+{"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "7403c100-9271-4480-b7d3-efb1c796d421", "update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "这么快"}, "messageId": "d54cc50e-6a3f-4e0e-b244-c58a6496b8ec"}}}
+{"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "7403c100-9271-4480-b7d3-efb1c796d421", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "The user says \"这么快\" — \"so fast\" — reacting to the week being half over already. Casual chat. Memory says: friend-like tone, light humor, not clingy; work crisply.\n\nJust respond casually in Chinese. No tools needed."}, "messageId": "msg_7a8f3e6a09dfb1dbdc7adc3a"}}}
+{"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "7403c100-9271-4480-b7d3-efb1c796d421", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "是啊，周一还没缓过神，一晃就周四了。再撑一天就周末，胜利在望 🎉"}, "messageId": "msg_7a8f3e6a09dfb1dbdc7adc3a"}}}"#;
+
+    #[test]
+    fn replay_folds_the_claude_adapters_real_wire_output() {
+        let mut history = Vec::new();
+        for line in CLAUDE_REPLAY_RAW.lines() {
+            let env: IncomingEnvelope = serde_json::from_str(line).expect("envelope");
+            assert!(collect_replayed_update(&env, &mut history));
+        }
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].user, "今天星期几");
+        assert_eq!(
+            history[0].assistant,
+            "今天星期四（2026 年 12 月 3 日），这周已经过半了。"
+        );
+        // The terminal's turn — the one the page did not have.
+        assert_eq!(history[1].user, "这么快");
+        assert_eq!(
+            history[1].assistant,
+            "是啊，周一还没缓过神，一晃就周四了。再撑一天就周末，胜利在望 🎉"
+        );
+        assert!(history[0]
+            .thinking
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("The user asks"));
+        assert!(history.iter().all(|t| t.tools.is_empty()));
+    }
+
+    #[test]
+    fn maps_session_info_title_to_session_title() {
+        // The adapter pushes the AI-written title as
+        // { sessionUpdate: "session_info_update", title } (session-titles.js).
+        let env = envelope(json!({"update": {
+            "sessionUpdate": "session_info_update",
+            "title": "军师版每日新闻",
+        }}));
+        let events = map_session_update(&env).expect("events");
+        match &events[0] {
+            NormalizedEvent::SessionTitle { title } => assert_eq!(title, "军师版每日新闻"),
+            other => panic!("expected SessionTitle, got {other:?}"),
+        }
+        // Title-less info pushes (mode/state, replay-end markers) map to nothing.
+        let bare = envelope(json!({"update": {"sessionUpdate": "session_info_update"}}));
+        assert!(map_session_update(&bare).is_none());
+        let blank = envelope(json!({"update": {
+            "sessionUpdate": "session_info_update",
+            "title": "   ",
+        }}));
+        assert!(map_session_update(&blank).is_none());
+    }
+
+    #[test]
+    fn replay_folds_turns_the_way_the_claude_adapter_sends_them() {
+        // The exact shape observed from the Claude adapter on session/load:
+        // per turn one user chunk, then thought chunks, then text chunks.
+        let mut history = Vec::new();
+        fold(
+            &mut history,
+            &[
+                replay(
+                    "user_message_chunk",
+                    json!({"content": {"type": "text", "text": "今天星期几"}}),
+                ),
+                replay(
+                    "agent_thought_chunk",
+                    json!({"content": {"type": "text", "text": "The user asks "}}),
+                ),
+                replay(
+                    "agent_thought_chunk",
+                    json!({"content": {"type": "text", "text": "the date."}}),
+                ),
+                replay(
+                    "agent_message_chunk",
+                    json!({"content": {"type": "text", "text": "今天星期四，"}}),
+                ),
+                replay(
+                    "agent_message_chunk",
+                    json!({"content": {"type": "text", "text": "这周已经过半了。"}}),
+                ),
+                replay(
+                    "user_message_chunk",
+                    json!({"content": {"type": "text", "text": "这么快"}}),
+                ),
+                replay(
+                    "agent_message_chunk",
+                    json!({"content": {"type": "text", "text": "是啊。"}}),
+                ),
+            ],
+        );
+        assert_eq!(
+            history,
+            vec![
+                ReplayedTurn {
+                    user: "今天星期几".into(),
+                    assistant: "今天星期四，这周已经过半了。".into(),
+                    thinking: Some("The user asks the date.".into()),
+                    tools: vec![],
+                },
+                ReplayedTurn {
+                    user: "这么快".into(),
+                    assistant: "是啊。".into(),
+                    thinking: None,
+                    tools: vec![],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn replay_joins_a_user_message_split_across_chunks() {
+        // Consecutive user chunks with no agent activity between them are
+        // one message, not two turns with an unanswered first one.
+        let mut history = Vec::new();
+        fold(
+            &mut history,
+            &[
+                replay(
+                    "user_message_chunk",
+                    json!({"content": {"type": "text", "text": "fix "}}),
+                ),
+                replay(
+                    "user_message_chunk",
+                    json!({"content": {"type": "text", "text": "the bug"}}),
+                ),
+                replay(
+                    "agent_message_chunk",
+                    json!({"content": {"type": "text", "text": "done"}}),
+                ),
+            ],
+        );
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].user, "fix the bug");
+        assert_eq!(history[0].assistant, "done");
+    }
+
+    #[test]
+    fn replay_keeps_a_turn_that_only_ran_tools() {
+        let mut history = Vec::new();
+        fold(
+            &mut history,
+            &[
+                replay(
+                    "user_message_chunk",
+                    json!({"content": {"type": "text", "text": "list files"}}),
+                ),
+                replay(
+                    "tool_call",
+                    json!({"toolCallId": "t1", "name": "Bash", "rawInput": {"command": "ls"}}),
+                ),
+                replay(
+                    "tool_call_update",
+                    json!({"toolCallId": "t1", "status": "completed", "content": {"type": "content", "content": {"type": "text", "text": "a.txt"}}}),
+                ),
+                replay(
+                    "agent_message_chunk",
+                    json!({"content": {"type": "text", "text": "one file"}}),
+                ),
+                // A second turn: the tool activity above ended the first.
+                replay(
+                    "user_message_chunk",
+                    json!({"content": {"type": "text", "text": "again"}}),
+                ),
+                replay(
+                    "tool_call",
+                    json!({"toolCallId": "t2", "title": "Read", "status": "pending"}),
+                ),
+                replay(
+                    "tool_call_update",
+                    json!({"toolCallId": "t2", "status": "failed"}),
+                ),
+            ],
+        );
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].tools.len(), 1);
+        assert_eq!(
+            history[0].tools[0],
+            ReplayedTool {
+                id: "t1".into(),
+                name: Some("Bash".into()),
+                input: Some("{\"command\":\"ls\"}".into()),
+                result: Some("a.txt".into()),
+                is_error: false,
+            }
+        );
+        // `title` stands in when the agent sends no `name`.
+        assert_eq!(history[1].tools[0].name.as_deref(), Some("Read"));
+        assert!(history[1].tools[0].is_error);
+    }
+
+    #[test]
+    fn replay_ignores_updates_that_carry_no_history() {
+        let mut history = Vec::new();
+        fold(
+            &mut history,
+            &[
+                replay(
+                    "user_message_chunk",
+                    json!({"content": {"type": "text", "text": "hi"}}),
+                ),
+                replay(
+                    "agent_message_chunk",
+                    json!({"content": {"type": "text", "text": "hello"}}),
+                ),
+                // Observed right after the load response; a response is not an update.
+                envelope(
+                    json!({"update": {"sessionUpdate": "available_commands_update", "commands": []}}),
+                ),
+            ],
+        );
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].assistant, "hello");
+        // A response envelope is left for the caller to handle.
+        let response = serde_json::from_value::<IncomingEnvelope>(
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "s"}}),
+        )
+        .expect("envelope");
+        assert!(!collect_replayed_update(&response, &mut history));
+        assert_eq!(history.len(), 1);
     }
 
     #[test]
@@ -3792,13 +4356,7 @@ mod tests {
             ]
         );
         // A bare binary launch config is its own requirement, listed once.
-        assert_eq!(
-            required_binary_groups("cursor", "cursor-agent"),
-            vec![vec!["cursor-agent".to_string()]]
-        );
-        // Agents with no native CLI (gemini, user-added, catalog) only need
-        // their launch command — npx/uvx ones stay "installed" when the
-        // package runner is.
+        // Gemini's CLI is its launch command, so it needs nothing else.
         assert_eq!(
             required_binary_groups("gemini", "gemini"),
             vec![vec!["gemini".to_string()]]
@@ -3807,6 +4365,112 @@ mod tests {
             required_binary_groups("bob", "npx"),
             vec![vec!["npx".to_string()]]
         );
+    }
+
+    #[test]
+    fn interactive_cli_is_the_native_program_not_the_adapter() {
+        // The terminal runs the CLI itself. The ACP adapter (`npx …`) is a
+        // protocol bridge and is not something a terminal can talk to.
+        assert_eq!(interactive_cli_command("claude"), Some(("claude", vec![])));
+        assert_eq!(
+            interactive_cli_command("claude-acp"),
+            Some(("claude", vec![]))
+        );
+        assert_eq!(interactive_cli_command("codex"), Some(("codex", vec![])));
+        assert_eq!(
+            interactive_cli_command("cursor"),
+            Some(("cursor-agent", vec![]))
+        );
+        assert_eq!(interactive_cli_command("gemini"), Some(("gemini", vec![])));
+        assert_eq!(interactive_cli_command("opencode"), None);
+        assert_eq!(interactive_cli_command("bob"), None);
+    }
+
+    #[test]
+    fn interactive_new_session_pins_the_id_only_where_the_cli_allows_it() {
+        assert_eq!(
+            interactive_new_session_args("claude", "abc"),
+            vec!["--session-id".to_string(), "abc".to_string()]
+        );
+        assert_eq!(
+            interactive_new_session_args("codebuddy", "abc"),
+            vec!["--session-id".to_string(), "abc".to_string()]
+        );
+        // Gemini names a session with --session-id too.
+        assert_eq!(
+            interactive_new_session_args("gemini", "abc"),
+            vec!["--session-id".to_string(), "abc".to_string()]
+        );
+        // Codex and Cursor mint their own ids; nothing may be passed.
+        assert!(interactive_new_session_args("codex", "abc").is_empty());
+        assert!(interactive_new_session_args("cursor", "abc").is_empty());
+        assert!(interactive_new_session_args("claude", "  ").is_empty());
+        assert!(interactive_new_session_args("opencode", "abc").is_empty());
+    }
+
+    #[test]
+    fn cli_session_title_reads_the_ai_title_entry() {
+        // Claude's format, verified off a real transcript:
+        // {"type":"ai-title","aiTitle":"…","sessionId":…}
+        let dir = std::env::temp_dir().join(format!(
+            "pixie-title-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let projects = dir.join("projects").join("-tmp-somewhere");
+        std::fs::create_dir_all(&projects).expect("mkdir projects");
+        let sid = "11111111-2222-3333-4444-555555555555";
+        let transcript = projects.join(format!("{sid}.jsonl"));
+        std::fs::write(
+            &transcript,
+            "{\"type\":\"user\",\"message\":{}}\n\
+             {\"type\":\"ai-title\",\"aiTitle\":\"军师版每日新闻\",\"sessionId\":\
+             \"11111111-2222-3333-4444-555555555555\"}\n",
+        )
+        .expect("write transcript");
+
+        // SAFETY: no other test in this file writes `CLAUDE_CONFIG_DIR`, and
+        // it is restored before this test returns — also on a failed assert.
+        let prev = std::env::var_os("CLAUDE_CONFIG_DIR");
+        unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", &dir) };
+        let result = std::panic::catch_unwind(|| {
+            assert_eq!(
+                cli_session_title("claude", sid).as_deref(),
+                Some("军师版每日新闻")
+            );
+            // Whitespace around the id is tolerated, like the CLI's own args.
+            assert_eq!(
+                cli_session_title("claude", &format!("  {sid} ")).as_deref(),
+                Some("军师版每日新闻")
+            );
+            // No ai-title entry yet (written a few seconds after the first
+            // prompt) — no title, and the page keeps its own.
+            let other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+            std::fs::write(
+                projects.join(format!("{other}.jsonl")),
+                "{\"type\":\"user\",\"message\":{}}\n",
+            )
+            .expect("write plain transcript");
+            assert_eq!(cli_session_title("claude", other), None);
+            assert_eq!(cli_session_title("claude", "missing"), None);
+            // Empty and whitespace-only titles are not adopted.
+            let blank = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+            std::fs::write(
+                projects.join(format!("{blank}.jsonl")),
+                "{\"type\":\"ai-title\",\"aiTitle\":\"   \"}\n",
+            )
+            .expect("write blank title");
+            assert_eq!(cli_session_title("claude", blank), None);
+            // Other CLIs have no known title convention.
+            assert_eq!(cli_session_title("codex", sid), None);
+            assert_eq!(cli_session_title("codebuddy", ""), None);
+        });
+        match prev {
+            Some(v) => unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", v) },
+            None => unsafe { std::env::remove_var("CLAUDE_CONFIG_DIR") },
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        result.expect("assertions held");
     }
 
     #[test]
