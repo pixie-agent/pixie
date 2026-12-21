@@ -1,15 +1,23 @@
-import { useMemo, useState } from "react";
-import type { ScheduledTask, ScheduleSpec, TaskRunRecord, WorkspaceState, AgentEngineId } from "../types";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import type { ScheduledTask, ScheduleSpec, TaskRunRecord, WorkspaceState, AgentEngineId, AgentCronTask } from "../types";
 import { canonicalEngineId } from "../types";
 import { useAcpAgents } from "../hooks/useAcpAgents";
 import { useDragRegion } from "../hooks/useDragRegion";
 import { useTranslation } from "../hooks/useTranslation";
-import { formatSchedule, relativeFromIso, pad, engineLabel } from "../lib/i18nFormat";
+import { getConfig } from "../lib/storage";
+import EngineModelPicker from "./EngineModelPicker";
+import { cronToSpec } from "../lib/cronSpec";
+import { formatSchedule, relativeFromIso, pad } from "../lib/i18nFormat";
 
 interface ScheduledTasksPanelProps {
   workspaces: WorkspaceState[];
   tasks: ScheduledTask[];
   runs: TaskRunRecord[];
+  /** Workspaces to scan for agent-created cron jobs (Pixie workspaces + bot
+   *  workspaces), each with a display label and, for bot workspaces, the
+   *  bot's engine (used when importing a cron into a Pixie task). */
+  cronSources: { path: string; label: string; engine?: string }[];
   onCreate: (input: {
     name: string;
     workspace: string;
@@ -17,6 +25,7 @@ interface ScheduledTasksPanelProps {
     schedule: ScheduleSpec;
     enabled: boolean;
     engine: AgentEngineId;
+    model?: string | null;
   }) => Promise<ScheduledTask | void>;
   onUpdate: (task: ScheduledTask) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
@@ -37,6 +46,8 @@ interface Draft {
   hours: number;
   enabled: boolean;
   engine: AgentEngineId;
+  /** undefined = the engine's default model (Auto). */
+  model?: string;
 }
 
 function emptyDraft(defaultWorkspace: string): Draft {
@@ -52,6 +63,7 @@ function emptyDraft(defaultWorkspace: string): Draft {
     hours: 1,
     enabled: true,
     engine: "builtin",
+    model: undefined,
   };
 }
 
@@ -69,6 +81,7 @@ function taskToDraft(t: ScheduledTask): Draft {
     enabled: t.enabled,
     // Older tasks may carry a removed native engine id — map it onto its ACP agent.
     engine: canonicalEngineId(t.engine) as AgentEngineId,
+    model: t.model?.trim() ? t.model.trim() : undefined,
   };
 }
 
@@ -92,6 +105,7 @@ export default function ScheduledTasksPanel({
   workspaces,
   tasks,
   runs,
+  cronSources,
   onCreate,
   onUpdate,
   onDelete,
@@ -105,11 +119,116 @@ export default function ScheduledTasksPanel({
   const [draft, setDraft] = useState<Draft | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expandedRun, setExpandedRun] = useState<string | null>(null);
+  const [agentCrons, setAgentCrons] = useState<AgentCronTask[]>([]);
 
+  // Display name for a workspace path: Pixie workspaces first, then bot
+  // workspaces (cronSources carries their bot names), then the basename.
   const workspaceName = (path: string) =>
     workspaces.find((w) => w.path === path)?.name ??
+    cronSources.find((s) => s.path === path)?.label ??
     path.split("/").filter(Boolean).pop() ??
     path;
+
+  // A workspace is "missing" only if neither a Pixie workspace nor a bot
+  // workspace (which live under the app-data dir, not the workspace list)
+  // provides it.
+  const workspaceKnown = (path: string) =>
+    workspaces.some((w) => w.path === path) || cronSources.some((s) => s.path === path);
+
+  // --- Agent-created cron jobs (read-only) --------------------------------
+  // Agent CLIs can schedule their own jobs inside a workspace (Claude Code's
+  // CronCreate → <ws>/.claude/scheduled_tasks.json). Those never reach Pixie's
+  // scheduler, so we scan the known workspaces and list what we find. Pixie
+  // only displays them — the agent runtime executes them.
+  const cronKey = useMemo(() => cronSources.map((s) => s.path).join("\n"), [cronSources]);
+  const cronSourceLabel = (path: string) =>
+    cronSources.find((s) => s.path === path)?.label ?? workspaceName(path);
+  const refreshCrons = useCallback(async () => {
+    if (!cronKey) return;
+    try {
+      const found = await invoke<AgentCronTask[]>("list_agent_cron_tasks", {
+        workspaces: cronKey.split("\n"),
+      });
+      setAgentCrons(found);
+    } catch (e) {
+      console.error("agent cron load failed", e);
+    }
+  }, [cronKey]);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      void refreshCrons();
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, [refreshCrons]);
+
+  // Refresh on focus: the agent may have created a job while we were in the tray.
+  useEffect(() => {
+    const onFocus = () => refreshCrons();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [refreshCrons]);
+
+  // Human summary for the common daily cron pattern; raw expression otherwise.
+  const describeCron = (expr: string): string => {
+    const parts = expr.trim().split(/\s+/);
+    if (parts.length === 5) {
+      const [m, h, dom, mon, dow] = parts;
+      if (/^\d+$/.test(m) && /^\d+$/.test(h) && dom === "*" && mon === "*" && dow === "*") {
+        return t("tasks.agentCronDaily", { time: `${pad(Number(h))}:${pad(Number(m))}` });
+      }
+    }
+    return expr;
+  };
+
+  const [cronBusy, setCronBusy] = useState<string | null>(null);
+  const [cronError, setCronError] = useState<string | null>(null);
+
+  // Import: turn the agent cron into a real Pixie scheduled task (same prompt,
+  // translated schedule; runs via Pixie's scheduler so results land in the
+  // sidebar), then remove the job from the agent's own file.
+  const importCron = async (c: AgentCronTask) => {
+    const spec = cronToSpec(c.cron);
+    if (!spec) return;
+    const source = cronSources.find((s) => s.path === c.workspace);
+    const engine = (canonicalEngineId(source?.engine ?? "builtin") || "builtin") as AgentEngineId;
+    const name = c.prompt.trim().split("\n")[0].slice(0, 24) || c.id;
+    setCronBusy(c.id);
+    setCronError(null);
+    try {
+      await onCreate({
+        name,
+        workspace: c.workspace,
+        prompt: c.prompt,
+        schedule: spec,
+        enabled: true,
+        engine,
+        model: null,
+      });
+      await invoke<void>("delete_agent_cron_task", { workspace: c.workspace, id: c.id });
+      await refreshCrons();
+    } catch (e) {
+      setCronError(String(e));
+    } finally {
+      setCronBusy(null);
+    }
+  };
+
+  // Delete: just remove the job from the agent's task file. The agent runtime
+  // stops seeing it on its next check.
+  const deleteCron = async (c: AgentCronTask) => {
+    if (!confirm(t("tasks.agentDeleteConfirm", { id: c.id }))) return;
+    setCronBusy(c.id);
+    setCronError(null);
+    try {
+      await invoke<void>("delete_agent_cron_task", { workspace: c.workspace, id: c.id });
+      await refreshCrons();
+    } catch (e) {
+      setCronError(String(e));
+    } finally {
+      setCronBusy(null);
+    }
+  };
 
   // Latest-first run history, capped for display.
   const recentRuns = useMemo(
@@ -142,6 +261,7 @@ export default function ScheduledTasksPanel({
           schedule: spec,
           enabled: draft.enabled,
           engine: draft.engine,
+          model: draft.model ?? null,
           next_run: null,
           last_run: null,
         });
@@ -153,6 +273,7 @@ export default function ScheduledTasksPanel({
           schedule: spec,
           enabled: draft.enabled,
           engine: draft.engine,
+          model: draft.model ?? null,
         });
       }
       setDraft(null);
@@ -263,15 +384,15 @@ export default function ScheduledTasksPanel({
                 <label className="block text-xs text-[var(--text-secondary)] mb-1">
                   {t("common.engine")}
                 </label>
-                <select
-                  className={inputClass}
-                  value={draft.engine}
-                  onChange={(e) => setDraft({ ...draft, engine: e.target.value as AgentEngineId })}
-                >
-                  {allEngines.map((e) => (
-                    <option key={e.id} value={e.id}>{engineLabel(e.id, t)}</option>
-                  ))}
-                </select>
+                <EngineModelPicker
+                  installedEngineIds={allEngines.map((e) => e.id)}
+                  engineModelConfigs={getConfig().engineModelConfigs}
+                  engine={draft.engine}
+                  onEngineChange={(engine) => setDraft({ ...draft, engine })}
+                  model={draft.model}
+                  onModelChange={(model) => setDraft({ ...draft, model })}
+                  className="w-full"
+                />
               </div>
 
               <div>
@@ -388,7 +509,7 @@ export default function ScheduledTasksPanel({
               </p>
             )}
             {tasks.map((task) => {
-              const wsMissing = !workspaces.some((w) => w.path === task.workspace);
+              const wsMissing = !workspaceKnown(task.workspace);
               return (
                 <div
                   key={task.id}
@@ -467,6 +588,93 @@ export default function ScheduledTasksPanel({
             })}
           </section>
 
+          {/* Agent-created cron jobs — read-only. Written by agent CLIs into
+              each workspace's .claude/scheduled_tasks.json and executed by the
+              agent runtime itself; Pixie only makes them visible here. */}
+          {cronSources.length > 0 && (
+            <section>
+              <div className="flex items-center justify-between mb-1">
+                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                  {t("tasks.agentSection")}
+                </h3>
+                <button
+                  onClick={() => void refreshCrons()}
+                  title={t("common.refresh")}
+                  aria-label={t("common.refresh")}
+                  className="p-1.5 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] transition-colors"
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M17.65 6.35A7.96 7.96 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z" />
+                  </svg>
+                </button>
+              </div>
+              <p className="text-[11px] text-[var(--text-secondary)] mb-3">
+                {t("tasks.agentHint")}
+              </p>
+              <div className="space-y-2">
+                {agentCrons.map((c) => (
+                  <div
+                    key={`${c.workspace}:${c.id}`}
+                    className="bg-[var(--bg-primary)] rounded-xl p-3 border border-[var(--border-color)]"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-tertiary)] text-[var(--text-secondary)] font-mono">
+                        {c.id}
+                      </span>
+                      <span className="text-xs text-[var(--text-primary)]">
+                        ⏱ {describeCron(c.cron)}
+                      </span>
+                      {!c.recurring && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-tertiary)] text-[var(--text-secondary)]">
+                          {t("tasks.agentOneShot")}
+                        </span>
+                      )}
+                    </div>
+                    <p
+                      className="mt-1.5 text-xs text-[var(--text-secondary)] line-clamp-2"
+                      title={c.prompt}
+                    >
+                      {c.prompt}
+                    </p>
+                    <div className="mt-1.5 text-[11px] text-[var(--text-secondary)]">
+                      {cronSourceLabel(c.workspace)}
+                      {c.created_at_ms
+                        ? ` · ${relativeFromIso(new Date(c.created_at_ms).toISOString(), t)}`
+                        : ""}
+                    </div>
+                    <div className="mt-2 flex items-center gap-2">
+                      <button
+                        onClick={() => void importCron(c)}
+                        disabled={!cronToSpec(c.cron) || cronBusy === c.id}
+                        title={
+                          cronToSpec(c.cron)
+                            ? t("tasks.agentImportHint")
+                            : t("tasks.agentNotImportable")
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-[var(--bg-tertiary)] hover:bg-[var(--accent)]/20 text-[11px] text-[var(--text-primary)] transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        {cronBusy === c.id ? "…" : t("tasks.agentImport")}
+                      </button>
+                      <button
+                        onClick={() => void deleteCron(c)}
+                        disabled={cronBusy === c.id}
+                        className="px-2.5 py-1 rounded-lg bg-[var(--bg-tertiary)] hover:bg-red-500/20 hover:text-red-300 text-[11px] text-[var(--text-secondary)] transition-colors"
+                      >
+                        {t("common.delete")}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {agentCrons.length === 0 && (
+                  <p className="text-xs text-[var(--text-secondary)] text-center py-3">
+                    {t("tasks.agentNone")}
+                  </p>
+                )}
+                {cronError && <p className="text-xs text-red-400">{cronError}</p>}
+              </div>
+            </section>
+          )}
+
           {/* Recent runs */}
           {recentRuns.length > 0 && (
             <section>
@@ -501,6 +709,12 @@ export default function ScheduledTasksPanel({
                     <div className="mt-1 text-[11px] text-[var(--text-secondary)]">
                       {relativeFromIso(r.finished_at, t)} · {workspaceName(r.workspace)}
                     </div>
+                    {/* Why it failed, straight from the run record (older records have none). */}
+                    {r.error ? (
+                      <div className="mt-1 text-[11px] text-red-400 truncate" title={r.error}>
+                        {t("common.error")}: {r.error}
+                      </div>
+                    ) : null}
                     {expandedRun === r.id && (
                       <div className="mt-2 space-y-2 text-xs">
                         <div>
@@ -511,8 +725,16 @@ export default function ScheduledTasksPanel({
                         </div>
                         <div>
                           <div className="text-[var(--text-secondary)] mb-0.5">{t("common.result")}</div>
-                          <div className="whitespace-pre-wrap text-[var(--text-primary)] bg-[var(--bg-tertiary)]/40 rounded p-2 max-h-64 overflow-y-auto">
-                            {r.result || (r.status === "error" ? t("common.failed") : t("common.noOutput"))}
+                          <div
+                            className={`whitespace-pre-wrap rounded p-2 max-h-64 overflow-y-auto ${
+                              r.status === "error" && !r.result
+                                ? "text-red-400"
+                                : "text-[var(--text-primary)]"
+                            } bg-[var(--bg-tertiary)]/40`}
+                          >
+                            {r.result ||
+                              r.error ||
+                              (r.status === "error" ? t("common.failed") : t("common.noOutput"))}
                           </div>
                         </div>
                       </div>

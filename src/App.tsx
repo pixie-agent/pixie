@@ -20,12 +20,14 @@ const CliTerminal = lazy(() => import("./components/CliTerminal"));
 const Settings = lazy(() => import("./components/Settings"));
 const MarketplacePanel = lazy(() => import("./components/MarketplacePanel"));
 const ScheduledTasksPanel = lazy(() => import("./components/ScheduledTasksPanel"));
+const BotsPanel = lazy(() => import("./components/BotsPanel"));
 const LoopTasksPanel = lazy(() => import("./components/LoopTasksPanel"));
 const FileExplorer = lazy(() => import("./components/RightPanel"));
 const SearchPalette = lazy(() => import("./components/SearchPalette"));
 const ApplicationChat = lazy(() => import("./components/ApplicationChat"));
 const PageFind = lazy(() => import("./components/PageFind"));
 import { useScheduledTasks } from "./hooks/useScheduledTasks";
+import { useBots } from "./hooks/useBots";
 import { useCompanionNavigate } from "./hooks/useCompanionNavigate";
 import { useCompanionDispatch } from "./hooks/useCompanionDispatch";
 import { useLoopTasks } from "./hooks/useLoopTasks";
@@ -43,7 +45,7 @@ import { engineLabel } from "./lib/i18nFormat";
 import type { ApplicationChatTarget } from "./components/ApplicationChat";
 import { bootstrap, getConfig, getHistory, updateConfig, UI_SCALE_OPTIONS, type AppTheme, type UiScale } from "./lib/storage";
 
-type MainView = "chat" | "tasks" | "loops" | "skills" | "applications" | "settings";
+type MainView = "chat" | "tasks" | "bots" | "loops" | "skills" | "applications" | "settings";
 
 const ABSOLUTE_PATH_RE = /^(\/|\\\\|[a-zA-Z]:[\\/])/;
 const MAIN_VIEW_MOUNT_DELAY_MS = 45;
@@ -386,6 +388,19 @@ function AppShell() {
   }, [headerEditValue, activeConversation, renameConversation]);
 
   const {
+    bots,
+    create: createBot,
+    update: updateBot,
+    remove: deleteBot,
+  } = useBots();
+
+  // Companion pet: open the conversation the user clicked in the pet card.
+  useCompanionNavigate(switchConversation, setMainView);
+  // Companion pet: dispatch an accepted task proposal into a fresh
+  // conversation (marked origin="companion") and start it immediately.
+  useCompanionDispatch(addWorkspacePath, createConversation, sendMessage, workspaces);
+
+  const {
     tasks: scheduledTasks,
     runs: taskRuns,
     create: createTask,
@@ -395,11 +410,18 @@ function AppShell() {
     runNow: runTaskNow,
   } = useScheduledTasks();
 
-  // Companion pet: open the conversation the user clicked in the pet card.
-  useCompanionNavigate(switchConversation, setMainView);
-  // Companion pet: dispatch an accepted task proposal into a fresh
-  // conversation (marked origin="companion") and start it immediately.
-  useCompanionDispatch(addWorkspacePath, createConversation, sendMessage, workspaces);
+  // Workspaces scanned for agent-created cron jobs (Claude Code's CronCreate
+  // writes <ws>/.claude/scheduled_tasks.json): every Pixie workspace plus every
+  // bot workspace, deduplicated, each with a display label and — for bot
+  // workspaces — the bot's engine (used when importing a cron into Pixie).
+  const cronSources = useMemo(() => {
+    const m = new Map<string, { label: string; engine?: string }>();
+    workspaces.forEach((w) => m.set(w.path, { label: w.name }));
+    bots.forEach((b) => {
+      if (b.workspace && !m.has(b.workspace)) m.set(b.workspace, { label: b.name, engine: b.engine });
+    });
+    return [...m.entries()].map(([path, v]) => ({ path, ...v }));
+  }, [workspaces, bots]);
 
   const {
     tasks: loopTasks,
@@ -800,6 +822,7 @@ ${entries}
         onDelete={deleteConversation}
         onRename={renameConversation}
         onOpenSettings={() => openMainView("settings")}
+        onOpenBots={() => openMainView("bots")}
         onOpenTasks={() => openMainView("tasks")}
         onOpenLoops={() => openMainView("loops")}
         onOpenSkills={() => openMainView("skills")}
@@ -1151,12 +1174,15 @@ ${entries}
           </>
         )}
 
+        {/* Scheduled Tasks panel — also lists (read-only) cron jobs that
+            agents created inside their workspaces */}
         {!mainViewLoading && displayMainView === "tasks" && (
           <Suspense fallback={<LoadingPanel />}>
           <ScheduledTasksPanel
             workspaces={workspaces}
             tasks={scheduledTasks}
             runs={taskRuns}
+            cronSources={cronSources}
             onCreate={createTask}
             onUpdate={updateTask}
             onDelete={deleteTask}
@@ -1177,6 +1203,38 @@ ${entries}
               } catch (e) {
                 console.error("run now failed", e);
               }
+            }}
+            onClose={() => setMainView("chat")}
+          />
+          </Suspense>
+        )}
+
+        {!mainViewLoading && displayMainView === "bots" && (
+          <Suspense fallback={<LoadingPanel />}>
+          <BotsPanel
+            workspaces={workspaces}
+            bots={bots}
+            onCreate={createBot}
+            onUpdate={updateBot}
+            onDelete={deleteBot}
+            onChat={(bot) => {
+              // Always start a FRESH conversation with this bot — previous bot
+              // chats remain in the sidebar as history under their badge. The
+              // persona snapshot is taken at creation, so recent persona edits
+              // apply to the new chat immediately.
+              createConversation(bot.workspace, canonicalEngineId(bot.engine) as AgentEngineId, undefined, {
+                botId: bot.id,
+                botName: bot.name,
+                botPersona: bot.persona,
+                botAvatar: bot.avatar ?? undefined,
+              });
+              setMainView("chat");
+            }}
+            onCreateWorkspace={async (name) => {
+              const path = await invoke<string>("create_bot_workspace", { name });
+              // Register so bot conversations group under a named workspace.
+              addWorkspacePath(path);
+              return path;
             }}
             onClose={() => setMainView("chat")}
           />

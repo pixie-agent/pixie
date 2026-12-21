@@ -1,3 +1,4 @@
+pub mod cli;
 mod companion;
 mod engine;
 mod pty;
@@ -666,7 +667,7 @@ pub struct WorkspaceInfo {
 /// A user-chosen schedule preset. Tagged so the frontend can build the literal
 /// `{ type: "daily_time", hour, minute }` shape directly (mirrors ClaudeStreamEvent).
 /// Fields are authored in the user's LOCAL time.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ScheduleSpec {
     /// Daily at HH:MM (24h, local).
@@ -681,6 +682,7 @@ pub enum ScheduleSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduledTask {
+    #[serde(default)]
     pub id: String,
     pub name: String,
     /// Workspace folder path (WorkspaceState.path). Used as the agent process CWD.
@@ -691,6 +693,10 @@ pub struct ScheduledTask {
     /// Engine to use for this task. Defaults to "builtin".
     #[serde(default = "default_task_engine")]
     pub engine: String,
+    /// Model override for the task's engine. None/empty = the engine's default
+    /// model (ACP: the CLI's --model equivalent; builtin: the library default).
+    #[serde(default)]
+    pub model: Option<String>,
     /// ISO-8601 (UTC) of the run we are currently waiting for. None when disabled.
     #[serde(default)]
     pub next_run: Option<String>,
@@ -718,6 +724,43 @@ pub struct TaskRunRecord {
     pub started_at: String,
     /// ISO-8601 (UTC)
     pub finished_at: String,
+    /// Why the run failed. Absent for successful runs and for records written
+    /// before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Bots
+// ---------------------------------------------------------------------------
+
+/// A bot: a named, personified agent you chat with — identity (name/avatar/
+/// persona) plus an engine and a workspace. A SEPARATE concept from
+/// `ScheduledTask` (a timed one-shot job with no identity): bots are
+/// conversational entities, tasks are scheduled work, and neither subsumes
+/// the other. Persona reaches the engine via the `send_message` `persona`
+/// parameter (builtin: system prompt at session creation; ACP: prefixed onto
+/// the first prompt of a fresh session).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bot {
+    pub id: String,
+    pub name: String,
+    /// Optional emoji avatar shown in the sidebar and the bots panel.
+    #[serde(default)]
+    pub avatar: Option<String>,
+    /// Persona text injected as the engine system prompt (builtin: at session
+    /// creation; ACP: prefixed onto the first prompt of a fresh session).
+    #[serde(default)]
+    pub persona: String,
+    /// Workspace folder path (WorkspaceState.path). Used as the agent process CWD.
+    pub workspace: String,
+    /// Engine to use. Defaults to "builtin"; may hold a legacy native id,
+    /// normalized like ScheduledTask.engine.
+    #[serde(default = "default_task_engine")]
+    pub engine: String,
+    /// ISO-8601 (UTC) creation timestamp.
+    #[serde(default = "default_created_at")]
+    pub created_at: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -1405,6 +1448,7 @@ async fn send_message(
     is_continue: Option<bool>,
     model: Option<String>,
     session_id: Option<String>,
+    persona: Option<String>,
     images: Option<Vec<String>>,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
@@ -1489,6 +1533,7 @@ async fn send_message(
         let images_for_builtin = images_owned.clone();
         let workspace_owned = workspace.clone();
         let model_owned = model.clone();
+        let persona_owned = persona.clone();
 
         tokio::spawn(async move {
             // Cancel token for THIS turn, registered in the shared map BEFORE
@@ -1522,7 +1567,12 @@ async fn send_message(
                 let session = BuiltinSession::new(
                     &conv_id,
                     model_owned.as_deref(),
-                    None, // system_prompt: not yet wired
+                    // Bot persona / global system prompt (the frontend sends it
+                    // on the first turn); consumed only at session creation.
+                    persona_owned
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty()),
                     cwd,
                     &api_key,
                     base_url.as_deref(),
@@ -1613,7 +1663,13 @@ async fn send_message(
         let app_handle = app.clone();
         let conv_id = conversation_id.clone();
         let engine_id_owned = engine_id.to_string();
-        let message_owned = prompt.clone();
+        // ACP has no system-prompt field in session/new, so a bot persona (or
+        // the global prompt) is prefixed onto the prompt the agent sees — the
+        // frontend sends it only on the first turn of a fresh session.
+        let message_owned = with_persona_prefix(
+            persona.as_deref().map(str::trim).filter(|p| !p.is_empty()),
+            prompt,
+        );
         let workspace_owned = workspace.clone();
         // The conversation's persisted model choice becomes the session's
         // initial config option (UNSTABLE initial-session configOptions) —
@@ -2145,6 +2201,16 @@ fn open_html_in_browser(html: String) -> Result<(), String> {
 }
 
 fn create_dir_all_no_symlink(path: &Path, label: &str) -> Result<(), String> {
+    walk_dir_no_symlink(path, label, true)
+}
+
+/// Inspect `path` component by component, ancestors first: none may be a
+/// symlink or a non-directory. With `create`, a missing component is created
+/// (and what was created is verified) — the behaviour of
+/// [`ensure_directory_no_symlink`] for a path that does not exist yet. Without
+/// it, a missing component is an error and nothing is touched. Both callers
+/// share this walk so the symlink policy is defined in one place.
+fn walk_dir_no_symlink(path: &Path, label: &str, create: bool) -> Result<(), String> {
     let mut current = PathBuf::new();
     for component in path.components() {
         current.push(component.as_os_str());
@@ -2155,7 +2221,8 @@ fn create_dir_all_no_symlink(path: &Path, label: &str) -> Result<(), String> {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() {
                     return Err(format!(
-                        "{label} '{}' must not contain a symlink directory",
+                        "{label} '{}' must not contain a symlink directory ('{}')",
+                        path.display(),
                         current.display()
                     ));
                 }
@@ -2167,6 +2234,9 @@ fn create_dir_all_no_symlink(path: &Path, label: &str) -> Result<(), String> {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !create {
+                    return Err(format!("{label} '{}' does not exist", current.display()));
+                }
                 fs::create_dir(&current).map_err(|e| {
                     format!(
                         "Failed to create {label} directory '{}': {e}",
@@ -2234,6 +2304,49 @@ pub(crate) fn ensure_directory_no_symlink(path: &Path, label: &str) -> Result<Pa
     }
     let canonical = path
         .canonicalize()
+        .map_err(|e| format!("Failed to inspect {label} '{}': {e}", path.display()))?;
+    let canonical_metadata = fs::symlink_metadata(&canonical)
+        .map_err(|e| format!("Failed to inspect {label} '{}': {e}", canonical.display()))?;
+    if canonical_metadata.file_type().is_symlink()
+        || !canonical_metadata.is_dir()
+        || !same_file_identity(&metadata, &canonical_metadata)
+    {
+        return Err(format!(
+            "{label} '{}' changed while being inspected",
+            path.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+/// `fs::canonicalize` without Windows' `\\?\` verbatim prefix. For paths that
+/// are stored and then compared as strings with the workspace list (a task's
+/// workspace), so they keep the plain form.
+pub(crate) fn canonicalize_plain(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        dunce::canonicalize(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path.canonicalize()
+    }
+}
+
+/// `ensure_directory_no_symlink` for a directory that must ALREADY exist: the
+/// check a workspace gets when a task is CREATED (CLI `pixie task create`, the
+/// panel's create command) instead of only when it runs. Deliberately stricter
+/// than the run-time check, and it never creates anything — a typo or a path
+/// through a symlink fails right away with an explanation, rather than as an
+/// unexplained failed run at the scheduled time (or as a workspace directory
+/// silently brought into existence by the scheduler). Returns the canonical
+/// path, which is what gets stored.
+pub(crate) fn existing_directory_no_symlink(path: &Path, label: &str) -> Result<PathBuf, String> {
+    walk_dir_no_symlink(path, label, false)?;
+
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|e| format!("Failed to inspect {label} '{}': {e}", path.display()))?;
+    let canonical = canonicalize_plain(path)
         .map_err(|e| format!("Failed to inspect {label} '{}': {e}", path.display()))?;
     let canonical_metadata = fs::symlink_metadata(&canonical)
         .map_err(|e| format!("Failed to inspect {label} '{}': {e}", canonical.display()))?;
@@ -2966,6 +3079,7 @@ const HISTORY_FILE: &str = "history.jsonl";
 const SCHEDULED_TASKS_FILE: &str = "scheduled_tasks.json";
 pub(crate) const TASK_RUNS_FILE: &str = "task_runs.json";
 const LOOP_TASKS_FILE: &str = "loop_tasks.json";
+pub(crate) const BOTS_FILE: &str = "bots.json";
 const LOOP_ITERATIONS_FILE: &str = "loop_iterations.json";
 const APPLICATION_SCHEMA_VERSION: &str = "0.1";
 const APPLICATION_DEFAULT_TEMPLATE: &str = "single-action-form";
@@ -7279,6 +7393,13 @@ fn data_dir_override() -> Option<PathBuf> {
 /// App data directory (config.json, history.jsonl, the log, tasks). Everything
 /// the app persists goes through here.
 fn get_data_dir(_app: &AppHandle) -> Result<PathBuf, String> {
+    data_dir()
+}
+
+/// App data directory, resolvable WITHOUT a Tauri AppHandle: the CLI mode
+/// (`cli.rs`) reads and writes the exact same files the GUI does. `PIXIE_DATA_DIR`
+/// wins so a dev app and a CLI invoked by its agents land on the same profile.
+pub fn data_dir() -> Result<PathBuf, String> {
     if let Some(dir) = data_dir_override() {
         // An operator-provided path may not exist yet (a fresh scratch dir).
         std::fs::create_dir_all(&dir)
@@ -7348,7 +7469,7 @@ pub(crate) fn default_vault_dir() -> PathBuf {
 /// directory, then rename over the target. On macOS `fs::rename` is atomic
 /// within one volume (the data dir always is), so a crash mid-write leaves the
 /// previous file intact instead of a truncated/corrupt one.
-pub(crate) fn atomic_write(path: &std::path::Path, content: &str) -> Result<(), String> {
+pub fn atomic_write(path: &std::path::Path, content: &str) -> Result<(), String> {
     let dir = path
         .parent()
         .ok_or_else(|| "target path has no parent".to_string())?;
@@ -7517,24 +7638,53 @@ where
 
 /// Compute the next fire instant (as a UTC ISO-8601 string) for a schedule, relative to `now_utc`.
 /// Schedule fields are interpreted in the user's LOCAL time.
-fn compute_next_run(spec: &ScheduleSpec, now_utc: DateTime<Utc>) -> Option<String> {
-    let now_local = now_utc.with_timezone(&Local);
+pub(crate) fn compute_next_run(spec: &ScheduleSpec, now_utc: DateTime<Utc>) -> Option<String> {
+    Some(next_fire_after(spec, now_utc)?.to_rfc3339())
+}
+
+/// The first fire of `spec` strictly after `from`. `next_local_occurrence`
+/// already excludes `from` itself; the interval schedules add one period.
+fn next_fire_after(spec: &ScheduleSpec, from: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let from_local = from.with_timezone(&Local);
     let next_local = match spec {
         ScheduleSpec::DailyTime { hour, minute } => {
-            next_local_occurrence(now_local, *hour, *minute, |_| true)?
+            next_local_occurrence(from_local, *hour, *minute, |_| true)?
         }
         ScheduleSpec::WeekdaysTime { hour, minute } => {
             // Monday=1 .. Friday=5 in num_days_from_monday.
-            next_local_occurrence(now_local, *hour, *minute, |wd| (1..=5).contains(&wd))?
+            next_local_occurrence(from_local, *hour, *minute, |wd| (1..=5).contains(&wd))?
         }
         ScheduleSpec::EveryNMinutes { minutes } => {
-            now_local + chrono::Duration::minutes((*minutes).max(1) as i64)
+            from_local + chrono::Duration::minutes((*minutes).max(1) as i64)
         }
         ScheduleSpec::EveryNHours { hours } => {
-            now_local + chrono::Duration::hours((*hours).max(1) as i64)
+            from_local + chrono::Duration::hours((*hours).max(1) as i64)
         }
     };
-    Some(next_local.with_timezone(&Utc).to_rfc3339())
+    Some(next_local.with_timezone(&Utc))
+}
+
+/// `compute_next_run` for a fire that has just come due: the schedule is
+/// advanced from `due` — the instant that was being waited for — NOT from
+/// `now`. A scheduler tick lands up to one interval after `due`, and anchoring
+/// on `now` would carry that wake-up delay into every following fire, so an
+/// every-N-minutes task was due at one tick but not at the next. Stepping from
+/// `due` keeps the fires on their grid; instants already passed are skipped.
+fn compute_next_run_after_due(
+    spec: &ScheduleSpec,
+    due: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let mut next = due;
+    // The caller only fires a run that is a few minutes stale at most, so this
+    // loops a handful of times; the bound guards against a hand-edited value.
+    for _ in 0..1_000 {
+        next = next_fire_after(spec, next)?;
+        if next > now {
+            break;
+        }
+    }
+    Some(next.to_rfc3339())
 }
 
 fn load_scheduled_tasks(app: &AppHandle) -> Vec<ScheduledTask> {
@@ -7579,6 +7729,40 @@ fn record_task_run(app: &AppHandle, record: TaskRunRecord) {
     }
 }
 
+/// Persist a finished scheduled run and leave its `[scheduled]` log line: which
+/// task ran, on which engine, and how it ended. Every run records its outcome
+/// through here, so a failed run always has both a reason on disk and a line in
+/// the log. `engine` is the engine that actually ran (or failed to start).
+fn finish_task_run(app: &AppHandle, engine: &str, record: TaskRunRecord) {
+    let seconds = DateTime::parse_from_rfc3339(&record.started_at)
+        .ok()
+        .zip(DateTime::parse_from_rfc3339(&record.finished_at).ok())
+        .map(|(a, b)| (b - a).num_milliseconds() as f64 / 1000.0)
+        .unwrap_or(0.0);
+    if record.status == "ok" {
+        let preview: String = record.result.chars().take(200).collect::<String>();
+        log::info!(
+            "[scheduled] '{}' (id={}) finished ok on {} in {:.1}s ({} chars): {}",
+            record.task_name,
+            record.task_id,
+            engine,
+            seconds,
+            record.result.chars().count(),
+            preview.replace('\n', " ")
+        );
+    } else {
+        log::error!(
+            "[scheduled] '{}' (id={}) failed on {} in {:.1}s: {}",
+            record.task_name,
+            record.task_id,
+            engine,
+            seconds,
+            record.error.as_deref().unwrap_or("unknown error")
+        );
+    }
+    record_task_run(app, record);
+}
+
 /// Trailing path segment, for short notification bodies.
 fn basename(path: &str) -> String {
     std::path::Path::new(path)
@@ -7588,12 +7772,42 @@ fn basename(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
+/// Prefix a bot persona onto a prompt for engines that cannot take a system
+/// prompt natively (ACP agents have no system-prompt field in `session/new`).
+/// The user-visible message stays untouched — callers prefix only the copy
+/// they hand the agent, exactly like the rich-render contract appendix.
+fn with_persona_prefix(persona: Option<&str>, prompt: String) -> String {
+    match persona.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => format!("[BOT PERSONA]\n{}\n[/BOT PERSONA]\n\n{}", p, prompt),
+        None => prompt,
+    }
+}
+
+fn load_bots(app: &AppHandle) -> Vec<Bot> {
+    read_local_data_file_if_exists(app, BOTS_FILE, "bots")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn persist_bots(app: &AppHandle, bots: &[Bot]) -> Result<(), String> {
+    let path = local_data_file_path(app, BOTS_FILE, "bots")?;
+    let json = serde_json::to_string_pretty(bots)
+        .map_err(|e| format!("Failed to serialize bots: {}", e))?;
+    atomic_write(&path, &json).map_err(|e| format!("Failed to write bots: {}", e))
+}
+
 /// Outcome of a headless ACP turn (scheduled task / loop iteration).
 enum AcpHeadlessOutcome {
     Done(String),
     Stopped,
     Errored(String),
 }
+
+/// Recorded as the error of a scheduled run whose agent turn was cancelled
+/// before it finished (`AcpHeadlessOutcome::Stopped` carries no message).
+const STOPPED_RUN_ERROR: &str = "Stopped: the agent turn was cancelled before it finished";
 
 /// Run one headless ACP turn for a conversation id, reusing the same session
 /// map as interactive `send_message` (so a live session keeps its process and
@@ -7929,6 +8143,7 @@ async fn run_builtin_task_headless(
     conversation_id: String,
     started: DateTime<Utc>,
     title: String,
+    persona: Option<&str>,
 ) {
     use tauri_plugin_notification::NotificationExt;
 
@@ -7941,8 +8156,9 @@ async fn run_builtin_task_headless(
             .title(&title)
             .body(&error)
             .show();
-        record_task_run(
+        finish_task_run(
             &app,
+            "builtin",
             TaskRunRecord {
                 id: conversation_id.clone(),
                 task_id: task.id.clone(),
@@ -7953,6 +8169,7 @@ async fn run_builtin_task_headless(
                 status: "error".into(),
                 started_at: started.to_rfc3339(),
                 finished_at: Utc::now().to_rfc3339(),
+                error: Some(error),
             },
         );
         let _ = app.emit(
@@ -7967,14 +8184,16 @@ async fn run_builtin_task_headless(
     {
         Ok(path) => path.to_string_lossy().to_string(),
         Err(e) => {
+            let error = format!("Workspace unavailable: {e}");
             let _ = app
                 .notification()
                 .builder()
                 .title(&title)
-                .body(format!("Workspace unavailable: {}", e))
+                .body(&error)
                 .show();
-            record_task_run(
+            finish_task_run(
                 &app,
+                "builtin",
                 TaskRunRecord {
                     id: conversation_id.clone(),
                     task_id: task.id.clone(),
@@ -7985,6 +8204,7 @@ async fn run_builtin_task_headless(
                     status: "error".into(),
                     started_at: started.to_rfc3339(),
                     finished_at: Utc::now().to_rfc3339(),
+                    error: Some(error),
                 },
             );
             let _ = app.emit(
@@ -7997,8 +8217,12 @@ async fn run_builtin_task_headless(
     task.workspace = workspace;
     let mut session = BuiltinSession::new(
         &conversation_id,
-        None,
-        None,
+        // The task's model choice; None/empty falls back to the library default.
+        task.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty()),
+        persona,
         &task.workspace,
         &api_key,
         base_url.as_deref(),
@@ -8019,8 +8243,9 @@ async fn run_builtin_task_headless(
                 .title(&title)
                 .body(preview)
                 .show();
-            record_task_run(
+            finish_task_run(
                 &app,
+                "builtin",
                 TaskRunRecord {
                     id: conversation_id.clone(),
                     task_id: task.id.clone(),
@@ -8031,6 +8256,7 @@ async fn run_builtin_task_headless(
                     status: "ok".into(),
                     started_at: started.to_rfc3339(),
                     finished_at: finished.to_rfc3339(),
+                    error: None,
                 },
             );
             let _ = app.emit(
@@ -8045,8 +8271,9 @@ async fn run_builtin_task_headless(
                 .title(&title)
                 .body("Error: Pixie (built-in engine) returned an error event")
                 .show();
-            record_task_run(
+            finish_task_run(
                 &app,
+                "builtin",
                 TaskRunRecord {
                     id: conversation_id.clone(),
                     task_id: task.id.clone(),
@@ -8057,6 +8284,7 @@ async fn run_builtin_task_headless(
                     status: "error".into(),
                     started_at: started.to_rfc3339(),
                     finished_at: finished.to_rfc3339(),
+                    error: Some("Pixie (built-in engine) returned an error event".to_string()),
                 },
             );
             let _ = app.emit(
@@ -8066,15 +8294,15 @@ async fn run_builtin_task_headless(
         }
         Err(e) => {
             let message = e.to_string();
-            log::error!("[scheduled] builtin error for '{}': {}", task.name, message);
             let _ = app
                 .notification()
                 .builder()
                 .title(&title)
                 .body(format!("Error: {}", message))
                 .show();
-            record_task_run(
+            finish_task_run(
                 &app,
+                "builtin",
                 TaskRunRecord {
                     id: conversation_id.clone(),
                     task_id: task.id.clone(),
@@ -8085,6 +8313,7 @@ async fn run_builtin_task_headless(
                     status: "error".into(),
                     started_at: started.to_rfc3339(),
                     finished_at: finished.to_rfc3339(),
+                    error: Some(message),
                 },
             );
             let _ = app.emit(
@@ -8095,7 +8324,12 @@ async fn run_builtin_task_headless(
     }
 }
 
-async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation_id: String) {
+async fn run_task_headless(
+    app: AppHandle,
+    mut task: ScheduledTask,
+    conversation_id: String,
+    persona: Option<&str>,
+) {
     use tauri_plugin_notification::NotificationExt;
 
     let started = Utc::now();
@@ -8128,14 +8362,16 @@ async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation
     {
         Ok(path) => path.to_string_lossy().to_string(),
         Err(e) => {
+            let error = format!("Workspace unavailable: {e}");
             let _ = app
                 .notification()
                 .builder()
                 .title(&title)
-                .body(format!("Workspace unavailable: {}", e))
+                .body(&error)
                 .show();
-            record_task_run(
+            finish_task_run(
                 &app,
+                &task.engine,
                 TaskRunRecord {
                     id: conversation_id.clone(),
                     task_id: task.id.clone(),
@@ -8146,6 +8382,7 @@ async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation
                     status: "error".into(),
                     started_at: started.to_rfc3339(),
                     finished_at: Utc::now().to_rfc3339(),
+                    error: Some(error),
                 },
             );
             let _ = app.emit(
@@ -8158,7 +8395,7 @@ async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation
     task.workspace = workspace;
 
     if task.engine == "builtin" {
-        run_builtin_task_headless(app, task, conversation_id, started, title).await;
+        run_builtin_task_headless(app, task, conversation_id, started, title, persona).await;
         return;
     }
 
@@ -8169,15 +8406,21 @@ async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation
         let engine_id_owned = exec_engine.to_string();
         let conv = conversation_id.clone();
         let workspace_owned = task.workspace.clone();
-        let prompt_owned = task.prompt.clone();
+        let prompt_owned = with_persona_prefix(persona, task.prompt.clone());
         let app_for_run = app.clone();
+        let model_owned = task.model.clone();
         let result = run_acp_headless_turn(
             &app_for_run,
             &engine_id_owned,
             &conv,
             &prompt_owned,
             Some(workspace_owned.as_str()),
-            None, // ScheduledTask carries no per-task model choice yet
+            // The task's model choice becomes the session's initial config
+            // option (same contract as the interactive path).
+            model_owned
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty()),
             |_| {},
         )
         .await;
@@ -8195,8 +8438,9 @@ async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation
                     .title(&title)
                     .body(preview)
                     .show();
-                record_task_run(
+                finish_task_run(
                     &app,
+                    exec_engine,
                     TaskRunRecord {
                         id: conversation_id.clone(),
                         task_id: task.id.clone(),
@@ -8207,6 +8451,7 @@ async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation
                         status: "ok".into(),
                         started_at: started.to_rfc3339(),
                         finished_at: finished.to_rfc3339(),
+                        error: None,
                     },
                 );
                 let _ = app.emit(
@@ -8215,8 +8460,9 @@ async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation
                 );
             }
             AcpHeadlessOutcome::Stopped => {
-                record_task_run(
+                finish_task_run(
                     &app,
+                    exec_engine,
                     TaskRunRecord {
                         id: conversation_id.clone(),
                         task_id: task.id.clone(),
@@ -8227,6 +8473,7 @@ async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation
                         status: "error".into(),
                         started_at: started.to_rfc3339(),
                         finished_at: finished.to_rfc3339(),
+                        error: Some(STOPPED_RUN_ERROR.to_string()),
                     },
                 );
                 let _ = app.emit(
@@ -8235,19 +8482,15 @@ async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation
                 );
             }
             AcpHeadlessOutcome::Errored(message) => {
-                log::error!(
-                    "[scheduled] ACP turn failed for '{}': {}",
-                    task.name,
-                    message
-                );
                 let _ = app
                     .notification()
                     .builder()
                     .title(&title)
                     .body(format!("Error: {}", message))
                     .show();
-                record_task_run(
+                finish_task_run(
                     &app,
+                    exec_engine,
                     TaskRunRecord {
                         id: conversation_id.clone(),
                         task_id: task.id.clone(),
@@ -8258,6 +8501,7 @@ async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation
                         status: "error".into(),
                         started_at: started.to_rfc3339(),
                         finished_at: finished.to_rfc3339(),
+                        error: Some(message),
                     },
                 );
                 let _ = app.emit(
@@ -8271,11 +8515,6 @@ async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation
 
     // Not builtin and not a registry agent: the task names an engine that no
     // longer exists (removed native id with no ACP agent behind it).
-    log::error!(
-        "[scheduled] unknown engine '{}' for task '{}'",
-        task.engine,
-        task.name
-    );
     let message = format!("Unknown agent engine '{}'", task.engine);
     let _ = app
         .notification()
@@ -8283,8 +8522,9 @@ async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation
         .title(&title)
         .body(&message)
         .show();
-    record_task_run(
+    finish_task_run(
         &app,
+        &task.engine,
         TaskRunRecord {
             id: conversation_id.clone(),
             task_id: task.id.clone(),
@@ -8295,6 +8535,7 @@ async fn run_task_headless(app: AppHandle, mut task: ScheduledTask, conversation
             status: "error".into(),
             started_at: started.to_rfc3339(),
             finished_at: Utc::now().to_rfc3339(),
+            error: Some(message),
         },
     );
     let _ = app.emit(
@@ -8360,17 +8601,25 @@ async fn check_and_run_due_tasks(app: &AppHandle) {
         }
 
         // Advance next_run (and mark last_run) BEFORE spawning, persisted before the
-        // async run, so a crash or fast re-tick never double-fires.
+        // async run, so a crash or fast re-tick never double-fires. Anchored on
+        // the fire that just came due: see `compute_next_run_after_due`.
         task.last_run = Some(now.to_rfc3339());
-        task.next_run = compute_next_run(&task.schedule, now);
+        task.next_run = compute_next_run_after_due(&task.schedule, next, now);
         changed = true;
 
         let task_id = task.id.clone();
+        log::info!(
+            "[scheduled] firing '{}' (id={}, engine={}, workspace={})",
+            task.name,
+            task_id,
+            task.engine,
+            task.workspace
+        );
         let to_run = task.clone();
         let conversation_id = uuid::Uuid::new_v4().to_string();
         let app_for_run = app.clone();
         tauri::async_runtime::spawn(async move {
-            run_task_headless(app_for_run, to_run, conversation_id).await;
+            run_task_headless(app_for_run, to_run, conversation_id, None).await;
             running_tasks().lock().await.remove(&task_id);
         });
     }
@@ -8387,12 +8636,120 @@ async fn list_scheduled_tasks(app: AppHandle) -> Result<Vec<ScheduledTask>, Stri
     Ok(load_scheduled_tasks(&app))
 }
 
+/// A scheduled job created by an agent CLI (e.g. Claude Code's `CronCreate`)
+/// inside one of our workspaces, discovered by reading that workspace's own
+/// `.claude/scheduled_tasks.json`. Pixie does NOT execute these — the agent
+/// runtime that wrote them does. We surface them read-only in the Scheduled
+/// Tasks panel so agent-created jobs are not invisible to the user.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentCronTask {
+    pub id: String,
+    /// Raw 5-field cron expression, e.g. "3 9 * * *".
+    pub cron: String,
+    pub prompt: String,
+    /// Milliseconds since the epoch (the agent CLI's own `createdAt`).
+    pub created_at_ms: Option<u64>,
+    pub recurring: bool,
+    /// Workspace the job was found in.
+    pub workspace: String,
+}
+
+/// Parse one workspace's agent cron file (Claude Code schema:
+/// `{"tasks": [{id, cron, prompt, createdAt, recurring, …}]}`). Lenient by
+/// design: unknown fields are ignored, entries missing id/cron/prompt are
+/// skipped, and an unreadable file simply yields no jobs.
+fn parse_agent_cron_tasks(workspace: &str, text: &str) -> Vec<AgentCronTask> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(entries) = v.get("tasks").and_then(|t| t.as_array()) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|t| {
+            let id = t.get("id")?.as_str()?.to_string();
+            Some(AgentCronTask {
+                cron: t.get("cron")?.as_str()?.to_string(),
+                prompt: t.get("prompt")?.as_str()?.to_string(),
+                id,
+                created_at_ms: t.get("createdAt").and_then(|x| x.as_u64()),
+                recurring: t
+                    .get("recurring")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+                workspace: workspace.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Scan the given workspaces for agent-managed cron files and list every job
+/// found, newest first. Read-only: nothing here writes to the agent's files.
+#[tauri::command]
+async fn list_agent_cron_tasks(workspaces: Vec<String>) -> Result<Vec<AgentCronTask>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for ws in workspaces {
+        if ws.is_empty() || !seen.insert(ws.clone()) {
+            continue;
+        }
+        let file = std::path::Path::new(&ws)
+            .join(".claude")
+            .join("scheduled_tasks.json");
+        if let Ok(text) = tokio::fs::read_to_string(&file).await {
+            out.extend(parse_agent_cron_tasks(&ws, &text));
+        }
+    }
+    out.sort_by_key(|t| std::cmp::Reverse(t.created_at_ms));
+    Ok(out)
+}
+
+/// Remove one agent-created cron job from a workspace's
+/// `.claude/scheduled_tasks.json`. Used by the Scheduled Tasks panel's delete
+/// action, and after a successful "import into Pixie scheduled task". The file
+/// is edited as raw JSON so fields we don't model are preserved verbatim.
+/// Fails (and writes nothing) if the file or the job id doesn't exist.
+#[tauri::command]
+async fn delete_agent_cron_task(workspace: String, id: String) -> Result<(), String> {
+    let file = std::path::Path::new(&workspace)
+        .join(".claude")
+        .join("scheduled_tasks.json");
+    let text = tokio::fs::read_to_string(&file)
+        .await
+        .map_err(|e| format!("Agent cron file not readable ({}): {e}", file.display()))?;
+    let mut v: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| format!("Agent cron file is not valid JSON: {e}"))?;
+
+    let Some(tasks) = v.get_mut("tasks").and_then(|t| t.as_array_mut()) else {
+        return Err("Agent cron file has no tasks array".to_string());
+    };
+    let before = tasks.len();
+    tasks.retain(|t| t.get("id").and_then(|x| x.as_str()) != Some(id.as_str()));
+    if tasks.len() == before {
+        return Err(format!(
+            "Agent cron job '{id}' not found in {}",
+            file.display()
+        ));
+    }
+
+    let out = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+    // Blocking write in an async command is fine here: tiny file, rare action.
+    atomic_write(&file, &out)
+}
+
 #[tauri::command]
 async fn create_scheduled_task(
     app: AppHandle,
     mut task: ScheduledTask,
 ) -> Result<ScheduledTask, String> {
     validate_schedule(&task.schedule)?;
+    // Same check as `pixie task create`: the workspace must exist now, so a bad
+    // path fails here with an explanation instead of as an unexplained error at
+    // the scheduled time. The canonical path is what gets stored.
+    task.workspace = existing_directory_no_symlink(Path::new(&task.workspace), "Task workspace")?
+        .to_string_lossy()
+        .to_string();
     if task.id.is_empty() {
         task.id = uuid::Uuid::new_v4().to_string();
     }
@@ -8405,6 +8762,13 @@ async fn create_scheduled_task(
     let mut tasks = load_scheduled_tasks(&app);
     tasks.push(task.clone());
     persist_scheduled_tasks(&app, &tasks)?;
+    log::info!(
+        "[scheduled] task '{}' created (id={}, {} total, next_run={:?})",
+        task.name,
+        task.id,
+        tasks.len(),
+        task.next_run
+    );
     Ok(task)
 }
 
@@ -8472,11 +8836,18 @@ async fn run_scheduled_task_now(app: AppHandle, task_id: String) -> Result<Strin
     }
 
     let conversation_id = uuid::Uuid::new_v4().to_string();
+    log::info!(
+        "[scheduled] manual run of '{}' (id={}, engine={}, workspace={})",
+        task.name,
+        task_id,
+        task.engine,
+        task.workspace
+    );
     let app_for_run = app.clone();
     let conv_for_ret = conversation_id.clone();
     let task_id_for_run = task_id.clone();
     tauri::async_runtime::spawn(async move {
-        run_task_headless(app_for_run, task, conversation_id).await;
+        run_task_headless(app_for_run, task, conversation_id, None).await;
         running_tasks().lock().await.remove(&task_id_for_run);
     });
     Ok(conv_for_ret)
@@ -8485,6 +8856,225 @@ async fn run_scheduled_task_now(app: AppHandle, task_id: String) -> Result<Strin
 #[tauri::command]
 async fn list_task_runs(app: AppHandle) -> Result<Vec<TaskRunRecord>, String> {
     Ok(load_task_runs(&app))
+}
+
+// ---------------------------------------------------------------------------
+// Bots: persistence, CRUD, manual runs
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+async fn list_bots(app: AppHandle) -> Result<Vec<Bot>, String> {
+    Ok(load_bots(&app))
+}
+
+#[tauri::command]
+async fn create_bot(app: AppHandle, mut bot: Bot) -> Result<Bot, String> {
+    if bot.id.is_empty() {
+        bot.id = uuid::Uuid::new_v4().to_string();
+    }
+    if bot.name.trim().is_empty() {
+        return Err("Bot name must not be empty".into());
+    }
+    bot.created_at = default_created_at();
+    let mut bots = load_bots(&app);
+    bots.push(bot.clone());
+    persist_bots(&app, &bots)?;
+    Ok(bot)
+}
+
+#[tauri::command]
+async fn update_bot(app: AppHandle, bot: Bot) -> Result<(), String> {
+    if bot.name.trim().is_empty() {
+        return Err("Bot name must not be empty".into());
+    }
+    let mut bots = load_bots(&app);
+    if let Some(existing) = bots.iter_mut().find(|b| b.id == bot.id) {
+        *existing = bot;
+    } else {
+        return Err("Bot not found".into());
+    }
+    persist_bots(&app, &bots)
+}
+
+#[tauri::command]
+async fn delete_bot(app: AppHandle, bot_id: String) -> Result<(), String> {
+    let mut bots = load_bots(&app);
+    bots.retain(|b| b.id != bot_id);
+    persist_bots(&app, &bots)
+}
+
+/// Create a fresh dedicated workspace directory for a bot:
+/// `<data_dir>/bot_workspaces/<sanitized name>-<id8>`. Bots default to their
+/// own directory instead of reusing one of the user's existing workspaces, so
+/// an agent driving a bot never reaches files outside that bot's sandbox.
+#[tauri::command]
+async fn create_bot_workspace(app: AppHandle, name: String) -> Result<String, String> {
+    // Keep letters/digits (CJK included) and dashes; everything else folds to
+    // '-', then trim/cap so the directory name stays filesystem-friendly.
+    let folded: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let mut clean: String = folded.trim_matches('-').chars().take(32).collect();
+    if clean.is_empty() {
+        clean = "bot".to_string();
+    }
+    let id8 = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let dir = get_data_dir(&app)?
+        .join("bot_workspaces")
+        .join(format!("{clean}-{id8}"));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create bot workspace {}: {e}", dir.display()))?;
+    // Same symlink guard the run path applies to task workspaces.
+    let dir = ensure_directory_no_symlink(&dir, "Bot workspace")?;
+    // Seed the agent guidance files so bots learn the `pixie` CLI contract
+    // (scheduled tasks via `pixie task`, not their built-in cron tools).
+    write_bot_guidance_files(&dir);
+    Ok(dir.to_string_lossy().to_string())
+}
+
+/// Delimit the guidance block Pixie owns inside a bot workspace's `CLAUDE.md` /
+/// `AGENTS.md`. Only the text between the two markers is ever rewritten (see
+/// `merge_bot_guidance`), so whatever the agent or the user adds to those
+/// files — around or outside the block — survives restarts and upgrades.
+const BOT_GUIDANCE_BEGIN: &str = "<!-- pixie:bot-guidance:start -->";
+const BOT_GUIDANCE_END: &str = "<!-- pixie:bot-guidance:end -->";
+
+/// The guidance block seeded into each bot workspace's `CLAUDE.md` and
+/// `AGENTS.md` (the files agent CLIs auto-read), markers included. A release
+/// build names the currently-running binary so the `pixie install-cli`
+/// fallback instruction is copy-pasteable even when the CLI is not on PATH yet.
+fn bot_guidance_text() -> String {
+    // A debug build must not end up as the system `pixie` (it would shadow the
+    // release build's CLI), so its guidance names no binary to install.
+    let install_hint = if cfg!(debug_assertions) {
+        "If `pixie` is not found on PATH: this is a development build of Pixie.
+Do NOT install its binary as the system `pixie`. Tell the user to install the
+release build of Pixie, which provides the `pixie` command."
+            .to_string()
+    } else {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "pixie".to_string());
+        format!(
+            "If `pixie` is not found on PATH, tell the user to run this once:
+
+    {exe} install-cli"
+        )
+    };
+    format!(
+        r#"{BOT_GUIDANCE_BEGIN}
+# Pixie bot workspace
+
+You are an agent hosted by Pixie, a desktop app. This folder is your sandbox.
+
+## Scheduled / recurring tasks
+
+Manage the user's SCHEDULED TASKS with the `pixie` CLI. Do NOT use your
+built-in cron tools (CronCreate / CronList / CronDelete): Pixie's Scheduled
+Tasks panel and scheduler cannot see jobs stored in your own
+`.claude/scheduled_tasks.json`, and their results never reach the user's
+sidebar. Tasks created through `pixie task` run on Pixie's scheduler — the
+user sees them, edits them, and each run lands in the sidebar as a chat.
+
+    pixie task list [--json]
+    pixie task create --name "..." --workspace <dir> --prompt "..." \
+        (--daily HH:MM | --weekdays HH:MM | --every-minutes N | --every-hours N) \
+        [--engine ID] [--model ID] [--disabled]
+    pixie task enable <id> | pixie task disable <id>
+    pixie task delete <id>
+
+Use this workspace as `--workspace` unless the user says otherwise. The
+directory must already exist: `pixie task create` does not create it.
+
+When `--engine` is omitted, the task runs on the engine of the bot that owns
+this workspace.
+
+{install_hint}
+{BOT_GUIDANCE_END}
+"#
+    )
+}
+
+/// Put the guidance block into the current content of a guidance file without
+/// losing anything that is not ours. A missing file becomes just the block; a
+/// file without markers keeps all of its text and gets the block appended; a
+/// file that already has the block has exactly that block swapped for the new
+/// one. Merging the same block in again changes nothing, so startup re-seeds
+/// touch no file. An unterminated block (end marker missing) runs to the end
+/// of the file and is replaced as a whole.
+fn merge_bot_guidance(existing: Option<&str>, block: &str) -> String {
+    let Some(existing) = existing else {
+        return block.to_string();
+    };
+    let Some(begin) = existing.find(BOT_GUIDANCE_BEGIN) else {
+        // No block yet: keep everything that is there and append ours.
+        let mut merged = existing.trim_end().to_string();
+        if !merged.is_empty() {
+            merged.push_str("\n\n");
+        }
+        merged.push_str(block);
+        return merged;
+    };
+    let after_begin = begin + BOT_GUIDANCE_BEGIN.len();
+    let Some(end) = existing[after_begin..].find(BOT_GUIDANCE_END) else {
+        return format!("{}{}", &existing[..begin], block);
+    };
+    let after_end = after_begin + end + BOT_GUIDANCE_END.len();
+    // The end marker owns its line break; whatever follows stays as written.
+    let rest = &existing[after_end..];
+    let rest = rest
+        .strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'))
+        .unwrap_or(rest);
+    format!("{}{}{}", &existing[..begin], block, rest)
+}
+
+/// Best-effort merge of the guidance block into a workspace's guidance files;
+/// never fails the caller. A file is written only when its merged content
+/// differs from what is on disk, and never when it could not be read.
+fn write_bot_guidance_files(dir: &std::path::Path) {
+    let block = bot_guidance_text();
+    for name in ["CLAUDE.md", "AGENTS.md"] {
+        let path = dir.join(name);
+        let existing = match std::fs::read_to_string(&path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                log::warn!("[bots] guidance read failed for {}: {e}", path.display());
+                continue;
+            }
+        };
+        let merged = merge_bot_guidance(existing.as_deref(), &block);
+        if existing.as_deref() == Some(merged.as_str()) {
+            continue;
+        }
+        if let Err(e) = atomic_write(&path, &merged) {
+            log::warn!("[bots] guidance write failed for {}: {e}", path.display());
+        }
+    }
+}
+
+/// Startup hook: refresh the guidance block in every existing bot workspace so
+/// bots created before this feature — and a guidance text that changed between
+/// builds — stay current with the CLI contract. Only the marked block is
+/// touched; the rest of each file is the agent's (or the user's).
+fn ensure_bot_guidance_files(app: &AppHandle) {
+    for bot in load_bots(app) {
+        if bot.workspace.is_empty() {
+            continue;
+        }
+        let dir = std::path::PathBuf::from(&bot.workspace);
+        if dir.is_dir() {
+            write_bot_guidance_files(&dir);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10252,6 +10842,11 @@ pub fn run() {
                 }
             }
 
+            // --- Bot workspace guidance re-seed ---
+            // Keep every bot workspace's CLAUDE.md/AGENTS.md current with the
+            // `pixie` CLI contract (idempotent: only rewrites on drift).
+            ensure_bot_guidance_files(app.handle());
+
             // --- Scheduled tasks background loop ---
             // Tick every 60s and fire any enabled task whose next_run is due.
             let scheduler_handle = app.handle().clone();
@@ -10464,12 +11059,19 @@ pub fn run() {
             list_models,
             update_conversation_model,
             list_scheduled_tasks,
+            list_agent_cron_tasks,
+            delete_agent_cron_task,
             create_scheduled_task,
             update_scheduled_task,
             delete_scheduled_task,
             toggle_scheduled_task,
             run_scheduled_task_now,
             list_task_runs,
+            list_bots,
+            create_bot,
+            update_bot,
+            delete_bot,
+            create_bot_workspace,
             list_loop_tasks,
             create_loop_task,
             update_loop_task,
@@ -10520,6 +11122,263 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The exact JSON the frontend's `useScheduledTasks.create` sends to
+    /// `create_scheduled_task` (serde-rejecting this is the "missing field"
+    /// class of bug — the command body would never even run).
+    #[test]
+    fn create_scheduled_task_payload_from_frontend_deserializes() {
+        let wire = r#"{
+            "id": "",
+            "name": "测试任务-自测",
+            "workspace": "/tmp",
+            "prompt": "自测 payload",
+            "schedule": { "type": "daily_time", "hour": 14, "minute": 30 },
+            "enabled": true,
+            "engine": "builtin",
+            "next_run": null,
+            "last_run": null
+        }"#;
+        let task: ScheduledTask =
+            serde_json::from_str(wire).expect("frontend payload must deserialize");
+        assert_eq!(task.name, "测试任务-自测");
+        assert_eq!(task.workspace, "/tmp");
+        assert_eq!(
+            task.schedule,
+            ScheduleSpec::DailyTime {
+                hour: 14,
+                minute: 30
+            }
+        );
+        assert!(task.enabled);
+        assert_eq!(task.engine, "builtin");
+        assert_eq!(task.id, "");
+
+        // A payload without the explicit nulls/empty id (a sloppy caller)
+        // must also deserialize — the fields have serde defaults.
+        let minimal = r#"{"name":"x","workspace":"/tmp","prompt":"p","schedule":{"type":"every_n_minutes","minutes":5},"enabled":false}"#;
+        let task: ScheduledTask =
+            serde_json::from_str(minimal).expect("minimal payload must deserialize");
+        assert_eq!(task.engine, "builtin");
+        assert_eq!(task.next_run, None);
+    }
+
+    #[test]
+    fn persona_prefix_wraps_and_preserves_the_prompt() {
+        let prefixed = with_persona_prefix(Some("你是猫娘"), "hello world".into());
+        assert_eq!(
+            prefixed,
+            "[BOT PERSONA]\n你是猫娘\n[/BOT PERSONA]\n\nhello world"
+        );
+
+        // No persona / blank persona: the prompt passes through untouched.
+        assert_eq!(with_persona_prefix(None, "hello".into()), "hello");
+        assert_eq!(with_persona_prefix(Some("   "), "hello".into()), "hello");
+    }
+
+    #[test]
+    fn task_run_record_carries_the_failure_reason() {
+        // A record written before the field existed still loads.
+        let old: TaskRunRecord = serde_json::from_str(
+            r#"{"id":"c1","task_id":"t1","task_name":"n","workspace":"/tmp","prompt":"p",
+                "result":"","status":"error",
+                "started_at":"2026-12-20T15:37:32.403309+00:00",
+                "finished_at":"2026-12-20T15:37:32.409000+00:00"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.error, None);
+
+        // A failed run keeps its reason, and it round-trips through the file format.
+        let failed = TaskRunRecord {
+            error: Some("No Anthropic API key configured".to_string()),
+            ..old.clone()
+        };
+        let json = serde_json::to_string(&failed).unwrap();
+        assert!(json.contains(r#""error":"No Anthropic API key configured""#));
+        let loaded: Vec<TaskRunRecord> = serde_json::from_str(&format!("[{json}]")).unwrap();
+        assert_eq!(
+            loaded[0].error.as_deref(),
+            Some("No Anthropic API key configured")
+        );
+
+        // A successful run does not grow an `error` key (neither does any
+        // record without a reason — old files stay byte-identical on re-save).
+        let ok = TaskRunRecord {
+            status: "ok".to_string(),
+            error: None,
+            ..old
+        };
+        assert!(!serde_json::to_string(&ok).unwrap().contains(r#""error":"#));
+        let unexplained = TaskRunRecord { error: None, ..ok };
+        assert!(!serde_json::to_string(&unexplained)
+            .unwrap()
+            .contains(r#""error":"#));
+    }
+
+    #[test]
+    fn next_run_is_anchored_on_the_fire_that_came_due() {
+        fn utc(s: &str) -> DateTime<Utc> {
+            DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+        }
+
+        let every_minute = ScheduleSpec::EveryNMinutes { minutes: 1 };
+        // Created at :13.45 — the first fire is due one minute later.
+        let created = utc("2026-12-20T15:36:13.450000+00:00");
+        let first_due = utc(&compute_next_run(&every_minute, created).unwrap());
+        assert_eq!(first_due, created + chrono::Duration::minutes(1));
+
+        // The tick that fires it wakes 19s late (as observed end to end). The
+        // next fire stays on the grid instead of inheriting that delay …
+        let late_tick = first_due + chrono::Duration::seconds(19);
+        let next = utc(&compute_next_run_after_due(&every_minute, first_due, late_tick).unwrap());
+        assert_eq!(next, first_due + chrono::Duration::minutes(1));
+
+        // … so the following tick, only 5s late, still finds it due. Anchored
+        // on the tick clock it would have been 14s further out — and missed.
+        let next_tick = first_due + chrono::Duration::seconds(65);
+        assert!(
+            next <= next_tick,
+            "next fire {next} must be due at {next_tick}"
+        );
+        let now_anchored = utc(&compute_next_run(&every_minute, late_tick).unwrap());
+        assert!(now_anchored > next_tick);
+
+        // Several fires passed while nothing ticked (still under the skip
+        // threshold): they are not replayed; the first future one is kept.
+        let stalled = first_due + chrono::Duration::minutes(4);
+        let next = utc(&compute_next_run_after_due(&every_minute, first_due, stalled).unwrap());
+        assert_eq!(next, first_due + chrono::Duration::minutes(5));
+
+        // Same rule, hours.
+        let hourly = ScheduleSpec::EveryNHours { hours: 1 };
+        let due = utc("2026-12-20T15:00:00+00:00");
+        let next =
+            utc(
+                &compute_next_run_after_due(&hourly, due, due + chrono::Duration::seconds(19))
+                    .unwrap(),
+            );
+        assert_eq!(next, due + chrono::Duration::hours(1));
+
+        // Wall-clock schedules behave exactly as `compute_next_run` from the
+        // due instant: the next day's occurrence.
+        let daily = ScheduleSpec::DailyTime {
+            hour: 9,
+            minute: 30,
+        };
+        let due = utc(&compute_next_run(&daily, utc("2026-12-18T00:00:00+00:00")).unwrap());
+        let advanced =
+            compute_next_run_after_due(&daily, due, due + chrono::Duration::seconds(30)).unwrap();
+        let next = utc(&advanced);
+        assert_eq!(next, utc(&compute_next_run(&daily, due).unwrap()));
+        assert_eq!(next - due, chrono::Duration::days(1));
+    }
+
+    #[test]
+    fn guidance_block_keeps_what_is_not_ours() {
+        let block = bot_guidance_text();
+        // The block is delimited, top to bottom.
+        assert!(block.starts_with(BOT_GUIDANCE_BEGIN));
+        assert!(block.trim_end().ends_with(BOT_GUIDANCE_END));
+
+        // No file yet: just the block.
+        assert_eq!(merge_bot_guidance(None, &block), block);
+        assert_eq!(merge_bot_guidance(Some(""), &block), block);
+
+        // A file without the block keeps everything and gets it appended.
+        let mine = "# My notes\n\nKeep this line.\n";
+        let merged = merge_bot_guidance(Some(mine), &block);
+        assert!(merged.starts_with("# My notes\n\nKeep this line.\n\n"));
+        assert!(merged.ends_with(&block));
+        // Seeding again is a no-op.
+        assert_eq!(merge_bot_guidance(Some(&merged), &block), merged);
+
+        // Updated guidance replaces ONLY the block.
+        let newer = format!("{BOT_GUIDANCE_BEGIN}\nnew text\n{BOT_GUIDANCE_END}\n");
+        let updated = merge_bot_guidance(Some(&merged), &newer);
+        assert_eq!(updated, format!("# My notes\n\nKeep this line.\n\n{newer}"));
+
+        // Text after the block survives too, on its own line.
+        let with_tail = format!("{merged}\nWritten later.\n");
+        let updated = merge_bot_guidance(Some(&with_tail), &newer);
+        assert_eq!(
+            updated,
+            format!("# My notes\n\nKeep this line.\n\n{newer}\nWritten later.\n")
+        );
+
+        // An unterminated block (its end marker removed) is replaced to the end.
+        let truncated = format!("{BOT_GUIDANCE_BEGIN}\nold\n");
+        assert_eq!(merge_bot_guidance(Some(&truncated), &block), block);
+
+        // A development build must not hand out a command that would install
+        // its own binary as the system `pixie`.
+        if cfg!(debug_assertions) {
+            assert!(!block.contains("install-cli"), "{block}");
+        }
+    }
+
+    #[test]
+    fn guidance_files_keep_agent_edits_across_reseeds() {
+        // Canonical: atomic_write refuses a symlinked parent (macOS: /var).
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("pixie-guidance-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("CLAUDE.md"), "# The agent's own notes\n").unwrap();
+        // No AGENTS.md yet.
+
+        write_bot_guidance_files(&dir);
+        let claude = std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap();
+        assert!(claude.starts_with("# The agent's own notes\n\n"));
+        assert!(claude.ends_with(&bot_guidance_text()));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("AGENTS.md")).unwrap(),
+            bot_guidance_text()
+        );
+
+        // The agent adds to the file; the next startup's re-seed leaves it be.
+        let edited = format!("{claude}\n- learned today\n");
+        std::fs::write(dir.join("CLAUDE.md"), &edited).unwrap();
+        write_bot_guidance_files(&dir);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("CLAUDE.md")).unwrap(),
+            edited
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_cron_parser_reads_claude_code_files_leniently() {
+        // Real shape of a Claude Code per-project cron file (from a bot workspace).
+        let wire = r#"{
+            "tasks": [
+                {
+                    "id": "166ffdc0",
+                    "cron": "3 9 * * *",
+                    "prompt": "每日新闻推送",
+                    "createdAt": 1797321610071,
+                    "recurring": true,
+                    "maxAgeMs": 2592000000
+                },
+                { "id": "broken", "prompt": "no cron field — skipped" },
+                { "cron": "0 8 * * *", "prompt": "no id — skipped" }
+            ]
+        }"#;
+        let tasks = parse_agent_cron_tasks("/tmp/ws", wire);
+        assert_eq!(tasks.len(), 1, "only complete entries survive: {tasks:?}");
+        let t = &tasks[0];
+        assert_eq!(t.id, "166ffdc0");
+        assert_eq!(t.cron, "3 9 * * *");
+        assert_eq!(t.prompt, "每日新闻推送");
+        assert_eq!(t.created_at_ms, Some(1797321610071));
+        assert!(t.recurring);
+        assert_eq!(t.workspace, "/tmp/ws");
+
+        // Unparseable files and non-task JSON yield nothing, never an error.
+        assert!(parse_agent_cron_tasks("/tmp/ws", "not json at all").is_empty());
+        assert!(parse_agent_cron_tasks("/tmp/ws", r#"{"other": []}"#).is_empty());
+    }
 
     #[test]
     fn not_installed_message_names_the_agent_the_reason_and_the_fix() {
@@ -11913,6 +12772,62 @@ mod tests {
         let _ = std::fs::remove_file(&link_dir);
         let _ = std::fs::remove_dir_all(&real_dir);
         assert!(err.contains("symlink directory"));
+    }
+
+    /// A fresh directory outside any symlinked ancestor (macOS: `temp_dir()`
+    /// sits behind `/var`), removed when the test is done with it.
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("pixie-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn existing_directory_no_symlink_accepts_an_existing_directory() {
+        let root = scratch_dir("existing-dir");
+        std::fs::create_dir(root.join("nested")).unwrap();
+
+        let canonical =
+            existing_directory_no_symlink(&root.join("nested"), "Task workspace").unwrap();
+        assert_eq!(canonical, root.join("nested"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn existing_directory_no_symlink_refuses_a_missing_directory_and_creates_nothing() {
+        let root = scratch_dir("missing-dir");
+        let missing = root.join("missing").join("deeper");
+
+        let err = existing_directory_no_symlink(&missing, "Task workspace").unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+        // `ensure_directory_no_symlink` would have created it; this must not.
+        assert!(!root.join("missing").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_directory_no_symlink_refuses_a_symlinked_ancestor() {
+        let root = scratch_dir("existing-link");
+        let real_dir = root.join("real");
+        std::fs::create_dir_all(real_dir.join("nested")).unwrap();
+        let link_dir = root.join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        // The run-time check accepts an existing directory reached through a
+        // symlinked ancestor; the creation-time check does not.
+        assert!(ensure_directory_no_symlink(&link_dir.join("nested"), "Directory").is_ok());
+        let err =
+            existing_directory_no_symlink(&link_dir.join("nested"), "Task workspace").unwrap_err();
+
+        let _ = std::fs::remove_file(&link_dir);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(err.contains("symlink directory"), "{err}");
     }
 
     #[cfg(unix)]

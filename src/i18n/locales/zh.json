@@ -148,7 +148,10 @@
     "filterAll": "全部工作区",
     "filterAllHover": "筛选工作区（当前：全部）",
     "filterSelected": "筛选工作区（当前：{{name}}），点击更改",
-    "companionOrigin": "小精灵派发的任务"
+    "companionOrigin": "小精灵派发的任务",
+    "bots": "Bots",
+    "botConversation": "Bot:{{name}}",
+    "botsSection": "Bots"
   },
   "newAgent": {
     "engine": "引擎",
@@ -378,7 +381,16 @@
       "promptRequired": "提示词为必填项"
     },
     "toggleEnable": "启用",
-    "toggleDisable": "禁用"
+    "toggleDisable": "禁用",
+    "agentSection": "Agent 定时任务",
+    "agentHint": "由 agent(如 Claude Code)在工作区内创建,由 agent 自己执行——Pixie 仅在此展示。",
+    "agentNone": "这些工作区里没有 agent 创建的定时任务。",
+    "agentCronDaily": "每天 {{time}}",
+    "agentOneShot": "单次",
+    "agentImport": "导入",
+    "agentImportHint": "转为 Pixie 定时任务(由 Pixie 调度执行,结果会出现在侧栏)",
+    "agentNotImportable": "该 cron 表达式没有对应的 Pixie 调度类型,请在 agent 侧修改",
+    "agentDeleteConfirm": "从 agent 的任务文件中删除定时任务 \"{{id}}\"?"
   },
   "loops": {
     "title": "循环任务",
@@ -830,6 +842,27 @@
       "brainModelHint": "使用内置引擎 Pixie 的 API Key。小快模型即可 — 小精灵只做摘要。",
       "osNotifications": "同时发系统通知",
       "osNotificationsHint": "小精灵的气泡是主通道，始终开启。系统通知是可选备份，适合离开屏幕时使用。"
+    }
+  },
+  "bots": {
+    "title": "Bots",
+    "newBot": "新建 Bot",
+    "edit": "编辑 Bot",
+    "avatar": "头像",
+    "namePlaceholder": "Bot 名称",
+    "persona": "人格(Persona)",
+    "personaPlaceholder": "这个 bot 是谁?人格会作为 agent 的系统提示词注入(例如\"你是一名严谨的代码审查员,用中文回复\")…",
+    "workspace": "工作区",
+    "newWorkspace": "➕ 为 Bot 新建专属目录",
+    "newWorkspaceHint": "会在 Pixie 数据目录下为这个 bot 创建一个全新文件夹,agent 不会碰到你其他工作区的文件。",
+    "noBots": "还没有 bot。",
+    "chatOnly": "仅聊天",
+    "chat": "聊天",
+    "missingWorkspace": "工作区缺失:",
+    "deleteConfirm": "删除 bot\"{{name}}\"?聊天会话会保留。",
+    "errors": {
+      "nameRequired": "名称不能为空。",
+      "workspaceRequired": "工作区不能为空。"
     }
   }
 }

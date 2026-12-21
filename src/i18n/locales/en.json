@@ -148,7 +148,10 @@
     "filterAll": "All workspaces",
     "filterAllHover": "Filter by workspace (showing all)",
     "filterSelected": "Filter by workspace ({{name}}) — click to change",
-    "companionOrigin": "Dispatched by the pet"
+    "companionOrigin": "Dispatched by the pet",
+    "bots": "Bots",
+    "botConversation": "Bot: {{name}}",
+    "botsSection": "Bots"
   },
   "newAgent": {
     "engine": "Engine",
@@ -378,7 +381,16 @@
       "promptRequired": "Prompt is required"
     },
     "toggleEnable": "Enable",
-    "toggleDisable": "Disable"
+    "toggleDisable": "Disable",
+    "agentSection": "Agent cron jobs",
+    "agentHint": "Created by agents (e.g. Claude Code) inside their workspaces; the agent runs them itself — Pixie only displays them here.",
+    "agentNone": "No agent-created jobs in these workspaces.",
+    "agentCronDaily": "Daily at {{time}}",
+    "agentOneShot": "One-shot",
+    "agentImport": "Import",
+    "agentImportHint": "Convert into a Pixie scheduled task (Pixie will run it and results appear in the sidebar)",
+    "agentNotImportable": "This cron expression has no Pixie schedule equivalent — edit it in the agent CLI",
+    "agentDeleteConfirm": "Delete agent cron job \"{{id}}\" from the agent's task file?"
   },
   "loops": {
     "title": "Loops",
@@ -830,6 +842,27 @@
       "brainModelHint": "Uses the API key of Pixie, the built-in engine. Small fast models work best — the pet only summarizes.",
       "osNotifications": "Also send system notifications",
       "osNotificationsHint": "The pet's bubble is the main channel — always on. System (OS) notifications are an optional backup for when you're away from the screen."
+    }
+  },
+  "bots": {
+    "title": "Bots",
+    "newBot": "New Bot",
+    "edit": "Edit Bot",
+    "avatar": "Avatar",
+    "namePlaceholder": "Bot name",
+    "persona": "Persona",
+    "personaPlaceholder": "Who is this bot? Its persona is injected as the agent's system prompt (e.g. \"You are a meticulous code reviewer; reply in Chinese\")…",
+    "workspace": "Workspace",
+    "newWorkspace": "➕ New dedicated folder for this bot",
+    "newWorkspaceHint": "A fresh folder is created for this bot under Pixie's data directory — its agent never touches your other workspaces.",
+    "noBots": "No bots yet.",
+    "chatOnly": "Chat only (no schedule)",
+    "chat": "Chat",
+    "missingWorkspace": "Workspace missing: ",
+    "deleteConfirm": "Delete bot \"{{name}}\"? Its chat conversations are kept.",
+    "errors": {
+      "nameRequired": "Name is required.",
+      "workspaceRequired": "Workspace is required."
     }
   }
 }

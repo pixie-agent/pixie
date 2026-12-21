@@ -126,6 +126,18 @@ export interface Conversation {
   titleSource?: "user";
   /** Display name of the parent loop task (for sidebar grouping header). */
   loopTaskName?: string;
+  /** When present, this conversation chats with the bot of this id — the bot's
+   *  persona is injected on the first turn and the sidebar shows its avatar. */
+  botId?: string;
+  /** Display name of the parent bot (sidebar badge). */
+  botName?: string;
+  /** Persona stamped from the bot when the conversation was created. Sent to
+   *  the backend on the first turn of each fresh session (builtin: system
+   *  prompt at session creation; ACP: first-prompt prefix). Snapshotted at
+   *  creation — later persona edits apply to new bot conversations. */
+  botPersona?: string;
+  /** Bot avatar emoji, stamped at creation for the sidebar badge. */
+  botAvatar?: string;
   /** Product-level mode marker. Keeps specialized sessions stable even if users rename them. */
   mode?: "application-studio" | string;
   /** Application Studio workspace path. */
@@ -838,6 +850,8 @@ export interface ScheduledTask {
   /** Engine to use for this task. Defaults to 'builtin'. May hold a removed
    *  native id in older data; mapped to the ACP agent on read. */
   engine: AgentEngineId | string;
+  /** Model override for the engine. null/undefined = the engine's default. */
+  model?: string | null;
   /** ISO-8601 (UTC) of the next pending fire, or null when disabled. */
   next_run: string | null;
   /** ISO-8601 (UTC) of the last fire. */
@@ -853,8 +867,53 @@ export interface TaskRunRecord {
   prompt: string;
   result: string;
   status: "ok" | "error";
+  /** Why the run failed. Absent on successful runs and on records written
+   *  before the backend started recording it. */
+  error?: string | null;
   started_at: string;
   finished_at: string;
+}
+
+/** A cron job an agent CLI (e.g. Claude Code's CronCreate) wrote into a
+ *  workspace's own `.claude/scheduled_tasks.json`. Pixie does NOT run these —
+ *  the agent runtime that wrote them does — they are surfaced read-only in the
+ *  Scheduled Tasks panel so agent-created jobs stay visible. */
+export interface AgentCronTask {
+  id: string;
+  /** Raw 5-field cron expression, e.g. "3 9 * * *". */
+  cron: string;
+  prompt: string;
+  /** Milliseconds since the epoch (the agent CLI's own createdAt). */
+  created_at_ms?: number;
+  recurring: boolean;
+  /** Workspace the job was found in. */
+  workspace: string;
+}
+
+// ---------------------------------------------------------------------------
+// Bots
+// ---------------------------------------------------------------------------
+
+/** A bot: a named, personified agent you chat with — identity plus an engine
+ *  and a workspace. SEPARATE from ScheduledTask (a timed one-shot job with no
+ *  identity): bots are conversational entities, tasks are scheduled work.
+ *  The persona reaches the engine on the first turn of each fresh session
+ *  (builtin: system prompt; ACP: first-prompt prefix). */
+export interface Bot {
+  id: string;
+  name: string;
+  /** Optional emoji avatar shown in the sidebar and the bots panel. */
+  avatar?: string | null;
+  /** Persona text — injected as the engine system prompt (builtin) or
+   *  prefixed onto the first prompt of a fresh session (ACP). */
+  persona: string;
+  /** Workspace folder path (= WorkspaceState.id/path). Agent CWD. */
+  workspace: string;
+  /** Engine to use. Defaults to 'builtin'. May hold a removed native id in
+   *  older data; mapped to the ACP agent on read. */
+  engine: AgentEngineId | string;
+  /** ISO-8601 (UTC) creation timestamp. */
+  created_at: string;
 }
 
 // ---------------------------------------------------------------------------
