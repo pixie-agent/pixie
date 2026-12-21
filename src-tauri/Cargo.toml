@@ -81,3 +81,9 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSWorkspace",
     "NSUserActivity",
 ] }
+
+# Canonical paths without the `\\?\` verbatim prefix. A task's workspace is
+# stored canonically when the task is created, and the frontend compares it as
+# a plain string with the workspace list.
+[target.'cfg(windows)'.dependencies]
+dunce = "1.0"

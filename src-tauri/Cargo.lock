@@ -3347,6 +3347,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "directories",
+ "dunce",
  "futures-util",
  "jieba-rs",
  "libc",
