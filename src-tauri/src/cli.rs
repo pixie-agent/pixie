@@ -569,7 +569,7 @@ fn install_cli(force: bool) -> ! {
 }
 
 #[cfg(not(unix))]
-fn install_cli() -> ! {
+fn install_cli(_force: bool) -> ! {
     eprintln!("install-cli is not supported on this platform yet");
     std::process::exit(1);
 }
