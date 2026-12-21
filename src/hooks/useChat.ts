@@ -1629,7 +1629,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     engine?: AgentEngineId,
     model?: string,
     metadata?: Partial<
-      Pick<Conversation, "mode" | "applicationPath" | "templateId" | "origin" | "interaction">
+      Pick<Conversation, "mode" | "applicationPath" | "templateId" | "origin" | "interaction" | "botId" | "botName" | "botPersona" | "botAvatar">
     >,
   ) => {
     // Reuse an existing draft (unbound, no messages) instead of stacking a
@@ -1647,6 +1647,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
             !c.applicationPath &&
             !c.templateId &&
             !c.origin &&
+            !c.botId &&
             c.interaction !== "terminal" &&
             !generatingIdsRef.current.has(c.id),
         );
@@ -1986,6 +1987,18 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       // commits, and must resume rather than re-spawn fresh over the same id.
       if (currentConv?.freshSession) currentConv.freshSession = undefined;
 
+      // Persona for engines that take one: bot conversations carry their
+      // bot's persona (snapshotted at creation); other conversations get the
+      // global system prompt. Only sent on a FRESH session's first turn —
+      // builtin consumes it at session creation, ACP prefixes it onto the
+      // prompt, and both would re-apply it mid-conversation otherwise.
+      const wantsPersona = forceFresh || !isContinue;
+      const personaText = wantsPersona
+        ? currentConv?.botPersona !== undefined
+          ? currentConv.botPersona.trim() || undefined
+          : getConfig().systemPrompt?.trim() || undefined
+        : undefined;
+
       // Ensure backend cwd matches the conversation's workspace before spawning.
       await invoke("set_active_workspace", { path: wsId }).catch(() => {});
 
@@ -1997,6 +2010,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
           isContinue,
           model: convModel,
           sessionId: externalSessionId,
+          ...(personaText ? { persona: personaText } : {}),
           // Omit when empty so the backend's Option<Vec> deserializes to None.
           ...(images && images.length > 0 ? { images } : {}),
         });
@@ -2235,8 +2249,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         {
           id: generateId(),
           role: "assistant",
+          // A failed run shows the reason the backend recorded, when it has one.
           content:
             run.result ||
+            run.error ||
             (run.status === "error" ? i18n.t("common.failed") : i18n.t("common.noOutput")),
           timestamp: finishedMs,
           status: run.status === "error" ? "error" : "done",

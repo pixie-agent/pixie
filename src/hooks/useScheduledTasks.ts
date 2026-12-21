@@ -58,6 +58,7 @@ export function useScheduledTasks() {
       prompt: string;
       schedule: ScheduledTask["schedule"];
       enabled: boolean;
+      model?: string | null;
     }) => {
       const task = await invoke<ScheduledTask>("create_scheduled_task", {
         task: { id: "", next_run: null, last_run: null, ...input },

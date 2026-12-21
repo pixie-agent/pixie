@@ -148,7 +148,10 @@
     "filterAll": "すべてのワークスペース",
     "filterAllHover": "ワークスペースで絞り込み（現在：すべて）",
     "filterSelected": "ワークスペースで絞り込み（{{name}}）— クリックで変更",
-    "companionOrigin": "ペットから依頼されたタスク"
+    "companionOrigin": "ペットから依頼されたタスク",
+    "bots": "ボット",
+    "botConversation": "ボット:{{name}}",
+    "botsSection": "ボット"
   },
   "newAgent": {
     "engine": "エンジン",
@@ -378,7 +381,16 @@
       "promptRequired": "プロンプトは必須です"
     },
     "toggleEnable": "有効化",
-    "toggleDisable": "無効化"
+    "toggleDisable": "無効化",
+    "agentSection": "Agentのcronジョブ",
+    "agentHint": "エージェント(Claude Code など)がワークスペース内に作成し、エージェント自身が実行します。Pixieは表示のみ行います。",
+    "agentNone": "これらのワークスペースにAgentが作成したジョブはありません。",
+    "agentCronDaily": "毎日 {{time}}",
+    "agentOneShot": "単発",
+    "agentImport": "読み込む",
+    "agentImportHint": "Pixieの定期タスクに変換します(Pixieが実行し、結果はサイドバーに表示されます)",
+    "agentNotImportable": "このcron式はPixieのスケジュール種別に変換できません。エージェント側で編集してください",
+    "agentDeleteConfirm": "エージェントのタスクファイルからcronジョブ \"{{id}}\" を削除しますか?"
   },
   "loops": {
     "title": "ループ",
@@ -830,6 +842,27 @@
       "brainModelHint": "組み込みエンジン Pixie の API キーを使用します。ペットは要約のみなので小さい高速モデルが最適です。",
       "osNotifications": "システム通知も送る",
       "osNotificationsHint": "ピクシーのバブルがメインで常時オン。システム通知は離席時用のオプションです。"
+    }
+  },
+  "bots": {
+    "title": "ボット",
+    "newBot": "新規ボット",
+    "edit": "ボットを編集",
+    "avatar": "アバター",
+    "namePlaceholder": "ボット名",
+    "persona": "ペルソナ",
+    "personaPlaceholder": "このボットは誰ですか?ペルソナはエージェントのシステムプロンプトとして注入されます(例:「君は厳密なコードレビュアーです」)…",
+    "workspace": "ワークスペース",
+    "newWorkspace": "➕ このボット用の専用フォルダを新規作成",
+    "newWorkspaceHint": "Pixie のデータディレクトリ内にこのボット専用の新規フォルダを作成します。エージェントは他のワークスペースに触れません。",
+    "noBots": "ボットはまだありません。",
+    "chatOnly": "チャットのみ",
+    "chat": "チャット",
+    "missingWorkspace": "ワークスペースが見つかりません:",
+    "deleteConfirm": "ボット「{{name}}」を削除しますか?チャット会話は保持されます。",
+    "errors": {
+      "nameRequired": "名前は必須です。",
+      "workspaceRequired": "ワークスペースは必須です。"
     }
   }
 }

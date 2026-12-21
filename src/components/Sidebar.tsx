@@ -18,6 +18,7 @@ interface SidebarProps {
   onDelete: (id: string, workspaceId: string) => void;
   onRename: (id: string, newTitle: string) => void;
   onOpenSettings: () => void;
+  onOpenBots: () => void;
   onOpenTasks: () => void;
   onOpenLoops: () => void;
   onOpenSkills: () => void;
@@ -329,6 +330,89 @@ function LoopGroup({
   );
 }
 
+function BotGroup({
+  group,
+  activeId,
+  generatingIds,
+  onSelect,
+  onDelete,
+}: {
+  group: { botId: string; botName: string; avatar?: string; entries: ConversationEntry[] };
+  activeId: string | null;
+  generatingIds: Set<string>;
+  onSelect: (id: string, workspaceId: string) => void;
+  onDelete: (id: string, workspaceId: string) => void;
+}) {
+  const { t, currentLanguage } = useTranslation();
+  const [expanded, setExpanded] = useState(true);
+
+  return (
+    <div className="mb-1">
+      <button
+        onClick={() => setExpanded((v) => !v)}
+        className="w-full flex items-center gap-1.5 px-2 py-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
+      >
+        <svg
+          width="10" height="10" viewBox="0 0 10 10" fill="none"
+          className={`shrink-0 transition-transform ${expanded ? "rotate-90" : ""}`}
+        >
+          <path d="M3 2l4 3-4 3" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+        <span className="shrink-0 text-[13px] leading-none">{group.avatar || "🤖"}</span>
+        <span className="font-medium truncate">{group.botName}</span>
+        <span className="opacity-60">· {group.entries.length}</span>
+      </button>
+      {expanded && (
+        <div className="pl-3">
+          {group.entries.map((entry) => {
+            const conv = entry.conversation;
+            const isActive = conv.id === activeId;
+            const isGenerating = generatingIds.has(conv.id);
+            return (
+              <div
+                key={conv.id}
+                onClick={() => onSelect(conv.id, entry.workspaceId)}
+                className={`
+                  group flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer mb-0.5
+                  transition-colors
+                  ${isActive
+                    ? "bg-[var(--bg-tertiary)] text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]/40"
+                  }
+                `}
+              >
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    {isGenerating && (
+                      <span className="shrink-0 w-2 h-2 rounded-full bg-green-400 animate-pulse" title={t('sidebar.generating')} />
+                    )}
+                    <p className="text-sm truncate leading-tight">{conv.title}</p>
+                  </div>
+                  <p className="text-[10px] mt-0.5 opacity-60 truncate flex items-center gap-1.5">
+                    <EngineBadge engine={conv.engine} />
+                    <span className="opacity-60">·</span>
+                    <span>{formatRelativeTime(conv.updatedAt, t, currentLanguage)}</span>
+                  </p>
+                </div>
+                <button
+                  onClick={(e) => { e.stopPropagation(); onDelete(conv.id, entry.workspaceId); }}
+                  className="shrink-0 p-1 rounded opacity-0 group-hover:opacity-100 hover:bg-red-500/20 text-red-400 transition-all"
+                  title={t('sidebar.deleteConversation')}
+                  aria-label={t('sidebar.deleteConversation')}
+                >
+                  <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor">
+                    <path d="M4.5 2h5a.5.5 0 010 1h-5a.5.5 0 010-1zM3 4h8l-.7 8.4a1 1 0 01-1 .9H4.7a1 1 0 01-1-.9L3 4zm2.5 2v5M7 6v5M8.5 6v5" stroke="currentColor" strokeWidth="1" fill="none" strokeLinecap="round" />
+                  </svg>
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function EntryList({
   entries,
   workspaces,
@@ -336,8 +420,7 @@ function EntryList({
   activeId,
   generatingIds,
   onSelect,
-  onDelete,
-  onRename,
+  onDelete,  onRename,
 }: {
   entries: ConversationEntry[];
   workspaces: WorkspaceState[];
@@ -381,6 +464,7 @@ export default function Sidebar({
   onDelete,
   onRename,
   onOpenSettings,
+  onOpenBots,
   onOpenTasks,
   onOpenLoops,
   onOpenSkills,
@@ -398,6 +482,7 @@ export default function Sidebar({
 
   const [historyExpanded, setHistoryExpanded] = useState(false);
   const [loopsExpanded, setLoopsExpanded] = useState(true);
+  const [botsExpanded, setBotsExpanded] = useState(true);
   /** Manual workspace filter for the conversation list: null = all. */
   const [filterWorkspaceId, setFilterWorkspaceId] = useState<string | null>(null);
   const [wsFilterOpen, setWsFilterOpen] = useState(false);
@@ -463,10 +548,11 @@ export default function Sidebar({
     return list;
   }, [entries, search, workspaces, filterWorkspaceId]);
 
-  const { activeEntries, historyEntries, loopGroups } = useMemo(() => {
+  const { activeEntries, historyEntries, loopGroups, botGroups } = useMemo(() => {
     const active: ConversationEntry[] = [];
     const history: ConversationEntry[] = [];
     const loopIterMap = new Map<string, { taskName: string; taskId: string; entries: ConversationEntry[] }>();
+    const botConvMap = new Map<string, { botName: string; avatar?: string; entries: ConversationEntry[] }>();
 
     for (const entry of filtered) {
       // Loop iteration conversations are grouped separately.
@@ -479,6 +565,21 @@ export default function Sidebar({
           loopIterMap.set(key, {
             taskId: key,
             taskName: entry.conversation.loopTaskName ?? key,
+            entries: [entry],
+          });
+        }
+        continue;
+      }
+      // Bot conversations are grouped separately from plain agent chats.
+      if (entry.conversation.botId) {
+        const key = entry.conversation.botId;
+        const existing = botConvMap.get(key);
+        if (existing) {
+          existing.entries.push(entry);
+        } else {
+          botConvMap.set(key, {
+            botName: entry.conversation.botName ?? key,
+            avatar: entry.conversation.botAvatar ?? undefined,
             entries: [entry],
           });
         }
@@ -512,10 +613,27 @@ export default function Sidebar({
       return bLatest - aLatest;
     });
 
+    // Bot groups: most recently active bot first.
+    const botGroupList: { botId: string; botName: string; avatar?: string; entries: ConversationEntry[] }[] = [];
+    for (const [botId, data] of botConvMap) {
+      botGroupList.push({
+        botId,
+        botName: data.botName,
+        avatar: data.avatar,
+        entries: sortEntries(data.entries, generatingIds),
+      });
+    }
+    botGroupList.sort((a, b) => {
+      const aLatest = a.entries[0]?.conversation.updatedAt ?? 0;
+      const bLatest = b.entries[0]?.conversation.updatedAt ?? 0;
+      return bLatest - aLatest;
+    });
+
     return {
       activeEntries: sortEntries(active, generatingIds),
       historyEntries: sortEntries(history, generatingIds),
       loopGroups: groups,
+      botGroups: botGroupList,
     };
   }, [filtered, generatingIds, loopTasks]);
 
@@ -652,6 +770,22 @@ export default function Sidebar({
                 </div>
               )}
 
+              {/* Bot conversation groups — kept apart from plain agent chats */}
+              {botGroups.length > 0 && (
+                <div className="mb-2">
+                  <SectionHeader
+                    label={t('sidebar.botsSection')}
+                    count={botGroups.reduce((s, g) => s + g.entries.length, 0)}
+                    collapsible
+                    expanded={botsExpanded}
+                    onToggle={() => setBotsExpanded((v) => !v)}
+                  />
+                  {botsExpanded && botGroups.map((group) => (
+                    <BotGroup key={group.botId} group={group} activeId={activeId} generatingIds={generatingIds} onSelect={onSelect} onDelete={onDelete} />
+                  ))}
+                </div>
+              )}
+
               {historyEntries.length > 0 && (
                 <div>
                   <SectionHeader
@@ -717,6 +851,17 @@ export default function Sidebar({
               <path d="M7 4v3l2 1.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
             {t('sidebar.tasks')}
+          </button>
+          <button
+            onClick={onOpenBots}
+            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs transition-colors"
+          >
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+              <rect x="2.5" y="3.5" width="9" height="7" rx="1.5" stroke="currentColor" strokeWidth="1.2" />
+              <path d="M5.5 7h3M7 5.5v3" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+              <path d="M5 2h4" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+            </svg>
+            {t('sidebar.bots')}
           </button>
           <button
             onClick={onOpenApplications}
