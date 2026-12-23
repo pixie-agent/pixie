@@ -92,7 +92,7 @@ pnpm tauri build --debug --bundles app # a quick debug .app / executable
 ## Usage
 
 1. **Create a digital human** — On the home screen, pick a role template (or start from scratch). The wizard asks for a look and a name, a persona, and what the digital human runs on and where it works; **Create and start chatting** opens a conversation with it. `Ctrl/Cmd + D` does the same from anywhere.
-2. **Chat** — Click a starting question or type a message and press `Enter`. Its conversations are listed under its name in the sidebar; the home screen resumes the latest one or starts a new one. The pencil button in the header (or **Edit** on an empty conversation) opens it for changes; the title underneath renames the conversation.
+2. **Chat** — Click a starting question or type a message and press `Enter`. Its conversations are listed under its name in the sidebar; the home screen resumes the latest one or starts a new one. Pixie opens on this screen every time it starts. The pencil button in the header (or **Edit** on an empty conversation) opens it for changes; the title underneath renames the conversation.
 3. **Add a workspace** — Sidebar → workspace switcher → *Add workspace*, then pick a folder. This is the agent's working directory (project, notes, ops scripts, anything on disk).
 4. **Choose an engine** — Use the **Engine** dropdown in the sidebar (default for new sessions) or rely on each conversation's bound engine.
 5. **Start an agent** — Type a message and press `Enter`. The first message starts a new session; later messages resume it.

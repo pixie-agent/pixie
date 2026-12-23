@@ -893,16 +893,14 @@ export function useChat(engineModelConfigs: EngineModelConfigs, bots: Bot[]) {
       rebuildConversationIndex(conversations, convIndexRef.current);
       setAllConversations(conversations);
 
-      const convs = activeWorkspaceId ? (conversations[activeWorkspaceId] ?? []) : [];
-      if (convs.length > 0) {
-        setActiveId(convs[0].id);
-      } else {
-        const flat = flattenConversations(conversations);
-        if (flat.length > 0) {
-          setActiveId(flat[0].conversation.id);
-          setActiveWorkspaceId(flat[0].workspaceId);
-        }
-      }
+      // Startup opens no conversation, whatever the history: the main column
+      // is the digital-human home (the gallery, or the first-run guide), and
+      // the sidebar and its cards open a conversation on request. This used
+      // to open the active workspace's first conversation — putting a
+      // returning user straight back into an old chat, below the digital
+      // humans — and, failing that, the first conversation found anywhere,
+      // switching the active workspace to it. The active workspace is now
+      // left as configured.
       setLoaded(true);
     };
     ensureDefault();
