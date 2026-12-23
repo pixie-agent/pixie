@@ -21,6 +21,7 @@ Use Pixie for programming, office documents, data analysis, news, writing — wh
 
 ## Highlights
 
+- **Digital humans** — Give an agent a name, a look and a persona. Pick a role template (coding buddy, writing coach, English coach, …) and you are chatting within a minute; each digital human keeps its own conversations, opening line and suggested questions.
 - **Pluggable engines** — Pick an engine per session. Claude Code and Cursor Agent are supported today; the backend is built to add more.
 - **Multi-workspace agents** — Add any number of folders as workspaces. Each becomes the agent's working directory, and many sessions can stream in parallel.
 - **Live agent activity** — Streaming markdown with syntax highlighting, real-time tool-call cards, extended-thinking text (engine-dependent), and token / cost / duration readouts.
@@ -90,20 +91,23 @@ pnpm tauri build --debug --bundles app # a quick debug .app / executable
 
 ## Usage
 
-1. **Add a workspace** — Sidebar → workspace switcher → *Add workspace*, then pick a folder. This is the agent's working directory (project, notes, ops scripts, anything on disk).
-2. **Choose an engine** — Use the **Engine** dropdown in the sidebar (default for new sessions) or rely on each conversation's bound engine.
-3. **Start an agent** — Type a message and press `Enter`. The first message starts a new session; later messages resume it.
-4. **Watch it work** — Tool calls, results, thinking text, and usage update live beneath the reply.
-5. **Open the workspace panel** — Toggle the panel in the header for files, diffs, terminal, and previews when you need them.
-6. **Skills & plugins** — Click ✨ in the composer to pick a `/skill` invocation, or open **Skills** in the sidebar to manage plugin marketplaces. Works with any engine that follows the Claude agent skills standard (Claude Code, Cursor, etc.).
-7. **Automate** — **Scheduled Tasks** runs prompts on a timer. Completed runs appear in the sidebar and notify you.
-8. **Change language** — Open **Settings** and select your preferred language (English, 简体中文, or 日本語).
+1. **Create a digital human** — On the home screen, pick a role template (or start from scratch). The wizard asks for a look and a name, a persona, and what the digital human runs on and where it works; **Create and start chatting** opens a conversation with it. `Ctrl/Cmd + D` does the same from anywhere.
+2. **Chat** — Click a starting question or type a message and press `Enter`. Its conversations are listed under its name in the sidebar; the home screen resumes the latest one or starts a new one. The pencil button in the header (or **Edit** on an empty conversation) opens it for changes; the title underneath renames the conversation.
+3. **Add a workspace** — Sidebar → workspace switcher → *Add workspace*, then pick a folder. This is the agent's working directory (project, notes, ops scripts, anything on disk).
+4. **Choose an engine** — Use the **Engine** dropdown in the sidebar (default for new sessions) or rely on each conversation's bound engine.
+5. **Start an agent** — Type a message and press `Enter`. The first message starts a new session; later messages resume it.
+6. **Watch it work** — Tool calls, results, thinking text, and usage update live beneath the reply.
+7. **Open the workspace panel** — Toggle the panel in the header for files, diffs, terminal, and previews when you need them.
+8. **Skills & plugins** — Click ✨ in the composer to pick a `/skill` invocation, or open **Skills** in the sidebar to manage plugin marketplaces. Works with any engine that follows the Claude agent skills standard (Claude Code, Cursor, etc.).
+9. **Automate** — **Scheduled Tasks** runs prompts on a timer. Completed runs appear in the sidebar and notify you.
+10. **Change language** — Open **Settings** and select your preferred language (English, 简体中文, or 日本語).
 
 ### Keyboard shortcuts
 
 | Action | Shortcut |
 | --- | --- |
 | New chat | `Ctrl/Cmd + N` |
+| New digital human | `Ctrl/Cmd + D` |
 | Toggle sidebar | `Ctrl/Cmd + B` |
 | Toggle settings | `Ctrl/Cmd + ,` |
 | Search knowledge base | `Ctrl/Cmd + K` |

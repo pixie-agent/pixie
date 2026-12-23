@@ -36,6 +36,7 @@ import type {
   TaskRunRecord,
   LoopTask,
   LoopIterationRecord,
+  Bot,
 } from "../types";
 import {
   AGENT_ENGINES,
@@ -46,6 +47,7 @@ import {
 } from "../types";
 import { ACP_AGENTS_CHANGED_EVENT } from "./useAcpAgents";
 import { getConfig, getHistory, setHistory, updateConfig } from "../lib/storage";
+import { botPrompt } from "../lib/humans";
 
 function basename(p: string): string {
   const norm = p.replace(/\\/g, "/");
@@ -584,7 +586,7 @@ function historyEntriesFromConversations(all: Record<string, Conversation[]>): C
   return entries;
 }
 
-export function useChat(engineModelConfigs: EngineModelConfigs) {
+export function useChat(engineModelConfigs: EngineModelConfigs, bots: Bot[]) {
   const [workspaces, setWorkspaces] = useState<WorkspaceState[]>([]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
   const [allConversations, setAllConversations] = useState<Record<string, Conversation[]>>({});
@@ -637,6 +639,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   const unlistenRefs = useRef<Array<() => void>>([]);
   const activeIdRef = useRef<string | null>(activeId);
   const allConversationsRef = useRef(allConversations);
+  /** Latest digital-human list, read by `sendMessage` (never during render):
+   *  the first turn of a fresh session takes the digital human's CURRENT
+   *  prompt, not the snapshot stamped when the conversation was created. */
+  const botsRef = useRef(bots);
   /** Latest activity-sorted workspace list, for callbacks that must stay
    *  referentially stable while streaming (see resolveTargetWorkspace). */
   const sortedWorkspacesRef = useRef<WorkspaceState[]>([]);
@@ -747,6 +753,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   useEffect(() => {
     messageQueuesRef.current = messageQueues;
   }, [messageQueues]);
+
+  useEffect(() => {
+    botsRef.current = bots;
+  }, [bots]);
 
   useEffect(() => {
     allConversationsRef.current = allConversations;
@@ -1629,7 +1639,19 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     engine?: AgentEngineId,
     model?: string,
     metadata?: Partial<
-      Pick<Conversation, "mode" | "applicationPath" | "templateId" | "origin" | "interaction" | "botId" | "botName" | "botPersona" | "botAvatar">
+      Pick<
+        Conversation,
+        | "mode"
+        | "applicationPath"
+        | "templateId"
+        | "origin"
+        | "interaction"
+        | "botId"
+        | "botName"
+        | "botPersona"
+        | "botAvatar"
+        | "title"
+      >
     >,
   ) => {
     // Reuse an existing draft (unbound, no messages) instead of stacking a
@@ -1725,6 +1747,12 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     setError(null);
   }, []);
 
+  /** Show no conversation: the main column becomes the digital-human home.
+   *  Whatever is generating keeps running in the background. */
+  const clearActiveConversation = useCallback(() => {
+    setActiveId(null);
+  }, []);
+
   const renameConversation = useCallback((id: string, newTitle: string) => {
     const wsId = findWorkspaceForConversation(allConversationsRef.current, id, convIndexRef);
     if (!wsId) return;
@@ -1735,6 +1763,28 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       ),
     }));
     // Title is persisted via the debounced history save (setHistory in the persist effect).
+  }, []);
+
+  /** A digital human was renamed or given a new avatar. Conversations carry
+   *  its name and avatar as a snapshot (they outlive it), so every one of them
+   *  is re-stamped and stays in step with the sidebar and the home cards. */
+  const restampBot = useCallback((bot: Pick<Bot, "id" | "name" | "avatar">) => {
+    setAllConversations((prev) => {
+      let changed = false;
+      const next: Record<string, Conversation[]> = {};
+      for (const [wsId, convs] of Object.entries(prev)) {
+        const stamped = convs.map((conv) => {
+          const avatar = bot.avatar ?? undefined;
+          if (conv.botId !== bot.id || (conv.botName === bot.name && conv.botAvatar === avatar)) {
+            return conv;
+          }
+          return { ...conv, botName: bot.name, botAvatar: avatar };
+        });
+        changed ||= stamped.some((conv, i) => conv !== convs[i]);
+        next[wsId] = stamped;
+      }
+      return changed ? next : prev;
+    });
   }, []);
 
   const setConversationModel = useCallback((id: string, model: string | undefined) => {
@@ -1987,16 +2037,25 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       // commits, and must resume rather than re-spawn fresh over the same id.
       if (currentConv?.freshSession) currentConv.freshSession = undefined;
 
-      // Persona for engines that take one: bot conversations carry their
-      // bot's persona (snapshotted at creation); other conversations get the
-      // global system prompt. Only sent on a FRESH session's first turn —
-      // builtin consumes it at session creation, ACP prefixes it onto the
-      // prompt, and both would re-apply it mid-conversation otherwise.
+      // Persona for engines that take one: a digital human's conversation
+      // gets that digital human's prompt, other conversations the global
+      // system prompt. Only sent on a FRESH session's first turn — builtin
+      // consumes it at session creation, ACP prefixes it onto the prompt, and
+      // both would re-apply it mid-conversation otherwise.
       const wantsPersona = forceFresh || !isContinue;
+      // The prompt is read from the digital human as it is NOW, so an edit
+      // made before the first turn — or before an explicit session reset —
+      // applies to this conversation. The snapshot stamped at creation is
+      // the fallback for a digital human that has since been deleted.
+      const liveBot = currentConv?.botId
+        ? botsRef.current.find((b) => b.id === currentConv.botId)
+        : undefined;
       const personaText = wantsPersona
-        ? currentConv?.botPersona !== undefined
-          ? currentConv.botPersona.trim() || undefined
-          : getConfig().systemPrompt?.trim() || undefined
+        ? liveBot
+          ? botPrompt(liveBot, i18n.t.bind(i18n))
+          : currentConv?.botPersona !== undefined
+            ? currentConv.botPersona.trim() || undefined
+            : getConfig().systemPrompt?.trim() || undefined
         : undefined;
 
       // Ensure backend cwd matches the conversation's workspace before spawning.
@@ -2489,7 +2548,9 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     addWorkspacePath,
     createConversation,
     switchConversation,
+    clearActiveConversation,
     renameConversation,
+    restampBot,
     setConversationModel,
     setConversationEngine,
     setConversationInteraction,

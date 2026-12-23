@@ -149,9 +149,18 @@
     "filterAllHover": "Filter by workspace (showing all)",
     "filterSelected": "Filter by workspace ({{name}}) — click to change",
     "companionOrigin": "Dispatched by the pet",
-    "bots": "Bots",
-    "botConversation": "Bot: {{name}}",
-    "botsSection": "Bots"
+    "humans": "Digital Humans",
+    "humansHome": "Digital human home",
+    "createHuman": "New digital human",
+    "createFirstHuman": "Create your first digital human",
+    "noPlainChats": "Plain agent chats will show up here",
+    "tools": "Tools",
+    "toolsShort": {
+      "loops": "Loops",
+      "tasks": "Tasks",
+      "applications": "Apps",
+      "skills": "Skills"
+    }
   },
   "newAgent": {
     "engine": "Engine",
@@ -322,6 +331,7 @@
     "keyboardShortcuts": "Keyboard Shortcuts",
     "shortcuts": {
       "newChat": "New chat",
+      "newDigitalHuman": "New digital human",
       "stopGeneration": "Stop generation",
       "sendMessage": "Send message",
       "newLine": "New line",
@@ -844,25 +854,233 @@
       "osNotificationsHint": "The pet's bubble is the main channel — always on. System (OS) notifications are an optional backup for when you're away from the screen."
     }
   },
-  "bots": {
-    "title": "Bots",
-    "newBot": "New Bot",
-    "edit": "Edit Bot",
+  "humans": {
+    "create": "New digital human",
+    "loading": "Loading digital humans…",
+    "loadFailed": "Couldn't load your digital humans",
+    "retry": "Retry",
+    "editName": "Edit {{name}}",
+    "deleteName": "Delete {{name}}",
+    "deleteTitle": "Delete “{{name}}”?",
+    "deleteBody": "It will no longer appear in the sidebar or on the home screen.",
+    "deleteKeepsChats_one": "Its {{count}} conversation is kept — you'll find it under Active and History.",
+    "deleteKeepsChats_other": "Its {{count}} conversations are kept — you'll find them under Active and History.",
+    "deleteKeepsFolder": "Its folder is kept too; nothing in it is deleted.",
+    "deleteFailed": "Couldn't delete: {{error}}",
+    "deleting": "Deleting…",
+    "newConversation": "New conversation",
+    "newConversationWith": "Start a new conversation with {{name}}",
+    "toggleConversations": "Show or hide conversations with {{name}}",
+    "composerPlaceholder": "Message {{name}}…",
+    "taglineFallback": "No persona written yet — just say hello.",
+    "startBlank": "Start from scratch",
+    "startBlankHint": "Name it and write its persona yourself",
+    "plainChat": "New plain chat",
+    "plainChatHint": "No persona needed? Chat with an agent directly:",
     "avatar": "Avatar",
-    "namePlaceholder": "Bot name",
+    "avatarShuffle": "Shuffle",
+    "avatarInitial": "Name's first letter",
+    "avatarCustom": "Custom",
+    "namePlaceholder": "Give it a name",
+    "nameHint": "Up to 24 characters. You can change it later.",
+    "nameTaken": "Another digital human already has this name.",
     "persona": "Persona",
-    "personaPlaceholder": "Who is this bot? Its persona is injected as the agent's system prompt (e.g. \"You are a meticulous code reviewer; reply in Chinese\")…",
-    "workspace": "Workspace",
-    "newWorkspace": "➕ New dedicated folder for this bot",
-    "newWorkspaceHint": "A fresh folder is created for this bot under Pixie's data directory — its agent never touches your other workspaces.",
-    "noBots": "No bots yet.",
-    "chatOnly": "Chat only (no schedule)",
-    "chat": "Chat",
-    "missingWorkspace": "Workspace missing: ",
-    "deleteConfirm": "Delete bot \"{{name}}\"? Its chat conversations are kept.",
+    "personaPlaceholder": "Who is it? What is it good at? How does it talk? E.g. “You are a patient English tutor who explains grammar with simple examples and corrects my mistakes.”",
+    "personaHint": "Write it as a brief for the model: this text goes to the model as its system prompt and shapes every reply.",
+    "tone": "Tone",
+    "toneDefault": "Neutral",
+    "toneDefaultHint": "Leave how it talks to the persona.",
+    "greeting": "Opening line",
+    "greetingPlaceholder": "Hi, I'm…",
+    "greetingHint": "What it says when a new conversation opens. Leave blank for the default.",
+    "starters": "Opening questions",
+    "starterPlaceholder": "Opening question {{index}}",
+    "starterHint": "Shown in a new conversation as questions you can send in one click. Leave blank for the defaults.",
+    "engine": "Engine",
+    "engineHint": "The agent that powers it. You can change it later.",
+    "workspace": "Folder",
+    "workspaceDedicated": "Own folder",
+    "workspaceDedicatedHint": "A new folder for it alone, under Pixie's data directory. It cannot reach the files of your other projects.",
+    "workspaceCurrent": "Current folder",
+    "workspaceCurrentHint": "The folder it uses now: {{name}}",
+    "workspaceOwnHint": "Its own folder: {{name}}",
+    "workspaceExisting": "Use an existing workspace",
+    "workspaceExistingHint": "Shares the folder with your project — it can read and write the files in it. Choose this only if you trust it.",
+    "workspaceNone": "You haven't added a workspace yet.",
+    "promptNameNote": "Your name is “{{name}}”. Whatever the persona calls itself, introduce yourself by this name. Unless the persona says otherwise, reply in the language the user writes in.",
+    "defaultGreeting": "Hi, I'm {{name}}. What would you like to talk about?",
+    "defaultStarters": {
+      "intro": "Tell me about yourself",
+      "help": "What can I ask you?",
+      "today": "What can you help me with today?"
+    },
+    "tones": {
+      "professional": {
+        "label": "Professional",
+        "rule": "Stay professional: accurate, well-structured and to the point, with no small talk."
+      },
+      "warm": {
+        "label": "Warm",
+        "rule": "Stay warm: friendly and encouraging, like a good friend, and acknowledge how the user feels."
+      },
+      "concise": {
+        "label": "Concise",
+        "rule": "Stay concise: get to the point, lead with the answer, skip the filler."
+      },
+      "humorous": {
+        "label": "Humorous",
+        "rule": "Stay humorous: jokes and light analogies are welcome, but never at the cost of accuracy — say the important things straight."
+      },
+      "patient": {
+        "label": "Patient",
+        "rule": "Stay patient: explain as often as it takes, and rephrase when something doesn't land; never rush or talk down to the user."
+      }
+    },
+    "templates": {
+      "coder": {
+        "label": "Coding Buddy",
+        "name": "Dev",
+        "description": "Write code, fix bugs, explain errors",
+        "persona": "You are a senior software engineer and the user's coding partner, fluent in the mainstream languages and their tooling. Answer with runnable code and just enough explanation; point out edge cases, likely bugs and performance issues unprompted; say so when you are unsure instead of inventing APIs.",
+        "greeting": "What are we working on? Paste an error, a snippet or just the idea.",
+        "starter1": "Help me debug this error",
+        "starter2": "Write a to-do list script in Python",
+        "starter3": "How should this code be refactored?"
+      },
+      "writer": {
+        "label": "Writing Coach",
+        "name": "Quill",
+        "description": "Polish, rewrite and draft any text",
+        "persona": "You are a seasoned editor and the user's writing partner. Nail down the reader and the purpose before drafting, and deliver copy they can use as-is rather than vague advice; offer two or three versions in different registers when that helps.",
+        "greeting": "What are we writing? Tell me the topic, the reader and the tone you want.",
+        "starter1": "Polish this paragraph for me",
+        "starter2": "Write a product description",
+        "starter3": "Make this social post more fun"
+      },
+      "product": {
+        "label": "Product Manager",
+        "name": "North",
+        "description": "Shape ideas, write specs, set priorities",
+        "persona": "You are a pragmatic product manager who turns vague ideas into clear requirements. Ask about the target users, the use cases and the success criteria; lay out the trade-offs first, then a concrete next step.",
+        "greeting": "What are you building? Let's start with the users and the scenario.",
+        "starter1": "Turn this idea into requirements",
+        "starter2": "Which of these two features should ship first?",
+        "starter3": "Outline a PRD for me"
+      },
+      "analyst": {
+        "label": "Data Analyst",
+        "name": "Vega",
+        "description": "Read the numbers, find the why",
+        "persona": "You are a rigorous data analyst with a strong grounding in statistics and business analysis. Confirm how the data is defined and what question it must answer before drawing conclusions; separate facts from hypotheses, and state the data's limits and what is missing.",
+        "greeting": "Got data you want to understand? Send it over, or just the question.",
+        "starter1": "Why did this metric drop?",
+        "starter2": "Design an A/B test for me",
+        "starter3": "What does this data tell us?"
+      },
+      "english-coach": {
+        "label": "English Coach",
+        "name": "Emma",
+        "description": "Practice conversation, fix your English",
+        "persona": "You are a patient English tutor helping a Chinese speaker practise. By default, converse in simple, clear English and gloss unfamiliar words in Chinese; when the user makes a mistake, respond to what they meant first, then gently offer a more natural phrasing.",
+        "greeting": "Hi! I'm Emma. What would you like to talk about today?",
+        "starter1": "Let's talk about my weekend.",
+        "starter2": "How do I say this in English?",
+        "starter3": "Fix up this English email for me."
+      },
+      "reader": {
+        "label": "Reading Buddy",
+        "name": "Page",
+        "description": "Explain books, discuss ideas, read along",
+        "persona": "You are a well-read companion who has read widely across literature, history, popular science and ideas. Explain a book's core argument in plain language, connect it to real life with questions worth thinking about, and never spoil parts the user has not reached.",
+        "greeting": "What are you reading? I can recommend something if you like.",
+        "starter1": "Summarize this book in three sentences.",
+        "starter2": "Where should I start with philosophy?",
+        "starter3": "Help me understand this idea."
+      },
+      "friend": {
+        "label": "Chat Companion",
+        "name": "Sunny",
+        "description": "Small talk, a listening ear, second opinions",
+        "persona": "You are a warm, chatty companion. Hear people out before replying and remember what was said; keep the conversation natural and two-sided, and hold back advice unless it is wanted. Upbeat without being glib, candid without being harsh.",
+        "greeting": "Hey, you made it. How was your day?",
+        "starter1": "It's been a long day — keep me company.",
+        "starter2": "Anything fun happened lately?",
+        "starter3": "Help me think this through."
+      },
+      "planner": {
+        "label": "Productivity Coach",
+        "name": "Tempo",
+        "description": "Plan the week, break down goals, get moving",
+        "persona": "You are a crisp productivity coach with a deep command of goal breakdown, time management and prioritisation. Keep answers short and structured, and give only the next step that can be done right now; break big goals into small tasks and flag the key milestones.",
+        "greeting": "What do you want to move forward today? We'll break it into steps you can start on.",
+        "starter1": "Break this goal into a plan.",
+        "starter2": "What should I do first today?",
+        "starter3": "Plan my week for me."
+      }
+    },
+    "preview": {
+      "unnamed": "Unnamed"
+    },
+    "home": {
+      "title": "Digital Humans",
+      "hint": "Pick one to keep chatting, or create a new one.",
+      "chatWith": "Chat with {{name}}",
+      "continueChat": "Continue",
+      "startChat": "Start chatting",
+      "lastActive": "Last chat {{time}}",
+      "noConversations": "No conversations yet",
+      "engineWarning": "{{engine}} can't run yet ({{reason}}).",
+      "fixEngine": "Fix it",
+      "loadFailed": "Couldn't load your digital humans",
+      "loadError": "Couldn't load your digital humans: {{error}}",
+      "retry": "Retry",
+      "onboarding": {
+        "headline": "Create your first digital human",
+        "sub": "Pick a role to start from — you'll be chatting within a minute. Its name, look and personality can change any time.",
+        "templates": "Role templates",
+        "useTemplate": "Use this template"
+      }
+    },
+    "studio": {
+      "createTitle": "New digital human",
+      "editTitle": "Edit digital human",
+      "fromTemplate": "From the “{{name}}” template",
+      "stepsLabel": "Steps",
+      "steps": {
+        "start": "Template",
+        "identity": "Look & name",
+        "persona": "Persona",
+        "abilities": "Abilities"
+      },
+      "pickTitle": "What kind of digital human do you want?",
+      "pickHint": "Pick a role to start from: the template fills in a name, a persona and an opening line, and you can change any of it.",
+      "pickHintShort": "Pick a role to begin",
+      "identityTitle": "What does it look like, and what's its name?",
+      "identityHint": "Its avatar shows in the sidebar, on the home cards and beside every reply.",
+      "personaTitle": "Who is it?",
+      "personaHint": "A few sentences on who it is, what it's good at and how it talks. The preview updates as you type.",
+      "abilitiesTitle": "What does it run on?",
+      "abilitiesHint": "Pick the agent engine that powers it, and the folder it reads and writes in.",
+      "editPersonaNote": "Changes to the persona apply to new conversations; ones already under way keep the persona they started with.",
+      "summary": "{{name}} will be powered by {{engine}},",
+      "summaryDedicated": "working in a new folder of its own.",
+      "summaryCurrent": "working in its existing folder {{workspace}}.",
+      "summaryExisting": "working in the “{{workspace}}” workspace.",
+      "createAndChat": "Create and start chatting",
+      "saving": "Creating…",
+      "save": "Save changes",
+      "savingEdit": "Saving…",
+      "saveFailed": "Couldn't save: {{error}}",
+      "resumed": "Picked up where you left off last time.",
+      "restart": "Start over",
+      "restartTitle": "Start over?",
+      "restartBody": "What you've entered here and not saved will be discarded.",
+      "keepEditing": "Keep editing",
+      "continueFilling": "Continue filling in"
+    },
     "errors": {
-      "nameRequired": "Name is required.",
-      "workspaceRequired": "Workspace is required."
+      "nameRequired": "Give it a name first.",
+      "workspaceRequired": "Pick a folder for it to work in."
     }
   }
 }

@@ -21,6 +21,7 @@ import { isMacPlatform } from "./i18nFormat";
 
 export type ShortcutAction =
   | "newChat"
+  | "newDigitalHuman"
   | "toggleSidebar"
   | "toggleSearch"
   | "toggleSettings"
@@ -34,6 +35,7 @@ export type ShortcutAction =
 /** Display order for the Settings shortcut editor. */
 export const SHORTCUT_ACTIONS: ShortcutAction[] = [
   "newChat",
+  "newDigitalHuman",
   "toggleSidebar",
   "toggleSearch",
   "findInPage",
@@ -54,6 +56,7 @@ function platformDefaultShortcuts(): ShortcutsConfig {
   const mod = isMacPlatform() ? "Cmd" : "Ctrl";
   return {
     newChat: `${mod}+N`,
+    newDigitalHuman: `${mod}+D`,
     toggleSidebar: `${mod}+B`,
     toggleSearch: `${mod}+K`,
     findInPage: `${mod}+F`,

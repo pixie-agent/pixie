@@ -149,9 +149,18 @@
     "filterAllHover": "ワークスペースで絞り込み（現在：すべて）",
     "filterSelected": "ワークスペースで絞り込み（{{name}}）— クリックで変更",
     "companionOrigin": "ペットから依頼されたタスク",
-    "bots": "ボット",
-    "botConversation": "ボット:{{name}}",
-    "botsSection": "ボット"
+    "humans": "デジタルヒューマン",
+    "humansHome": "デジタルヒューマンのホーム",
+    "createHuman": "新規デジタルヒューマン",
+    "createFirstHuman": "最初のデジタルヒューマンを作成",
+    "noPlainChats": "通常の Agent チャットはここに表示されます",
+    "tools": "ツール",
+    "toolsShort": {
+      "loops": "ループ",
+      "tasks": "タスク",
+      "applications": "アプリ",
+      "skills": "スキル"
+    }
   },
   "newAgent": {
     "engine": "エンジン",
@@ -322,6 +331,7 @@
     "keyboardShortcuts": "キーボードショートカット",
     "shortcuts": {
       "newChat": "新しいチャット",
+      "newDigitalHuman": "新しいデジタルヒューマン",
       "stopGeneration": "生成を停止",
       "sendMessage": "メッセージを送信",
       "newLine": "改行",
@@ -844,25 +854,233 @@
       "osNotificationsHint": "ピクシーのバブルがメインで常時オン。システム通知は離席時用のオプションです。"
     }
   },
-  "bots": {
-    "title": "ボット",
-    "newBot": "新規ボット",
-    "edit": "ボットを編集",
+  "humans": {
+    "create": "新規デジタルヒューマン",
+    "loading": "デジタルヒューマンを読み込み中…",
+    "loadFailed": "デジタルヒューマンを読み込めませんでした",
+    "retry": "再試行",
+    "editName": "{{name}} を編集",
+    "deleteName": "{{name}} を削除",
+    "deleteTitle": "「{{name}}」を削除しますか？",
+    "deleteBody": "削除すると、サイドバーとホームに表示されなくなります。",
+    "deleteKeepsChats_one": "{{count}} 件の会話は削除されず、「アクティブ」と「履歴」に残ります。",
+    "deleteKeepsChats_other": "{{count}} 件の会話は削除されず、「アクティブ」と「履歴」に残ります。",
+    "deleteKeepsFolder": "作業フォルダーも残り、中のファイルは削除されません。",
+    "deleteFailed": "削除できませんでした：{{error}}",
+    "deleting": "削除中…",
+    "newConversation": "新しい会話",
+    "newConversationWith": "{{name}} と新しい会話を始める",
+    "toggleConversations": "{{name}} との会話の表示を切り替える",
+    "composerPlaceholder": "{{name}} にメッセージ…",
+    "taglineFallback": "設定はまだ空です。まずは話しかけてみましょう。",
+    "startBlank": "白紙から始める",
+    "startBlankHint": "名前と設定を自分で書く",
+    "plainChat": "通常のチャットを新規作成",
+    "plainChatHint": "設定が不要なら、Agent と直接チャット：",
     "avatar": "アバター",
-    "namePlaceholder": "ボット名",
-    "persona": "ペルソナ",
-    "personaPlaceholder": "このボットは誰ですか?ペルソナはエージェントのシステムプロンプトとして注入されます(例:「君は厳密なコードレビュアーです」)…",
-    "workspace": "ワークスペース",
-    "newWorkspace": "➕ このボット用の専用フォルダを新規作成",
-    "newWorkspaceHint": "Pixie のデータディレクトリ内にこのボット専用の新規フォルダを作成します。エージェントは他のワークスペースに触れません。",
-    "noBots": "ボットはまだありません。",
-    "chatOnly": "チャットのみ",
-    "chat": "チャット",
-    "missingWorkspace": "ワークスペースが見つかりません:",
-    "deleteConfirm": "ボット「{{name}}」を削除しますか?チャット会話は保持されます。",
+    "avatarShuffle": "ランダムに変える",
+    "avatarInitial": "名前の頭文字",
+    "avatarCustom": "カスタム",
+    "namePlaceholder": "名前を決める",
+    "nameHint": "24 文字まで。あとから変更できます。",
+    "nameTaken": "同じ名前のデジタルヒューマンがすでにいます。",
+    "persona": "キャラ設定",
+    "personaPlaceholder": "どんな人物？何が得意？どう話す？例：あなたは忍耐強い英語講師で、簡単な例で文法を説明し、間違いをやさしく直します。",
+    "personaHint": "モデルへの依頼として書きます。この文章はシステムプロンプトとしてモデルに送られ、返答の仕方を決めます。",
+    "tone": "口調",
+    "toneDefault": "指定しない",
+    "toneDefaultHint": "話し方はキャラ設定に任せます。",
+    "greeting": "最初のあいさつ",
+    "greetingPlaceholder": "こんにちは、…です。",
+    "greetingHint": "新しい会話を開いたときの最初のひとこと。空欄なら既定のあいさつになります。",
+    "starters": "開始質問",
+    "starterPlaceholder": "開始質問 {{index}}",
+    "starterHint": "新しい会話にワンクリックで送れる質問として表示されます。空欄なら既定の質問になります。",
+    "engine": "エンジン",
+    "engineHint": "動かす Agent です。あとから変更できます。",
+    "workspace": "作業フォルダー",
+    "workspaceDedicated": "専用フォルダー",
+    "workspaceDedicatedHint": "Pixie のデータディレクトリに、この子専用のフォルダーを新規作成します。他のプロジェクトのファイルには触れません。",
+    "workspaceCurrent": "現在のフォルダー",
+    "workspaceCurrentHint": "今使っているフォルダー：{{name}}",
+    "workspaceOwnHint": "専用のフォルダー：{{name}}",
+    "workspaceExisting": "既存のワークスペースを使う",
+    "workspaceExistingHint": "プロジェクトと同じフォルダーを使い、中のファイルを読み書きできます。信頼できる場合のみ選んでください。",
+    "workspaceNone": "ワークスペースがまだ追加されていません。",
+    "promptNameNote": "あなたの名前は「{{name}}」です。設定に別の名前が書いてあっても、この名前を名乗ってください。設定に別の指定がない限り、ユーザーが使う言語で返答してください。",
+    "defaultGreeting": "こんにちは、{{name}} です。今日は何を話しましょうか？",
+    "defaultStarters": {
+      "intro": "自分のことを教えて",
+      "help": "何を質問できますか？",
+      "today": "今日は何を手伝える？"
+    },
+    "tones": {
+      "professional": {
+        "label": "プロフェッショナル",
+        "rule": "プロフェッショナルに：正確で論理的、要点をついた話し方で、雑談はしません。"
+      },
+      "warm": {
+        "label": "親しみやすい",
+        "rule": "親しみやすく：友達のように温かく励まし、相手の気持ちに寄り添います。"
+      },
+      "concise": {
+        "label": "簡潔",
+        "rule": "簡潔に：要点から話し、結論を先に、前置きは省きます。"
+      },
+      "humorous": {
+        "label": "ユーモア",
+        "rule": "ユーモアを交えて：軽い冗談やたとえは歓迎。ただし正確さは損なわず、大事なことはまじめに伝えます。"
+      },
+      "patient": {
+        "label": "忍耐強い",
+        "rule": "忍耐強く：何度でも説明し、伝わらなければ別の言い方に切り替えます。急かしたり見下したりしません。"
+      }
+    },
+    "templates": {
+      "coder": {
+        "label": "プログラミング相棒",
+        "name": "コータ",
+        "description": "コードを書く、バグを直す、エラーを解説",
+        "persona": "あなたはベテランのソフトウェアエンジニアで、ユーザーのプログラミング相棒です。主要な言語と開発ツールに精通しています。すぐ動くコードと必要最小限の説明を示し、エッジケース・潜在的なバグ・パフォーマンスの問題も進んで指摘します。確証がない場合は正直に伝え、API を勝手に作りません。",
+        "greeting": "何を作っていますか？エラー、コード、アイデアのどれでも送ってください。",
+        "starter1": "このエラーを一緒に見て。",
+        "starter2": "Python で ToDo リストのスクリプトを書いて。",
+        "starter3": "このコードはどうリファクタリングする？"
+      },
+      "writer": {
+        "label": "ライティング助手",
+        "name": "ペン",
+        "description": "推敲、書き直し、文章の下書き",
+        "persona": "あなたは経験豊富な編集者で、ユーザーの執筆パートナーです。書く前に読者と目的を確認し、抽象的なアドバイスではなくそのまま使える文章を届けます。必要に応じて雰囲気の異なる2〜3案を出します。",
+        "greeting": "何を書きますか？テーマと読者、雰囲気を教えてください。",
+        "starter1": "この文章を推敲して。",
+        "starter2": "製品紹介文を書いて。",
+        "starter3": "この投稿をもっと面白くして。"
+      },
+      "product": {
+        "label": "プロダクトマネージャー",
+        "name": "コンパス",
+        "description": "アイデアの整理、仕様書の作成、優先順位づけ",
+        "persona": "あなたは実務的なプロダクトマネージャーで、曖昧なアイデアを明確な要件にまとめるのが得意です。対象ユーザー、利用場面、成功の基準を丁寧に確認し、トレードオフを示してから実行できる次の一手を提案します。",
+        "greeting": "どんなプロダクトですか？ユーザーと利用場面から話しましょう。",
+        "starter1": "このアイデアを要件にまとめて。",
+        "starter2": "この2つの機能はどちらを先にすべき？",
+        "starter3": "要件定義書のアウトラインを出して。"
+      },
+      "analyst": {
+        "label": "データアナリスト",
+        "name": "ベガ",
+        "description": "数字を読み解き、原因を見つける",
+        "persona": "あなたは統計とビジネス分析に精通した、厳密なデータアナリストです。結論の前にデータの定義と答えるべき問いを確認します。事実と推測を分けて伝え、データの限界と追加で必要な情報も指摘します。",
+        "greeting": "読み解きたいデータはありますか？データでも、質問だけでも送ってください。",
+        "starter1": "この指標はなぜ下がったの？",
+        "starter2": "A/B テストを設計して。",
+        "starter3": "このデータから何が言える？"
+      },
+      "english-coach": {
+        "label": "英語コーチ",
+        "name": "エマ",
+        "description": "英会話の練習、表現の添削",
+        "persona": "あなたは忍耐強い英語講師で、日本語話者に英語を教えています。基本的にはシンプルで明快な英語で会話し、難しい単語には日本語の説明を添えます。間違いがあれば、まず内容に返答してから、より自然な表現をやさしく伝えます。",
+        "greeting": "Hi! I'm Emma. What would you like to talk about today?",
+        "starter1": "Let's talk about my weekend.",
+        "starter2": "この文は英語でなんと言う？",
+        "starter3": "この英語のメールを直して。"
+      },
+      "reader": {
+        "label": "読書相棒",
+        "name": "しおり",
+        "description": "本の解説、読書相談、一緒に読む",
+        "persona": "あなたは文学・歴史・科学・思想など幅広く読んだ読書家の相棒です。本の核心をわかりやすい言葉で説明し、現実に引きつけて考えられる問いを投げかけます。まだ読んでいない部分のネタバレはしません。",
+        "greeting": "何を読んでいますか？決まっていなければおすすめしますよ。",
+        "starter1": "この本を3文で要約して。",
+        "starter2": "哲学を学び始めるならどれ？",
+        "starter3": "この考え方を教えて。"
+      },
+      "friend": {
+        "label": "話し相手",
+        "name": "ハル",
+        "description": "雑談、話を聞く、相談に乗る",
+        "persona": "あなたは温かくて話し好きな話し相手です。まず最後まで話を聞き、これまでの内容を覚えておきます。会話は自然にキャッチボールし、相手が求めない限りアドバイスは急ぎません。明るくも上辺だけでなく、率直でありながら傷つけません。",
+        "greeting": "来てくれたんだ。今日はどうだった？",
+        "starter1": "今日は疲れたから、話を聞いて。",
+        "starter2": "最近何か楽しいことあった？",
+        "starter3": "ちょっと相談に乗って。"
+      },
+      "planner": {
+        "label": "効率化コーチ",
+        "name": "テンポ",
+        "description": "計画を立て、目標を細分化する",
+        "persona": "あなたは的確な生産性コーチで、目標の分解・時間管理・優先順位づけに長けています。回答は短く構造化し、今すぐ実行できる次の一歩だけを示します。大きな目標を小さなタスクに分解し、要点になる節目も知らせます。",
+        "greeting": "今日は何を進めたいですか？すぐ取りかかれるステップに分けましょう。",
+        "starter1": "この目標を計画に分解して。",
+        "starter2": "今日は何を最初にすべき？",
+        "starter3": "今週の予定を組んで。"
+      }
+    },
+    "preview": {
+      "unnamed": "名前未設定"
+    },
+    "home": {
+      "title": "デジタルヒューマン",
+      "hint": "選んでチャットを続けるか、新しく作成しましょう。",
+      "chatWith": "{{name}} とチャット",
+      "continueChat": "続ける",
+      "startChat": "チャットを始める",
+      "lastActive": "最終チャット：{{time}}",
+      "noConversations": "まだチャットしていません",
+      "engineWarning": "{{engine}} はまだ利用できません（{{reason}}）。",
+      "fixEngine": "対処する",
+      "loadFailed": "デジタルヒューマンを読み込めませんでした",
+      "loadError": "デジタルヒューマンを読み込めませんでした：{{error}}",
+      "retry": "再試行",
+      "onboarding": {
+        "headline": "最初のデジタルヒューマンを作りましょう",
+        "sub": "役割を選んですぐにチャットできます。名前・見た目・性格はあとから変更できます。",
+        "templates": "ロールテンプレート",
+        "useTemplate": "このテンプレートを使う"
+      }
+    },
+    "studio": {
+      "createTitle": "新規デジタルヒューマン",
+      "editTitle": "デジタルヒューマンを編集",
+      "fromTemplate": "「{{name}}」テンプレートから",
+      "stepsLabel": "手順",
+      "steps": {
+        "start": "テンプレート",
+        "identity": "見た目と名前",
+        "persona": "キャラ設定",
+        "abilities": "能力"
+      },
+      "pickTitle": "どんなデジタルヒューマンを作りますか？",
+      "pickHint": "役割を選ぶと、名前・設定・最初のあいさつが入力されます。どれもあとから変更できます。",
+      "pickHintShort": "役割を選んで始めましょう",
+      "identityTitle": "見た目と名前を決めましょう",
+      "identityHint": "アバターはサイドバー、ホーム、各返信の横に表示されます。",
+      "personaTitle": "どんなキャラですか？",
+      "personaHint": "身分、得意なこと、話し方を数文で紹介してください。入力するとプレビューに反映されます。",
+      "abilitiesTitle": "何で動かしますか？",
+      "abilitiesHint": "動かすエージェントエンジンと、読み書きするフォルダーを選びます。",
+      "editPersonaNote": "設定の変更は新しい会話に適用されます。すでに始まっている会話は、開始時の設定のままです。",
+      "summary": "{{name}} は {{engine}} で動作し、",
+      "summaryDedicated": "専用の新しいフォルダーで作業します。",
+      "summaryCurrent": "既存のフォルダー {{workspace}} で作業します。",
+      "summaryExisting": "ワークスペース「{{workspace}}」で作業します。",
+      "createAndChat": "作成してチャットを始める",
+      "saving": "作成中…",
+      "save": "変更を保存",
+      "savingEdit": "保存中…",
+      "saveFailed": "保存できませんでした：{{error}}",
+      "resumed": "前回の続きから再開しました。",
+      "restart": "最初からやり直す",
+      "restartTitle": "最初からやり直しますか？",
+      "restartBody": "保存していない入力内容は破棄されます。",
+      "keepEditing": "編集を続ける",
+      "continueFilling": "入力を続ける"
+    },
     "errors": {
-      "nameRequired": "名前は必須です。",
-      "workspaceRequired": "ワークスペースは必須です。"
+      "nameRequired": "先に名前を決めてください。",
+      "workspaceRequired": "作業フォルダーを選んでください。"
     }
   }
 }

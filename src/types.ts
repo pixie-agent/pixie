@@ -126,17 +126,20 @@ export interface Conversation {
   titleSource?: "user";
   /** Display name of the parent loop task (for sidebar grouping header). */
   loopTaskName?: string;
-  /** When present, this conversation chats with the bot of this id — the bot's
-   *  persona is injected on the first turn and the sidebar shows its avatar. */
+  /** When present, this conversation chats with the digital human (bot) of
+   *  this id — the bot's persona is injected on the first turn and the sidebar
+   *  groups the conversation under it. */
   botId?: string;
-  /** Display name of the parent bot (sidebar badge). */
+  /** Display name of the digital human (sidebar, chat header). */
   botName?: string;
-  /** Persona stamped from the bot when the conversation was created. Sent to
-   *  the backend on the first turn of each fresh session (builtin: system
-   *  prompt at session creation; ACP: first-prompt prefix). Snapshotted at
-   *  creation — later persona edits apply to new bot conversations. */
+  /** Prompt stamped from the digital human when the conversation was created:
+   *  its persona plus tone rule (`botPrompt`). Sent to the backend on the
+   *  first turn of each fresh session (builtin: system prompt at session
+   *  creation; ACP: first-prompt prefix). A snapshot, used as the fallback —
+   *  while the bot still exists, the first turn takes its CURRENT prompt, so
+   *  an edit made before the conversation starts always applies. */
   botPersona?: string;
-  /** Bot avatar emoji, stamped at creation for the sidebar badge. */
+  /** Digital human avatar emoji, stamped at creation for the sidebar. */
   botAvatar?: string;
   /** Product-level mode marker. Keeps specialized sessions stable even if users rename them. */
   mode?: "application-studio" | string;
@@ -894,18 +897,40 @@ export interface AgentCronTask {
 // Bots
 // ---------------------------------------------------------------------------
 
-/** A bot: a named, personified agent you chat with — identity plus an engine
- *  and a workspace. SEPARATE from ScheduledTask (a timed one-shot job with no
- *  identity): bots are conversational entities, tasks are scheduled work.
- *  The persona reaches the engine on the first turn of each fresh session
- *  (builtin: system prompt; ACP: first-prompt prefix). */
+/** Tone presets a digital human can speak in. Ids only — the label and the
+ *  rule each one adds to the prompt live in i18n (`humans.tones.<id>`). */
+export type BotTone = "professional" | "warm" | "concise" | "humorous" | "patient";
+
+/** Every tone preset, in picker order. */
+export const BOT_TONES: readonly BotTone[] = [
+  "professional",
+  "warm",
+  "concise",
+  "humorous",
+  "patient",
+];
+
+/** True for a value that names a tone preset this build knows (anything else
+ *  read from disk — a newer build's id, a typo — is treated as "no tone"). */
+export function isBotTone(v: unknown): v is BotTone {
+  return typeof v === "string" && (BOT_TONES as readonly string[]).includes(v);
+}
+
+/** A digital human: a named, personified agent you chat with — identity plus
+ *  an engine and a workspace. SEPARATE from ScheduledTask (a timed one-shot
+ *  job with no identity): digital humans are conversational entities, tasks
+ *  are scheduled work. The persona reaches the engine on the first turn of
+ *  each fresh session (builtin: system prompt; ACP: first-prompt prefix).
+ *  Stored as `Bot` in `bots.json`; every field after `created_at` is optional
+ *  and absent from files written before it existed. */
 export interface Bot {
   id: string;
   name: string;
-  /** Optional emoji avatar shown in the sidebar and the bots panel. */
+  /** Avatar emoji (or a short glyph) shown in the sidebar, cards and chat.
+   *  Null/absent renders as an initial-letter avatar. */
   avatar?: string | null;
-  /** Persona text — injected as the engine system prompt (builtin) or
-   *  prefixed onto the first prompt of a fresh session (ACP). */
+  /** Persona text — who this digital human is and how it replies. Composed
+   *  with the tone rule into the prompt (`botPrompt` in lib/humans). */
   persona: string;
   /** Workspace folder path (= WorkspaceState.id/path). Agent CWD. */
   workspace: string;
@@ -914,6 +939,13 @@ export interface Bot {
   engine: AgentEngineId | string;
   /** ISO-8601 (UTC) creation timestamp. */
   created_at: string;
+  /** Opening line shown while a conversation with this digital human is
+   *  still empty. Display only — never sent to the model. */
+  greeting?: string | null;
+  /** Up to three suggested opening questions; clicking one sends it. */
+  starters?: string[] | null;
+  /** Tone preset id (see `BotTone`), or null for the model's own voice. */
+  tone?: BotTone | null;
 }
 
 // ---------------------------------------------------------------------------

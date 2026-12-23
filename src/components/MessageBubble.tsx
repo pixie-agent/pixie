@@ -11,6 +11,15 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import type { TFunction } from "i18next";
 import { useTranslation } from "../hooks/useTranslation";
 import RichCard from "./RichCard";
+import BotAvatar from "./BotAvatar";
+
+/** Who answers in a digital human's conversation. Passed as one stable object
+ *  per conversation: it must not change identity on a stream flush, or the
+ *  message memo below would re-render the whole transcript. */
+export interface ChatSpeaker {
+  name: string;
+  avatar?: string | null;
+}
 
 interface MessageBubbleProps {
   message: Message;
@@ -19,6 +28,9 @@ interface MessageBubbleProps {
   /** Retry the failed turn that ends this conversation (dropped + resent). */
   onRetry?: (convId: string) => void;
   conversationId?: string;
+  /** The digital human whose conversation this is (its replies carry its
+   *  name and avatar); undefined for a plain agent chat. */
+  speaker?: ChatSpeaker;
 }
 
 /** Render user message content, detecting and collapsing KB context blocks. */
@@ -1014,7 +1026,7 @@ function UsageStats({ usage }: { usage: MessageUsage }) {
   );
 }
 
-function MessageBubbleImpl({ message, onOpenPreview, onRespondPermission, onRetry, conversationId }: MessageBubbleProps) {
+function MessageBubbleImpl({ message, onOpenPreview, onRespondPermission, onRetry, conversationId, speaker }: MessageBubbleProps) {
   const { t, currentLanguage } = useTranslation();
   const isUser = message.role === "user";
   const isStreamingAssistant = !isUser && message.status === "streaming";
@@ -1173,6 +1185,13 @@ function MessageBubbleImpl({ message, onOpenPreview, onRespondPermission, onRetr
           </div>
         ) : (
           <>
+            {speaker && (
+              <div className="mb-1.5 flex items-center gap-1.5">
+                <BotAvatar name={speaker.name} avatar={speaker.avatar} size="xs" />
+                <span className="text-[11px] font-medium text-[var(--text-primary)]">{speaker.name}</span>
+              </div>
+            )}
+
             {message.plan && message.plan.length > 0 && <PlanCard plan={message.plan} />}
 
             {message.notices?.map((n, i) => <NoticeBanner key={i} notice={n} />)}

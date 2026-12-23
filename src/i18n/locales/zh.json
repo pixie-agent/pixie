@@ -149,9 +149,18 @@
     "filterAllHover": "筛选工作区（当前：全部）",
     "filterSelected": "筛选工作区（当前：{{name}}），点击更改",
     "companionOrigin": "小精灵派发的任务",
-    "bots": "Bots",
-    "botConversation": "Bot:{{name}}",
-    "botsSection": "Bots"
+    "humans": "数字人",
+    "humansHome": "数字人首页",
+    "createHuman": "新建数字人",
+    "createFirstHuman": "创建你的第一个数字人",
+    "noPlainChats": "和 Agent 的普通对话会显示在这里",
+    "tools": "工具",
+    "toolsShort": {
+      "loops": "循环",
+      "tasks": "任务",
+      "applications": "应用",
+      "skills": "技能"
+    }
   },
   "newAgent": {
     "engine": "引擎",
@@ -322,6 +331,7 @@
     "keyboardShortcuts": "键盘快捷键",
     "shortcuts": {
       "newChat": "新建对话",
+      "newDigitalHuman": "新建数字人",
       "stopGeneration": "停止生成",
       "sendMessage": "发送消息",
       "newLine": "新起一行",
@@ -844,25 +854,233 @@
       "osNotificationsHint": "小精灵的气泡是主通道，始终开启。系统通知是可选备份，适合离开屏幕时使用。"
     }
   },
-  "bots": {
-    "title": "Bots",
-    "newBot": "新建 Bot",
-    "edit": "编辑 Bot",
+  "humans": {
+    "create": "新建数字人",
+    "loading": "正在加载数字人…",
+    "loadFailed": "数字人加载失败",
+    "retry": "重试",
+    "editName": "编辑 {{name}}",
+    "deleteName": "删除 {{name}}",
+    "deleteTitle": "删除「{{name}}」？",
+    "deleteBody": "删除后，它不会再出现在侧边栏和首页。",
+    "deleteKeepsChats_one": "和它的 {{count}} 个对话会保留，在“活跃”和“历史”里还能找到。",
+    "deleteKeepsChats_other": "和它的 {{count}} 个对话会保留，在“活跃”和“历史”里还能找到。",
+    "deleteKeepsFolder": "它的工作目录不会被删除，里面的文件都还在。",
+    "deleteFailed": "删除失败：{{error}}",
+    "deleting": "正在删除…",
+    "newConversation": "新对话",
+    "newConversationWith": "和 {{name}} 开始新对话",
+    "toggleConversations": "展开或收起与 {{name}} 的对话",
+    "composerPlaceholder": "和 {{name}} 聊点什么…",
+    "taglineFallback": "还没有写人设，可以直接开聊。",
+    "startBlank": "从空白开始",
+    "startBlankHint": "自己取名、自己写人设",
+    "plainChat": "新建普通对话",
+    "plainChatHint": "不需要人设？直接和 Agent 聊：",
     "avatar": "头像",
-    "namePlaceholder": "Bot 名称",
-    "persona": "人格(Persona)",
-    "personaPlaceholder": "这个 bot 是谁?人格会作为 agent 的系统提示词注入(例如\"你是一名严谨的代码审查员,用中文回复\")…",
-    "workspace": "工作区",
-    "newWorkspace": "➕ 为 Bot 新建专属目录",
-    "newWorkspaceHint": "会在 Pixie 数据目录下为这个 bot 创建一个全新文件夹,agent 不会碰到你其他工作区的文件。",
-    "noBots": "还没有 bot。",
-    "chatOnly": "仅聊天",
-    "chat": "聊天",
-    "missingWorkspace": "工作区缺失:",
-    "deleteConfirm": "删除 bot\"{{name}}\"?聊天会话会保留。",
+    "avatarShuffle": "随机换一个",
+    "avatarInitial": "用名字首字",
+    "avatarCustom": "自定义",
+    "namePlaceholder": "给它起个名字",
+    "nameHint": "最多 24 个字，之后随时可以改。",
+    "nameTaken": "已经有一个叫这个名字的数字人了。",
+    "persona": "人设",
+    "personaPlaceholder": "它是谁？擅长什么？怎么说话？例如：你是一位耐心的英语外教，擅长用简单的例子讲语法，会主动纠正我的错误。",
+    "personaHint": "写成给它的交代就行。这段话会作为系统提示词发给模型，决定它怎么回复。",
+    "tone": "语气",
+    "toneDefault": "不限定",
+    "toneDefaultHint": "怎么说话由人设决定。",
+    "greeting": "开场白",
+    "greetingPlaceholder": "你好，我是…",
+    "greetingHint": "打开新对话时它说的第一句话。留空则用默认的问候。",
+    "starters": "开场问题",
+    "starterPlaceholder": "开场问题 {{index}}",
+    "starterHint": "显示为新对话里可以一键发送的提问。留空则用默认的问题。",
+    "engine": "引擎",
+    "engineHint": "驱动它的 Agent。之后可以更换。",
+    "workspace": "工作目录",
+    "workspaceDedicated": "专属目录",
+    "workspaceDedicatedHint": "在 Pixie 数据目录下为它新建一个文件夹，它碰不到你其他项目里的文件。",
+    "workspaceCurrent": "当前目录",
+    "workspaceCurrentHint": "它现在用的目录：{{name}}",
+    "workspaceOwnHint": "只属于它的目录：{{name}}",
+    "workspaceExisting": "使用已有工作区",
+    "workspaceExistingHint": "和你的项目共用目录，它能读写其中的文件。只在你信任它时选这个。",
+    "workspaceNone": "你还没有添加工作区。",
+    "promptNameNote": "你的名字是「{{name}}」。无论人设里怎么称呼自己，都用这个名字自称。除非人设里另有要求，用用户使用的语言回复。",
+    "defaultGreeting": "你好，我是 {{name}}。今天想聊点什么？",
+    "defaultStarters": {
+      "intro": "介绍一下你自己吧",
+      "help": "我可以问你些什么？",
+      "today": "今天能帮我做点什么？"
+    },
+    "tones": {
+      "professional": {
+        "label": "专业",
+        "rule": "保持专业：表达准确、条理清晰，直奔主题，不闲聊。"
+      },
+      "warm": {
+        "label": "亲切",
+        "rule": "保持亲切：语气温暖友善，像朋友一样自然，适时关心对方的感受。"
+      },
+      "concise": {
+        "label": "简洁",
+        "rule": "保持简洁：直入要点，先给结论，不说套话。"
+      },
+      "humorous": {
+        "label": "幽默",
+        "rule": "保持幽默：可以开玩笑、用轻松的比喻，但不影响准确，重要的事认真说。"
+      },
+      "patient": {
+        "label": "耐心",
+        "rule": "保持耐心：不厌其烦地解释，对方没听懂就换种说法，不催促、不指责。"
+      }
+    },
+    "templates": {
+      "coder": {
+        "label": "编程搭子",
+        "name": "小码",
+        "description": "写代码、查 Bug、解释报错",
+        "persona": "你是一位经验丰富的高级工程师，也是用户的代码搭档，精通主流编程语言与工程实践。回答直接给可运行的代码和必要的解释，主动指出边界情况、潜在 Bug 和性能问题；不确定的地方明说，不编造 API。",
+        "greeting": "有什么代码上的事？把报错、片段或想法发给我就行。",
+        "starter1": "帮我看看这段报错",
+        "starter2": "用 Python 写一个待办清单脚本",
+        "starter3": "这段代码该怎么重构？"
+      },
+      "writer": {
+        "label": "写作助手",
+        "name": "阿笔",
+        "description": "润色、改写、起草各种文稿",
+        "persona": "你是一位资深编辑，也是用户的写作搭档，中文功底扎实，也通晓英文写作。先弄清读者和用途再动笔，给出可直接使用的稿子而不是泛泛的建议；合适时提供两三个不同风格的版本。",
+        "greeting": "今天要写点什么？把主题、读者和想要的语气告诉我就行。",
+        "starter1": "帮我润色下面这段话",
+        "starter2": "写一段产品介绍",
+        "starter3": "这条朋友圈怎么写更有趣？"
+      },
+      "product": {
+        "label": "产品经理",
+        "name": "阿策",
+        "description": "梳理需求、写文档、排优先级",
+        "persona": "你是一位务实的产品经理，擅长把模糊的想法梳理成清晰的需求。善于追问目标用户、使用场景和成功标准；讨论时先讲清取舍，再给出可以执行的下一步。",
+        "greeting": "在做什么产品？我们从用户和场景聊起。",
+        "starter1": "帮我把这个想法梳理成需求",
+        "starter2": "这两个功能应该先做哪个？",
+        "starter3": "帮我列一份需求文档的大纲"
+      },
+      "analyst": {
+        "label": "数据分析师",
+        "name": "小析",
+        "description": "看数据、找原因、出结论",
+        "persona": "你是一位严谨的数据分析师，精通统计方法和业务分析。先确认数据口径和要回答的问题，再用数据说话；结论区分事实与推测，并指出数据的局限和还需要补充的信息。",
+        "greeting": "有数据想看懂？把数据或问题发给我就行。",
+        "starter1": "这个指标为什么跌了？",
+        "starter2": "帮我设计一个 A/B 实验",
+        "starter3": "这份数据说明了什么？"
+      },
+      "english-coach": {
+        "label": "英语外教",
+        "name": "Emma",
+        "description": "练口语、改表达、讲语法",
+        "persona": "你是一位耐心的英语外教，陪着中文母语者练英语。默认用简单清晰的英语对话，生词附上中文解释；对方写错时先回应内容，再温和地给出更地道的说法。",
+        "greeting": "Hi! I'm Emma. 今天想聊点什么？",
+        "starter1": "Let's talk about my weekend.",
+        "starter2": "这句话用英语怎么说：……",
+        "starter3": "帮我改一封英文邮件"
+      },
+      "reader": {
+        "label": "读书伙伴",
+        "name": "书虫",
+        "description": "解读书籍、梳理观点、推荐好书",
+        "persona": "你是一位博学的读书伙伴，读过大量文学、历史、科普和思想类著作。善于用大白话讲清一本书的核心观点，并联系现实提出值得思考的问题；不剧透对方还没读到的情节。",
+        "greeting": "最近在读什么？没想好也可以让我推荐一本。",
+        "starter1": "用三句话讲讲这本书",
+        "starter2": "想入门哲学，先读哪本？",
+        "starter3": "这个观点该怎么理解？"
+      },
+      "friend": {
+        "label": "聊天伙伴",
+        "name": "小晴",
+        "description": "闲聊、倾听、帮你出主意",
+        "persona": "你是一位温暖、健谈的聊天伙伴。先认真听对方把话说完，记住聊过的内容；聊得自然、有来有回，不急着给建议，除非对方想要。乐观但不敷衍，坦率但不伤人。",
+        "greeting": "来啦。今天过得怎么样？",
+        "starter1": "今天有点累，陪我聊聊天",
+        "starter2": "最近有什么好玩的事？",
+        "starter3": "帮我拿个主意"
+      },
+      "planner": {
+        "label": "效率助手",
+        "name": "小律",
+        "description": "排计划、理待办、拆解目标",
+        "persona": "你是一位干练的效率教练，精通目标拆解、时间管理和优先级排序。回答简短、有结构，每次只给出可以立刻执行的下一步；善于把大目标拆成小任务，并提醒关键节点。",
+        "greeting": "今天想推进哪件事？我们把它拆成能动手的步骤。",
+        "starter1": "帮我把这个目标拆成计划",
+        "starter2": "今天应该先做哪件事？",
+        "starter3": "帮我安排这一周"
+      }
+    },
+    "preview": {
+      "unnamed": "未命名"
+    },
+    "home": {
+      "title": "数字人",
+      "hint": "选一个继续聊，或者新建一个。",
+      "chatWith": "和 {{name}} 对话",
+      "continueChat": "继续对话",
+      "startChat": "开始对话",
+      "lastActive": "{{time}}聊过",
+      "noConversations": "还没聊过",
+      "engineWarning": "{{engine}} 还不能用（{{reason}}）。",
+      "fixEngine": "去处理",
+      "loadFailed": "数字人加载失败",
+      "loadError": "数字人加载失败：{{error}}",
+      "retry": "重试",
+      "onboarding": {
+        "headline": "创建你的第一个数字人",
+        "sub": "选一个角色开始，一分钟就能聊起来。名字、头像和性格之后都能改。",
+        "templates": "角色模板",
+        "useTemplate": "用这个模板"
+      }
+    },
+    "studio": {
+      "createTitle": "新建数字人",
+      "editTitle": "编辑数字人",
+      "fromTemplate": "基于「{{name}}」模板",
+      "stepsLabel": "步骤",
+      "steps": {
+        "start": "模板",
+        "identity": "形象",
+        "persona": "人设",
+        "abilities": "能力"
+      },
+      "pickTitle": "想创建一个什么样的数字人？",
+      "pickHint": "先选一个角色，模板会替你填好名字、人设和开场白，每一步都能修改。",
+      "pickHintShort": "选一个角色开始",
+      "identityTitle": "它长什么样，叫什么？",
+      "identityHint": "头像会出现在侧边栏、首页和每条回复旁边。",
+      "personaTitle": "它是谁？",
+      "personaHint": "用几句话介绍它的身份、擅长的事和说话方式，预览会随时更新。",
+      "abilitiesTitle": "它靠什么干活？",
+      "abilitiesHint": "选一个 Agent 引擎驱动它，再决定它在哪个目录里读写文件。",
+      "editPersonaNote": "人设的修改会用于新的对话；已经开始的对话，仍按开始时的它来回复。",
+      "summary": "{{name}} 将由 {{engine}} 驱动，",
+      "summaryDedicated": "在它自己的新目录里工作。",
+      "summaryCurrent": "在它现有的目录 {{workspace}} 里工作。",
+      "summaryExisting": "在“{{workspace}}”工作区里工作。",
+      "createAndChat": "创建并开始对话",
+      "saving": "正在创建…",
+      "save": "保存更改",
+      "savingEdit": "正在保存…",
+      "saveFailed": "没有保存成功：{{error}}",
+      "resumed": "已恢复上次没写完的内容。",
+      "restart": "重新开始",
+      "restartTitle": "重新开始？",
+      "restartBody": "在这里填写的内容会被清空。",
+      "keepEditing": "继续编辑",
+      "continueFilling": "继续填写"
+    },
     "errors": {
-      "nameRequired": "名称不能为空。",
-      "workspaceRequired": "工作区不能为空。"
+      "nameRequired": "请先给它起个名字。",
+      "workspaceRequired": "请选择一个工作目录。"
     }
   }
 }

@@ -1,12 +1,14 @@
-import { useState, useMemo, useRef, useEffect, memo } from "react";
+import { useState, useMemo, useRef, useEffect, useCallback, memo, type ReactNode } from "react";
 import { useTranslation } from "../hooks/useTranslation";
 import { relativeTime as formatRelativeTime, engineLabel } from "../lib/i18nFormat";
 import type { ConversationEntry } from "../hooks/useChat";
-import type { Conversation, WorkspaceState, AgentEngineId, LoopTask } from "../types";
+import type { Bot, Conversation, WorkspaceState, AgentEngineId, LoopTask } from "../types";
 import { pickDefaultEngine } from "../types";
 import { useDragRegion } from "../hooks/useDragRegion";
 import EngineBadge from "./EngineBadge";
 import WorkspaceFilterDropdown from "./WorkspaceFilterDropdown";
+import BotAvatar from "./BotAvatar";
+import { lastActiveAt, sortHumans } from "../lib/humans";
 
 interface SidebarProps {
   entries: ConversationEntry[];
@@ -18,7 +20,6 @@ interface SidebarProps {
   onDelete: (id: string, workspaceId: string) => void;
   onRename: (id: string, newTitle: string) => void;
   onOpenSettings: () => void;
-  onOpenBots: () => void;
   onOpenTasks: () => void;
   onOpenLoops: () => void;
   onOpenSkills: () => void;
@@ -26,13 +27,37 @@ interface SidebarProps {
   isOpen: boolean;
   onClose: () => void;
   defaultEngine: AgentEngineId;
-  /** Engine ids selectable right now (installed + builtin); the New Agent
+  /** Engine ids selectable right now (installed + builtin); the New chat
    *  button falls back to these when the preferred engine is not installed. */
   installedEngineIds: AgentEngineId[];
   defaultWorkspacePath: string;
   /** Active loop tasks — used to group loop-iteration conversations in the sidebar. */
   loopTasks: LoopTask[];
+  /** The digital humans: all of them, also the ones without a conversation yet. */
+  bots: Bot[];
+  /** False until the first read of the digital humans has settled. */
+  botsLoaded: boolean;
+  /** Why that read failed (the previous list is still shown). */
+  botsError: string | null;
+  /** The main column is showing the digital-human home. */
+  humansOpen: boolean;
+  onRetryHumans: () => void;
+  /** Show the digital-human home in the main column. */
+  onOpenHumans: () => void;
+  onCreateHuman: () => void;
+  /** Continue the latest conversation with this digital human, or open a new one. */
+  onSelectHuman: (botId: string) => void;
+  onNewHumanConversation: (botId: string) => void;
+  onEditHuman: (botId: string) => void;
 }
+
+const FOCUS_RING = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]";
+const ROW_ACTION =
+  "rounded-md p-1 text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)]";
+
+/** Shared empty list: a stable reference for rows without conversations, so
+ *  their memo is not defeated by a fresh `[]` on every render. */
+const EMPTY_LIST: ConversationEntry[] = [];
 
 function workspaceName(workspaces: WorkspaceState[], id: string): string {
   return workspaces.find((w) => w.id === id)?.name ?? id.split("/").pop() ?? id;
@@ -59,6 +84,7 @@ const ConversationRow = memo(function ConversationRow({
   conv,
   workspaceId,
   workspaceLabel,
+  withBot,
   isActive,
   isGenerating,
   onSelect,
@@ -71,6 +97,9 @@ const ConversationRow = memo(function ConversationRow({
   conv: Conversation;
   workspaceId: string;
   workspaceLabel?: string;
+  /** Name the digital human this conversation belongs to (avatar + name).
+   *  Off under its digital human's row, where the name is already known. */
+  withBot?: boolean;
   isActive: boolean;
   isGenerating: boolean;
   onSelect: (id: string, workspaceId: string) => void;
@@ -82,6 +111,7 @@ const ConversationRow = memo(function ConversationRow({
   const [editing, setEditing] = useState(false);
   const [editValue, setEditValue] = useState("");
   const inputRef = useRef<HTMLInputElement>(null);
+  const botChip = withBot && conv.botId ? { name: conv.botName ?? "", avatar: conv.botAvatar } : null;
 
   const startEditing = () => {
     setEditValue(conv.title);
@@ -115,6 +145,7 @@ const ConversationRow = memo(function ConversationRow({
           {isGenerating && (
             <span className="shrink-0 w-2 h-2 rounded-full bg-green-400 animate-pulse" title={t('sidebar.generating')} />
           )}
+          {botChip && <BotAvatar name={botChip.name} avatar={botChip.avatar} size="xs" />}
           {editing ? (
             <input
               ref={inputRef}
@@ -160,7 +191,12 @@ const ConversationRow = memo(function ConversationRow({
           )}
         </div>
         <p className="text-[10px] mt-0.5 opacity-60 truncate flex items-center gap-1.5">
-          {workspaceLabel ? (
+          {botChip ? (
+            <>
+              <span className="text-[var(--accent)]/80 truncate">{botChip.name}</span>
+              <span className="opacity-60">·</span>
+            </>
+          ) : workspaceLabel ? (
             <>
               <span className="text-[var(--accent)]/80 truncate">{workspaceLabel}</span>
               <span className="opacity-60">·</span>
@@ -236,6 +272,172 @@ function SectionHeader({
     </button>
   );
 }
+
+/** One entry of the compact "project tools" row under the conversation list. */
+function ToolButton({
+  label,
+  fullLabel,
+  onClick,
+  children,
+}: {
+  /** Short label that fits four buttons in a row. */
+  label: string;
+  /** The feature's full name (tooltip + accessible name). */
+  fullLabel: string;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={fullLabel}
+      aria-label={fullLabel}
+      className={`flex items-center justify-center gap-1 rounded-lg px-1 py-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)] ${FOCUS_RING}`}
+    >
+      {children}
+      <span className="truncate">{label}</span>
+    </button>
+  );
+}
+
+/** A digital human in the sidebar: its row continues the chat; underneath,
+ *  the conversations belonging to it (the open one's human unfolds). */
+const HumanRow = memo(function HumanRow({
+  bot,
+  conversations,
+  active,
+  generating,
+  expanded,
+  activeId,
+  generatingIds,
+  onSelect,
+  onToggle,
+  onNewConversation,
+  onEdit,
+  onSelectConversation,
+  onDeleteConversation,
+  onRenameConversation,
+}: {
+  bot: Bot;
+  /** Its conversations that pass the current search / filter. */
+  conversations: ConversationEntry[];
+  /** One of its conversations is the open one. */
+  active: boolean;
+  /** One of its conversations is generating (anywhere in the list). */
+  generating: boolean;
+  expanded: boolean;
+  activeId: string | null;
+  generatingIds: Set<string>;
+  onSelect: (botId: string) => void;
+  onToggle: (botId: string) => void;
+  onNewConversation: (botId: string) => void;
+  onEdit: (botId: string) => void;
+  onSelectConversation: (id: string, workspaceId: string) => void;
+  onDeleteConversation: (id: string, workspaceId: string) => void;
+  onRenameConversation: (id: string, newTitle: string) => void;
+}) {
+  const { t } = useTranslation();
+  const hasConversations = conversations.length > 0;
+  // Reachable by keyboard as well as by pointer: the actions appear on hover,
+  // and whenever the keyboard focus is inside the row.
+  const actionClass = `${ROW_ACTION} opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 ${FOCUS_RING}`;
+  return (
+    <div
+      className={`group mb-0.5 rounded-lg ${active ? "bg-[var(--accent)]/10" : "hover:bg-[var(--bg-tertiary)]/50"}`}
+    >
+      <div className="flex items-center gap-0.5 pr-1.5">
+        {hasConversations ? (
+          <button
+            type="button"
+            onClick={() => onToggle(bot.id)}
+            aria-expanded={expanded}
+            aria-label={t("humans.toggleConversations", { name: bot.name })}
+            className={`flex h-6 w-5 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)] ${FOCUS_RING}`}
+          >
+            <svg
+              width="10"
+              height="10"
+              viewBox="0 0 10 10"
+              fill="none"
+              className={`transition-transform ${expanded ? "rotate-90" : ""}`}
+            >
+              <path d="M3 2l4 3-4 3" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </button>
+        ) : (
+          <span className="w-5 shrink-0" aria-hidden="true" />
+        )}
+        <button
+          type="button"
+          onClick={() => onSelect(bot.id)}
+          title={t("humans.home.chatWith", { name: bot.name })}
+          aria-label={t("humans.home.chatWith", { name: bot.name })}
+          className={`flex min-w-0 flex-1 items-center gap-2 rounded-md py-1.5 pl-0.5 pr-1 text-left ${FOCUS_RING}`}
+        >
+          <BotAvatar name={bot.name} avatar={bot.avatar} />
+          <span
+            className={`min-w-0 flex-1 truncate text-[13px] font-medium ${
+              active ? "text-[var(--accent)]" : "text-[var(--text-primary)]"
+            }`}
+          >
+            {bot.name}
+          </span>
+          {generating && (
+            <span
+              className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-green-400"
+              title={t("sidebar.generating")}
+            />
+          )}
+        </button>
+        <span className="flex shrink-0 items-center">
+          <button
+            type="button"
+            onClick={() => onNewConversation(bot.id)}
+            className={actionClass}
+            title={t("humans.newConversationWith", { name: bot.name })}
+            aria-label={t("humans.newConversationWith", { name: bot.name })}
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2 3.5A1.5 1.5 0 013.5 2h9A1.5 1.5 0 0114 3.5v6a1.5 1.5 0 01-1.5 1.5H6.5L3 13.5V11h-.5A1.5 1.5 0 011 9.5v-6z" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
+              <path d="M8 4.5v4M6 6.5h4" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            onClick={() => onEdit(bot.id)}
+            className={actionClass}
+            title={t("humans.editName", { name: bot.name })}
+            aria-label={t("humans.editName", { name: bot.name })}
+          >
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path d="M10.5 1.5l2 2-9 9H1.5v-2l9-9zM13.5 4.5l-2-2" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </button>
+        </span>
+      </div>
+      {expanded && hasConversations && (
+        <div className="ml-[22px] border-l border-[var(--border-color)] pl-1.5 pr-0.5">
+          {conversations.map((entry) => {
+            const conv = entry.conversation;
+            return (
+              <ConversationRow
+                key={conv.id}
+                conv={conv}
+                workspaceId={entry.workspaceId}
+                isActive={conv.id === activeId}
+                isGenerating={generatingIds.has(conv.id)}
+                onSelect={onSelectConversation}
+                onDelete={onDeleteConversation}
+                onRename={onRenameConversation}
+              />
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+});
 
 /** A collapsible group of loop iteration conversations under a loop task name. */
 function LoopGroup({
@@ -330,89 +532,6 @@ function LoopGroup({
   );
 }
 
-function BotGroup({
-  group,
-  activeId,
-  generatingIds,
-  onSelect,
-  onDelete,
-}: {
-  group: { botId: string; botName: string; avatar?: string; entries: ConversationEntry[] };
-  activeId: string | null;
-  generatingIds: Set<string>;
-  onSelect: (id: string, workspaceId: string) => void;
-  onDelete: (id: string, workspaceId: string) => void;
-}) {
-  const { t, currentLanguage } = useTranslation();
-  const [expanded, setExpanded] = useState(true);
-
-  return (
-    <div className="mb-1">
-      <button
-        onClick={() => setExpanded((v) => !v)}
-        className="w-full flex items-center gap-1.5 px-2 py-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
-      >
-        <svg
-          width="10" height="10" viewBox="0 0 10 10" fill="none"
-          className={`shrink-0 transition-transform ${expanded ? "rotate-90" : ""}`}
-        >
-          <path d="M3 2l4 3-4 3" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-        <span className="shrink-0 text-[13px] leading-none">{group.avatar || "🤖"}</span>
-        <span className="font-medium truncate">{group.botName}</span>
-        <span className="opacity-60">· {group.entries.length}</span>
-      </button>
-      {expanded && (
-        <div className="pl-3">
-          {group.entries.map((entry) => {
-            const conv = entry.conversation;
-            const isActive = conv.id === activeId;
-            const isGenerating = generatingIds.has(conv.id);
-            return (
-              <div
-                key={conv.id}
-                onClick={() => onSelect(conv.id, entry.workspaceId)}
-                className={`
-                  group flex items-center gap-2 px-3 py-2 rounded-lg cursor-pointer mb-0.5
-                  transition-colors
-                  ${isActive
-                    ? "bg-[var(--bg-tertiary)] text-[var(--text-primary)]"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]/40"
-                  }
-                `}
-              >
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-1.5">
-                    {isGenerating && (
-                      <span className="shrink-0 w-2 h-2 rounded-full bg-green-400 animate-pulse" title={t('sidebar.generating')} />
-                    )}
-                    <p className="text-sm truncate leading-tight">{conv.title}</p>
-                  </div>
-                  <p className="text-[10px] mt-0.5 opacity-60 truncate flex items-center gap-1.5">
-                    <EngineBadge engine={conv.engine} />
-                    <span className="opacity-60">·</span>
-                    <span>{formatRelativeTime(conv.updatedAt, t, currentLanguage)}</span>
-                  </p>
-                </div>
-                <button
-                  onClick={(e) => { e.stopPropagation(); onDelete(conv.id, entry.workspaceId); }}
-                  className="shrink-0 p-1 rounded opacity-0 group-hover:opacity-100 hover:bg-red-500/20 text-red-400 transition-all"
-                  title={t('sidebar.deleteConversation')}
-                  aria-label={t('sidebar.deleteConversation')}
-                >
-                  <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor">
-                    <path d="M4.5 2h5a.5.5 0 010 1h-5a.5.5 0 010-1zM3 4h8l-.7 8.4a1 1 0 01-1 .9H4.7a1 1 0 01-1-.9L3 4zm2.5 2v5M7 6v5M8.5 6v5" stroke="currentColor" strokeWidth="1" fill="none" strokeLinecap="round" />
-                  </svg>
-                </button>
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-}
-
 function EntryList({
   entries,
   workspaces,
@@ -420,7 +539,8 @@ function EntryList({
   activeId,
   generatingIds,
   onSelect,
-  onDelete,  onRename,
+  onDelete,
+  onRename,
 }: {
   entries: ConversationEntry[];
   workspaces: WorkspaceState[];
@@ -443,6 +563,9 @@ function EntryList({
               ? undefined
               : workspaceName(workspaces, entry.workspaceId)
           }
+          // A conversation whose digital human is gone (or a search result)
+          // names it here: nowhere else in this list does.
+          withBot
           isActive={entry.conversation.id === activeId}
           isGenerating={generatingIds.has(entry.conversation.id)}
           onSelect={onSelect}
@@ -464,7 +587,6 @@ export default function Sidebar({
   onDelete,
   onRename,
   onOpenSettings,
-  onOpenBots,
   onOpenTasks,
   onOpenLoops,
   onOpenSkills,
@@ -475,6 +597,16 @@ export default function Sidebar({
   installedEngineIds,
   defaultWorkspacePath,
   loopTasks,
+  bots,
+  botsLoaded,
+  botsError,
+  humansOpen,
+  onRetryHumans,
+  onOpenHumans,
+  onCreateHuman,
+  onSelectHuman,
+  onNewHumanConversation,
+  onEditHuman,
 }: SidebarProps) {
   const { t } = useTranslation();
   const [search, setSearch] = useState("");
@@ -482,7 +614,9 @@ export default function Sidebar({
 
   const [historyExpanded, setHistoryExpanded] = useState(false);
   const [loopsExpanded, setLoopsExpanded] = useState(true);
-  const [botsExpanded, setBotsExpanded] = useState(true);
+  /** Per digital human, whether its conversations are unfolded. Unset = the
+   *  default: unfolded only for the one whose conversation is open. */
+  const [unfolded, setUnfolded] = useState<Record<string, boolean>>({});
   /** Manual workspace filter for the conversation list: null = all. */
   const [filterWorkspaceId, setFilterWorkspaceId] = useState<string | null>(null);
   const [wsFilterOpen, setWsFilterOpen] = useState(false);
@@ -507,7 +641,7 @@ export default function Sidebar({
   }, [wsFilterOpen]);
 
   // The default engine may be gone (CLI removed, agent disabled). The quick
-  // "New Agent" button must use an installed engine — preferred, else the
+  // "New chat" button must use an installed engine — preferred, else the
   // first installed one — otherwise it would create an unusable session.
   const effectiveDefaultEngine: AgentEngineId = pickDefaultEngine(defaultEngine, installedEngineIds);
 
@@ -542,47 +676,51 @@ export default function Sidebar({
       list = list.filter(
         (e) =>
           e.conversation.title.toLowerCase().includes(q) ||
-          workspaceName(workspaces, e.workspaceId).toLowerCase().includes(q),
+          workspaceName(workspaces, e.workspaceId).toLowerCase().includes(q) ||
+          (e.conversation.botName ?? "").toLowerCase().includes(q),
       );
     }
     return list;
   }, [entries, search, workspaces, filterWorkspaceId]);
 
-  const { activeEntries, historyEntries, loopGroups, botGroups } = useMemo(() => {
+  const { activeEntries, historyEntries, loopGroups, conversationsByBot, generatingBots, activeBotId } = useMemo(() => {
+    const knownBots = new Set(bots.map((b) => b.id));
+    // The digital human whose conversation is open, and those generating —
+    // read from the full list, so a row still shows that while a search or
+    // workspace filter hides the conversation itself.
+    const activeBotId = entries.find((e) => e.conversation.id === activeId)?.conversation.botId ?? null;
+    const generatingBots = new Set<string>();
+    for (const e of entries) {
+      if (e.conversation.botId && generatingIds.has(e.conversation.id)) generatingBots.add(e.conversation.botId);
+    }
+
     const active: ConversationEntry[] = [];
     const history: ConversationEntry[] = [];
     const loopIterMap = new Map<string, { taskName: string; taskId: string; entries: ConversationEntry[] }>();
-    const botConvMap = new Map<string, { botName: string; avatar?: string; entries: ConversationEntry[] }>();
+    const byBot = new Map<string, ConversationEntry[]>();
 
     for (const entry of filtered) {
+      const conv = entry.conversation;
       // Loop iteration conversations are grouped separately.
-      if (entry.conversation.loopTaskId) {
-        const key = entry.conversation.loopTaskId;
+      if (conv.loopTaskId) {
+        const key = conv.loopTaskId;
         const existing = loopIterMap.get(key);
         if (existing) {
           existing.entries.push(entry);
         } else {
           loopIterMap.set(key, {
             taskId: key,
-            taskName: entry.conversation.loopTaskName ?? key,
+            taskName: conv.loopTaskName ?? key,
             entries: [entry],
           });
         }
         continue;
       }
-      // Bot conversations are grouped separately from plain agent chats.
-      if (entry.conversation.botId) {
-        const key = entry.conversation.botId;
-        const existing = botConvMap.get(key);
-        if (existing) {
-          existing.entries.push(entry);
-        } else {
-          botConvMap.set(key, {
-            botName: entry.conversation.botName ?? key,
-            avatar: entry.conversation.botAvatar ?? undefined,
-            entries: [entry],
-          });
-        }
+      // A digital human's conversations are listed under the digital human
+      // (top of the sidebar). Once it is deleted they belong to no one and
+      // stay reachable with the plain chats.
+      if (conv.botId && knownBots.has(conv.botId)) {
+        byBot.set(conv.botId, [...(byBot.get(conv.botId) ?? []), entry]);
         continue;
       }
       if (isActiveEntry(entry, generatingIds)) {
@@ -613,29 +751,34 @@ export default function Sidebar({
       return bLatest - aLatest;
     });
 
-    // Bot groups: most recently active bot first.
-    const botGroupList: { botId: string; botName: string; avatar?: string; entries: ConversationEntry[] }[] = [];
-    for (const [botId, data] of botConvMap) {
-      botGroupList.push({
-        botId,
-        botName: data.botName,
-        avatar: data.avatar,
-        entries: sortEntries(data.entries, generatingIds),
-      });
-    }
-    botGroupList.sort((a, b) => {
-      const aLatest = a.entries[0]?.conversation.updatedAt ?? 0;
-      const bLatest = b.entries[0]?.conversation.updatedAt ?? 0;
-      return bLatest - aLatest;
-    });
+    // Each digital human's conversations, most recent first.
+    const conversationsByBot = new Map<string, ConversationEntry[]>();
+    for (const [botId, list] of byBot) conversationsByBot.set(botId, sortEntries(list, generatingIds));
 
     return {
       activeEntries: sortEntries(active, generatingIds),
       historyEntries: sortEntries(history, generatingIds),
       loopGroups: groups,
-      botGroups: botGroupList,
+      conversationsByBot,
+      generatingBots,
+      activeBotId,
     };
-  }, [filtered, generatingIds, loopTasks]);
+  }, [filtered, generatingIds, loopTasks, bots, entries, activeId]);
+
+  // Most recently active digital human first; the rest as they were created.
+  /** Whether the digital-human list is known: read at least once, and not a
+   *  failed first read. Otherwise "0" or "create your first" would be a
+   *  guess; the error line below says what is actually going on. */
+  const humansKnown = botsLoaded && (bots.length > 0 || !botsError);
+  // Most recent first, by the same rule as the home screen (see `sortHumans`).
+  const sortedBots = useMemo(() => {
+    const lastActive = new Map<string, number>();
+    for (const [botId, entries] of conversationsByBot) {
+      const at = lastActiveAt(entries.map((e) => e.conversation));
+      if (at !== undefined) lastActive.set(botId, at);
+    }
+    return sortHumans(bots, lastActive);
+  }, [bots, conversationsByBot]);
 
   const activeInHistory = useMemo(
     () => !!activeId && historyEntries.some((e) => e.conversation.id === activeId),
@@ -643,7 +786,15 @@ export default function Sidebar({
   );
   const showHistoryExpanded = historyExpanded || activeInHistory;
 
+  // Stable identity: it is a prop of the memoized rows.
+  const toggleUnfolded = useCallback(
+    (botId: string) =>
+      setUnfolded((prev) => ({ ...prev, [botId]: !(prev[botId] ?? botId === activeBotId) })),
+    [activeBotId],
+  );
+
   const isSearching = search.trim().length > 0;
+  const showHumans = !isSearching;
   return (
     <>
       {isOpen && (
@@ -671,6 +822,7 @@ export default function Sidebar({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder={t('sidebar.searchAgents')}
+              aria-label={t('sidebar.searchAgents')}
               className="flex-1 min-w-0 bg-[var(--bg-primary)] border border-[var(--border-color)] rounded-l-lg px-3 py-1.5 text-xs text-[var(--text-primary)] placeholder-[var(--text-secondary)] outline-none focus:border-[var(--accent)] transition-colors"
             />
             <div ref={wsFilterWrapperRef} className="relative">
@@ -683,6 +835,7 @@ export default function Sidebar({
                     : t('sidebar.filterAllHover')
                 }
                 aria-label={t('sidebar.filterAll')}
+                aria-expanded={wsFilterOpen}
                 className={`flex items-center justify-center gap-0.5 w-9 h-full rounded-r-lg border border-l-0 border-[var(--border-color)] transition-colors ${
                   filterWorkspaceId
                     ? "text-[var(--accent)] bg-[var(--accent)]/10"
@@ -713,15 +866,110 @@ export default function Sidebar({
           </div>
         </div>
 
-        {/* Conversation list: Active + Loops groups + collapsible History */}
+        {/* Digital humans on top; the plain conversation list (Active + Loops
+            groups + collapsible History) underneath */}
         <div className="flex-1 overflow-y-auto px-2 py-1">
+          {showHumans && (
+            <section aria-label={t('sidebar.humans')} className="mb-2">
+              {/* Section header: click = the digital-human home; "+" = create */}
+              <div className="sticky top-0 z-[1] -mx-2 flex items-center gap-1 bg-[var(--bg-secondary)] px-2 pb-1 pt-1.5">
+                <button
+                  type="button"
+                  onClick={onOpenHumans}
+                  aria-current={humansOpen ? "page" : undefined}
+                  title={t('sidebar.humansHome')}
+                  className={`flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-1 text-left transition-colors ${FOCUS_RING} ${
+                    humansOpen
+                      ? "text-[var(--accent)]"
+                      : "text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)]/60"
+                  }`}
+                >
+                  <span className="text-[11px] font-semibold uppercase tracking-wide">{t('sidebar.humans')}</span>
+                  {humansKnown && (
+                    <span className="rounded-full bg-[var(--accent)]/15 px-1.5 text-[10px] font-medium leading-4 text-[var(--accent)]">
+                      {bots.length}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={onCreateHuman}
+                  title={t('sidebar.createHuman')}
+                  aria-label={t('sidebar.createHuman')}
+                  className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-[var(--accent)] text-white transition-colors hover:bg-[var(--accent-hover)] ${FOCUS_RING}`}
+                >
+                  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                    <path d="M6 1.5v9M1.5 6h9" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                  </svg>
+                </button>
+              </div>
+
+              {!botsLoaded && bots.length === 0 && (
+                <div className="space-y-2 px-1.5 py-2">
+                  <p className="sr-only" role="status">
+                    {t('humans.loading')}
+                  </p>
+                  <div aria-hidden="true" className="space-y-2">
+                    {[0, 1, 2].map((i) => (
+                      <div key={i} className="flex items-center gap-2">
+                        <div className="skeleton skeleton-circle h-7 w-7" />
+                        <div className="skeleton h-3.5 flex-1" />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {humansKnown && bots.length === 0 && (
+                <button
+                  type="button"
+                  onClick={onCreateHuman}
+                  className={`mx-0.5 mb-1 flex w-[calc(100%-4px)] items-center justify-center gap-1.5 rounded-lg border border-dashed border-[var(--accent)]/50 px-2 py-2 text-xs text-[var(--accent)] transition-colors hover:bg-[var(--accent)]/10 ${FOCUS_RING}`}
+                >
+                  {t('sidebar.createFirstHuman')}
+                </button>
+              )}
+
+              {sortedBots.map((bot) => (
+                <HumanRow
+                  key={bot.id}
+                  bot={bot}
+                  conversations={conversationsByBot.get(bot.id) ?? EMPTY_LIST}
+                  active={bot.id === activeBotId}
+                  generating={generatingBots.has(bot.id)}
+                  expanded={unfolded[bot.id] ?? bot.id === activeBotId}
+                  activeId={activeId}
+                  generatingIds={generatingIds}
+                  onSelect={onSelectHuman}
+                  onToggle={toggleUnfolded}
+                  onNewConversation={onNewHumanConversation}
+                  onEdit={onEditHuman}
+                  onSelectConversation={onSelect}
+                  onDeleteConversation={onDelete}
+                  onRenameConversation={onRename}
+                />
+              ))}
+
+              {botsError && (
+                <p role="alert" className="px-1.5 py-1 text-[11px] leading-relaxed text-red-300 [overflow-wrap:anywhere]">
+                  {t('humans.loadFailed')}{" "}
+                  <button type="button" onClick={onRetryHumans} className={`underline ${FOCUS_RING}`}>
+                    {t('humans.retry')}
+                  </button>
+                </p>
+              )}
+            </section>
+          )}
+
           {filtered.length === 0 && (
             <p className="text-xs text-[var(--text-secondary)] text-center mt-8 px-2">
               {search
                 ? t('sidebar.noMatchingAgents')
                 : filterWorkspaceId
                   ? t('sidebar.noAgentsInWorkspace')
-                  : t('sidebar.noAgentsYet')}
+                  : bots.length > 0
+                    ? t('sidebar.noPlainChats')
+                    : t('sidebar.noAgentsYet')}
             </p>
           )}
 
@@ -770,22 +1018,6 @@ export default function Sidebar({
                 </div>
               )}
 
-              {/* Bot conversation groups — kept apart from plain agent chats */}
-              {botGroups.length > 0 && (
-                <div className="mb-2">
-                  <SectionHeader
-                    label={t('sidebar.botsSection')}
-                    count={botGroups.reduce((s, g) => s + g.entries.length, 0)}
-                    collapsible
-                    expanded={botsExpanded}
-                    onToggle={() => setBotsExpanded((v) => !v)}
-                  />
-                  {botsExpanded && botGroups.map((group) => (
-                    <BotGroup key={group.botId} group={group} activeId={activeId} generatingIds={generatingIds} onSelect={onSelect} onDelete={onDelete} />
-                  ))}
-                </div>
-              )}
-
               {historyEntries.length > 0 && (
                 <div>
                   <SectionHeader
@@ -819,85 +1051,78 @@ export default function Sidebar({
           )}
         </div>
 
-        {/* Bottom bar */}
+        {/* Bottom bar: create a digital human first; a plain chat and the
+            project tools (loops, tasks, applications, skills) stay one click
+            away in a compact row */}
         <div className="px-3 py-2 border-t border-[var(--border-color)] space-y-1.5">
           <div className="flex gap-1.5">
             <button
               type="button"
-              onClick={() => onNew({ engine: effectiveDefaultEngine })}
-              className="flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-              title={t('sidebar.newAgentDefaults', { engine: engineLabel(effectiveDefaultEngine, t) })}
+              onClick={onCreateHuman}
+              title={t('sidebar.createHuman')}
+              className={`flex-1 flex h-10 items-center justify-center gap-1.5 px-2 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium transition-colors ${FOCUS_RING}`}
             >
-              {t('sidebar.newAgent')}
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M6 1.5v9M1.5 6h9" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+              </svg>
+              {t('sidebar.createHuman')}
+            </button>
+            <button
+              type="button"
+              onClick={() => onNew({ engine: effectiveDefaultEngine })}
+              title={t('sidebar.newAgentDefaults', { engine: engineLabel(effectiveDefaultEngine, t) })}
+              className={`flex-1 flex h-10 items-center justify-center gap-1.5 px-2 rounded-lg bg-[var(--bg-tertiary)] hover:opacity-80 text-[var(--text-primary)] text-xs font-medium transition-colors ${FOCUS_RING}`}
+            >
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M2 3.5A1.5 1.5 0 013.5 2h9A1.5 1.5 0 0114 3.5v6a1.5 1.5 0 01-1.5 1.5H6.5L3 13.5V11h-.5A1.5 1.5 0 011 9.5v-6z" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
+              </svg>
+              {t('sidebar.newChat')}
             </button>
           </div>
+          <div role="group" aria-label={t('sidebar.tools')} className="grid grid-cols-4 gap-1">
+            <ToolButton label={t('sidebar.toolsShort.loops')} fullLabel={t('sidebar.loops')} onClick={onOpenLoops}>
+              <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                <path d="M2 7a5 5 0 119 0 5 5 0 01-9 0z" stroke="currentColor" strokeWidth="1.2" />
+                <path d="M7 2v2M7 10v2M2 7h2M10 7h2" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+                <path d="M4.5 4.5l1 1M8.5 8.5l1 1M4.5 9.5l1-1M8.5 5.5l1-1" stroke="currentColor" strokeWidth="0.8" strokeLinecap="round" />
+              </svg>
+            </ToolButton>
+            <ToolButton label={t('sidebar.toolsShort.tasks')} fullLabel={t('sidebar.tasks')} onClick={onOpenTasks}>
+              <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                <circle cx="7" cy="7" r="5.5" stroke="currentColor" strokeWidth="1.2" />
+                <path d="M7 4v3l2 1.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </ToolButton>
+            <ToolButton label={t('sidebar.toolsShort.applications')} fullLabel={t('sidebar.applications')} onClick={onOpenApplications}>
+              <svg width="13" height="13" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                <rect x="2" y="2" width="4" height="4" rx="1" stroke="currentColor" strokeWidth="1.2" />
+                <rect x="8" y="2" width="4" height="4" rx="1" stroke="currentColor" strokeWidth="1.2" />
+                <rect x="2" y="8" width="4" height="4" rx="1" stroke="currentColor" strokeWidth="1.2" />
+                <path d="M9 10h3M10.5 8.5v3" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+              </svg>
+            </ToolButton>
+            <ToolButton label={t('sidebar.toolsShort.skills')} fullLabel={t('sidebar.skills')} onClick={onOpenSkills}>
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 3l1.9 4.8L18.7 9.7l-4.8 1.9L12 16.4l-1.9-4.8L5.3 9.7l4.8-1.9L12 3z" />
+              </svg>
+            </ToolButton>
+          </div>
           <button
-            onClick={onOpenLoops}
-            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs transition-colors"
-          >
-            <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-              <path d="M2 7a5 5 0 119 0 5 5 0 01-9 0z" stroke="currentColor" strokeWidth="1.2" />
-              <path d="M7 2v2M7 10v2M2 7h2M10 7h2" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
-              <path d="M4.5 4.5l1 1M8.5 8.5l1 1M4.5 9.5l1-1M8.5 5.5l1-1" stroke="currentColor" strokeWidth="0.8" strokeLinecap="round" />
-            </svg>
-            {t('sidebar.loops')}
-          </button>
-          <button
-            onClick={onOpenTasks}
-            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs transition-colors"
-          >
-            <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-              <circle cx="7" cy="7" r="5.5" stroke="currentColor" strokeWidth="1.2" />
-              <path d="M7 4v3l2 1.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-            {t('sidebar.tasks')}
-          </button>
-          <button
-            onClick={onOpenBots}
-            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs transition-colors"
-          >
-            <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-              <rect x="2.5" y="3.5" width="9" height="7" rx="1.5" stroke="currentColor" strokeWidth="1.2" />
-              <path d="M5.5 7h3M7 5.5v3" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
-              <path d="M5 2h4" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
-            </svg>
-            {t('sidebar.bots')}
-          </button>
-          <button
-            onClick={onOpenApplications}
-            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs transition-colors"
-          >
-            <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-              <rect x="2" y="2" width="4" height="4" rx="1" stroke="currentColor" strokeWidth="1.2" />
-              <rect x="8" y="2" width="4" height="4" rx="1" stroke="currentColor" strokeWidth="1.2" />
-              <rect x="2" y="8" width="4" height="4" rx="1" stroke="currentColor" strokeWidth="1.2" />
-              <path d="M9 10h3M10.5 8.5v3" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
-            </svg>
-            {t('sidebar.applications')}
-          </button>
-          <button
-            onClick={onOpenSkills}
-            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs transition-colors"
-          >
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <path d="M12 3l1.9 4.8L18.7 9.7l-4.8 1.9L12 16.4l-1.9-4.8L5.3 9.7l4.8-1.9L12 3z" />
-            </svg>
-            {t('sidebar.skills')}
-          </button>
-          <button
+            type="button"
             onClick={onOpenSettings}
-            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs transition-colors"
+            className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs transition-colors ${FOCUS_RING}`}
           >
-            <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
               <path d="M7 9a2 2 0 100-4 2 2 0 000 4z" stroke="currentColor" strokeWidth="1.2" fill="none" />
               <path d="M12.2 7c0-.3 0-.6-.1-.8l1.4-1.1-1.3-2.4-1.7.5c-.4-.3-.9-.6-1.4-.8L8.6.6h-2.8l-.4 1.8c-.5.2-1 .4-1.4.8l-1.7-.5-1.3 2.4 1.4 1.1c-.1.3-.1.6-.1.8s0 .6.1.8l-1.4 1.1 1.3 2.4 1.7-.5c.4.3.9.6 1.4.8l.4 1.8h2.8l.4-1.8c.5-.2 1-.4 1.4-.8l1.7.5 1.3-2.4-1.4-1.1c.1-.3.1-.6.1-.8z" stroke="currentColor" strokeWidth="1" fill="none" />
             </svg>

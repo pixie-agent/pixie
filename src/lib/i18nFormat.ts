@@ -1,5 +1,5 @@
 import type { TFunction } from "i18next";
-import { canonicalEngineId, isAcpEngineId, type ScheduleSpec, type AgentEngineId } from "../types";
+import { canonicalEngineId, isAcpEngineId, type AgentEngineId, type EnginePickNote, type ScheduleSpec } from "../types";
 import { AGENT_ENGINES } from "../types";
 import { tidyAgentName } from "./agentName";
 
@@ -54,6 +54,23 @@ export function engineLabel(id: AgentEngineId | string, t: TFunction): string {
       acpLabel ??
       canonical,
   });
+}
+
+/** Why an engine is not ready yet, in the words the rest of the app uses;
+ *  null when it is ready. */
+export function engineNoteLabel(note: EnginePickNote | null | undefined, t: TFunction): string | null {
+  switch (note) {
+    case "not-installed":
+      return t("engines.notInstalled");
+    case "needs-config":
+      return t("engines.notConfigured");
+    case "needs-login":
+      return t("engines.needsLogin");
+    case "disabled":
+      return t("settings.acpDisabled");
+    default:
+      return null;
+  }
 }
 
 /** Label for an ACP agent id ("acp/gemini" → "Gemini"): the registry label

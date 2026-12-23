@@ -734,22 +734,30 @@ pub struct TaskRunRecord {
 // Bots
 // ---------------------------------------------------------------------------
 
-/// A bot: a named, personified agent you chat with — identity (name/avatar/
-/// persona) plus an engine and a workspace. A SEPARATE concept from
-/// `ScheduledTask` (a timed one-shot job with no identity): bots are
-/// conversational entities, tasks are scheduled work, and neither subsumes
-/// the other. Persona reaches the engine via the `send_message` `persona`
-/// parameter (builtin: system prompt at session creation; ACP: prefixed onto
-/// the first prompt of a fresh session).
+/// A digital human (`Bot` in code and on disk): a named, personified agent you
+/// chat with — identity (name / avatar / persona / tone) plus an engine and a
+/// workspace. A SEPARATE concept from `ScheduledTask` (a timed one-shot job
+/// with no identity): digital humans are conversational entities, tasks are
+/// scheduled work, and neither subsumes the other. The persona reaches the
+/// engine via the `send_message` `persona` parameter (builtin: system prompt at
+/// session creation; ACP: prefixed onto the first prompt of a fresh session).
+///
+/// `greeting`, `starters` and `tone` were added later and are optional: a
+/// `bots.json` written before they existed still loads, and an unset value of
+/// those three is never written back, so such a file stays byte-identical
+/// after a round trip.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Bot {
     pub id: String,
     pub name: String,
-    /// Optional emoji avatar shown in the sidebar and the bots panel.
+    /// Optional avatar (an emoji or short glyph) shown in the sidebar, on the
+    /// home cards and in the chat. Absent renders as an initial-letter avatar.
     #[serde(default)]
     pub avatar: Option<String>,
-    /// Persona text injected as the engine system prompt (builtin: at session
-    /// creation; ACP: prefixed onto the first prompt of a fresh session).
+    /// Persona text — who this digital human is and how it replies. The
+    /// frontend composes it with the tone rule into the prompt that is
+    /// injected as the engine system prompt (builtin: at session creation;
+    /// ACP: prefixed onto the first prompt of a fresh session).
     #[serde(default)]
     pub persona: String,
     /// Workspace folder path (WorkspaceState.path). Used as the agent process CWD.
@@ -761,6 +769,19 @@ pub struct Bot {
     /// ISO-8601 (UTC) creation timestamp.
     #[serde(default = "default_created_at")]
     pub created_at: String,
+    /// Opening line shown while a conversation with this digital human is
+    /// still empty. Presentation only: the frontend shows it and never sends
+    /// it to the engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub greeting: Option<String>,
+    /// Suggested opening questions (at most a handful); clicking one sends it
+    /// as the user's message. Presentation only, like `greeting`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starters: Option<Vec<String>>,
+    /// Tone preset id. The frontend owns the ids and turns the one it knows
+    /// into a rule in the prompt; anything else reads as "no tone".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -8859,8 +8880,22 @@ async fn list_task_runs(app: AppHandle) -> Result<Vec<TaskRunRecord>, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Bots: persistence, CRUD, manual runs
+// Digital humans: persistence, CRUD, manual runs
 // ---------------------------------------------------------------------------
+
+/// Workspace value in a `create_bot` / `update_bot` payload meaning "give this
+/// digital human a fresh dedicated folder". Same constant as `NEW_BOT_WORKSPACE`
+/// in src/lib/humans.ts. It is resolved before anything is written, so it
+/// never reaches `bots.json`.
+const NEW_BOT_WORKSPACE: &str = "__new__";
+
+/// Whether a bot payload asks for a fresh dedicated folder instead of naming
+/// an existing one. A blank workspace counts as the same request: there is no
+/// folder to run in, so the digital human gets its own.
+fn wants_dedicated_workspace(workspace: &str) -> bool {
+    let trimmed = workspace.trim();
+    trimmed.is_empty() || trimmed == NEW_BOT_WORKSPACE
+}
 
 #[tauri::command]
 async fn list_bots(app: AppHandle) -> Result<Vec<Bot>, String> {
@@ -8869,11 +8904,18 @@ async fn list_bots(app: AppHandle) -> Result<Vec<Bot>, String> {
 
 #[tauri::command]
 async fn create_bot(app: AppHandle, mut bot: Bot) -> Result<Bot, String> {
+    let name = bot.name.trim();
+    if name.is_empty() {
+        return Err("Bot name must not be empty".into());
+    }
+    bot.name = name.to_string();
     if bot.id.is_empty() {
         bot.id = uuid::Uuid::new_v4().to_string();
     }
-    if bot.name.trim().is_empty() {
-        return Err("Bot name must not be empty".into());
+    // The dedicated folder is made only after the payload is known to be
+    // valid, so a rejected create leaves no empty folder behind.
+    if wants_dedicated_workspace(&bot.workspace) {
+        bot.workspace = new_bot_workspace(&app, &bot.name)?;
     }
     bot.created_at = default_created_at();
     let mut bots = load_bots(&app);
@@ -8883,12 +8925,19 @@ async fn create_bot(app: AppHandle, mut bot: Bot) -> Result<Bot, String> {
 }
 
 #[tauri::command]
-async fn update_bot(app: AppHandle, bot: Bot) -> Result<(), String> {
-    if bot.name.trim().is_empty() {
+async fn update_bot(app: AppHandle, mut bot: Bot) -> Result<(), String> {
+    let name = bot.name.trim();
+    if name.is_empty() {
         return Err("Bot name must not be empty".into());
     }
+    bot.name = name.to_string();
     let mut bots = load_bots(&app);
+    // Found first, folder second: an unknown id must not leave a fresh
+    // dedicated folder behind.
     if let Some(existing) = bots.iter_mut().find(|b| b.id == bot.id) {
+        if wants_dedicated_workspace(&bot.workspace) {
+            bot.workspace = new_bot_workspace(&app, &bot.name)?;
+        }
         *existing = bot;
     } else {
         return Err("Bot not found".into());
@@ -8903,14 +8952,10 @@ async fn delete_bot(app: AppHandle, bot_id: String) -> Result<(), String> {
     persist_bots(&app, &bots)
 }
 
-/// Create a fresh dedicated workspace directory for a bot:
-/// `<data_dir>/bot_workspaces/<sanitized name>-<id8>`. Bots default to their
-/// own directory instead of reusing one of the user's existing workspaces, so
-/// an agent driving a bot never reaches files outside that bot's sandbox.
-#[tauri::command]
-async fn create_bot_workspace(app: AppHandle, name: String) -> Result<String, String> {
-    // Keep letters/digits (CJK included) and dashes; everything else folds to
-    // '-', then trim/cap so the directory name stays filesystem-friendly.
+/// Folder-name part of a digital human's dedicated workspace: letters, digits
+/// (CJK included) and dashes are kept, everything else folds to '-', then the
+/// name is trimmed and capped so it stays filesystem-friendly.
+fn bot_workspace_folder_name(name: &str) -> String {
     let folded: String = name
         .chars()
         .map(|c| {
@@ -8925,18 +8970,35 @@ async fn create_bot_workspace(app: AppHandle, name: String) -> Result<String, St
     if clean.is_empty() {
         clean = "bot".to_string();
     }
+    clean
+}
+
+/// Create a fresh dedicated workspace directory for a digital human:
+/// `<data_dir>/bot_workspaces/<sanitized name>-<id8>`. Digital humans default
+/// to their own directory instead of reusing one of the user's existing
+/// workspaces, so an agent driving one never reaches files outside its sandbox.
+fn new_bot_workspace(app: &AppHandle, name: &str) -> Result<String, String> {
+    let clean = bot_workspace_folder_name(name);
     let id8 = &uuid::Uuid::new_v4().simple().to_string()[..8];
-    let dir = get_data_dir(&app)?
+    let dir = get_data_dir(app)?
         .join("bot_workspaces")
         .join(format!("{clean}-{id8}"));
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create bot workspace {}: {e}", dir.display()))?;
     // Same symlink guard the run path applies to task workspaces.
     let dir = ensure_directory_no_symlink(&dir, "Bot workspace")?;
-    // Seed the agent guidance files so bots learn the `pixie` CLI contract
-    // (scheduled tasks via `pixie task`, not their built-in cron tools).
+    // Seed the agent guidance files so digital humans learn the `pixie` CLI
+    // contract (scheduled tasks via `pixie task`, not their built-in cron tools).
     write_bot_guidance_files(&dir);
     Ok(dir.to_string_lossy().to_string())
+}
+
+/// Create a dedicated workspace on its own. The create wizard normally sends
+/// `NEW_BOT_WORKSPACE` inside the `create_bot` payload instead; this command
+/// remains for callers that want the folder first.
+#[tauri::command]
+async fn create_bot_workspace(app: AppHandle, name: String) -> Result<String, String> {
+    new_bot_workspace(&app, &name)
 }
 
 /// Delimit the guidance block Pixie owns inside a bot workspace's `CLAUDE.md` /
@@ -11174,6 +11236,84 @@ mod tests {
         // No persona / blank persona: the prompt passes through untouched.
         assert_eq!(with_persona_prefix(None, "hello".into()), "hello");
         assert_eq!(with_persona_prefix(Some("   "), "hello".into()), "hello");
+    }
+
+    #[test]
+    fn bot_loads_without_the_optional_digital_human_fields_and_writes_back_the_same() {
+        // bots.json as a build before greeting / starters / tone wrote it.
+        let legacy = r#"{"id":"b1","name":"小狐","avatar":"🦊","persona":"你是一只狐狸","workspace":"/tmp/ws","engine":"builtin","created_at":"2026-12-21T08:00:00+00:00"}"#;
+        let bot: Bot = serde_json::from_str(legacy).expect("legacy bot must load");
+        assert_eq!(bot.greeting, None);
+        assert_eq!(bot.starters, None);
+        assert_eq!(bot.tone, None);
+        // Nothing is added on write, so the round trip reproduces the object.
+        let rewritten = serde_json::to_value(&bot).unwrap();
+        let original: serde_json::Value = serde_json::from_str(legacy).unwrap();
+        assert_eq!(rewritten, original);
+
+        // An explicit null is an unset value, not a stored one.
+        let nulled: Bot = serde_json::from_str(
+            r#"{"id":"b1","name":"n","workspace":"/w","greeting":null,"starters":null,"tone":null}"#,
+        )
+        .unwrap();
+        assert_eq!(nulled.greeting, None);
+        assert_eq!(nulled.starters, None);
+        assert_eq!(nulled.tone, None);
+        let json = serde_json::to_string(&nulled).unwrap();
+        assert!(!json.contains("greeting"));
+        assert!(!json.contains("starters"));
+        assert!(!json.contains("tone"));
+    }
+
+    #[test]
+    fn bot_keeps_the_digital_human_fields_across_a_round_trip() {
+        let bot: Bot = serde_json::from_str(
+            r#"{"id":"b1","name":"小狐","persona":"你是一只狐狸","workspace":"/tmp/ws",
+                "created_at":"2026-12-21T08:00:00+00:00",
+                "greeting":"你好呀","starters":["你是谁","会什么"],"tone":"warm"}"#,
+        )
+        .unwrap();
+        assert_eq!(bot.greeting.as_deref(), Some("你好呀"));
+        assert_eq!(
+            bot.starters.as_deref(),
+            Some(["你是谁".to_string(), "会什么".to_string()].as_slice())
+        );
+        assert_eq!(bot.tone.as_deref(), Some("warm"));
+
+        let back: Bot = serde_json::from_str(&serde_json::to_string(&bot).unwrap()).unwrap();
+        assert_eq!(back.greeting, bot.greeting);
+        assert_eq!(back.starters, bot.starters);
+        assert_eq!(back.tone, bot.tone);
+    }
+
+    #[test]
+    fn a_bot_payload_asks_for_a_dedicated_folder_with_the_sentinel_or_a_blank_workspace() {
+        assert!(wants_dedicated_workspace(NEW_BOT_WORKSPACE));
+        assert!(wants_dedicated_workspace(""));
+        assert!(wants_dedicated_workspace("   "));
+        // An existing folder is used as named. The sentinel is matched as a
+        // whole value: the same letters inside a real path stay a real path.
+        assert!(!wants_dedicated_workspace("/Users/me/project"));
+        assert!(!wants_dedicated_workspace("/tmp/__new__/x"));
+    }
+
+    #[test]
+    fn bot_workspace_folder_name_stays_filesystem_friendly() {
+        assert_eq!(bot_workspace_folder_name("小狐"), "小狐");
+        assert_eq!(bot_workspace_folder_name("Code Buddy"), "Code-Buddy");
+        assert_eq!(bot_workspace_folder_name("  a/b\\c:d  "), "a-b-c-d");
+        assert_eq!(
+            bot_workspace_folder_name("under_score-kept"),
+            "under_score-kept"
+        );
+        // Nothing usable in the name: the generic one.
+        assert_eq!(bot_workspace_folder_name("///"), "bot");
+        assert_eq!(bot_workspace_folder_name(""), "bot");
+        // Capped at 32 characters — characters, not bytes.
+        assert_eq!(
+            bot_workspace_folder_name(&"狐".repeat(40)).chars().count(),
+            32
+        );
     }
 
     #[test]

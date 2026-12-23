@@ -92,6 +92,9 @@ interface InputBarProps {
   usage?: MessageUsage;
   /** Kill the session and rebind to a fresh one (next message starts clean). */
   onNewSession?: () => void;
+  /** Composer placeholder override (and accessible name): a digital human's
+   *  conversation says who is being talked to. */
+  placeholder?: string;
 }
 
 const MAX_CHARS = 8000;
@@ -191,6 +194,7 @@ export default function InputBar({
   stopShortcutLabel,
   usage,
   onNewSession,
+  placeholder,
 }: InputBarProps) {
   const { t, currentLanguage } = useTranslation();
   const { engines: allEngines } = useAcpAgents();
@@ -696,8 +700,9 @@ export default function InputBar({
                 ? (disabledHint ?? t('chat.addWorkspaceHint'))
                 : isGenerating
                   ? t('chat.queuePlaceholder')
-                  : t('chat.newMessage')
+                  : placeholder ?? t('chat.newMessage')
             }
+            aria-label={placeholder ?? t('chat.newMessage')}
             rows={3}
             className="flex-1 bg-transparent text-[var(--text-primary)] placeholder-[var(--text-secondary)] resize-none outline-none text-sm leading-6 max-h-[192px] px-4 py-2.5"
           />

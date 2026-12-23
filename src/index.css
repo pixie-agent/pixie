@@ -545,6 +545,58 @@ body.companion-body {
   animation: search-palette-in 0.15s ease-out;
 }
 
+/* -------------------------------------------------------------------------- */
+/*  Digital humans: confirm dialog + loading skeletons                        */
+/* -------------------------------------------------------------------------- */
+
+@keyframes confirm-backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes confirm-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.confirm-backdrop {
+  animation: confirm-backdrop-in 0.15s ease-out;
+}
+
+.confirm-dialog {
+  animation: confirm-dialog-in 0.18s ease-out;
+}
+
+/* Placeholder shape while a digital-human list is still loading. */
+@keyframes skeleton-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
+.skeleton {
+  animation: skeleton-pulse 1.4s ease-in-out infinite;
+  background-color: var(--bg-tertiary);
+  border-radius: 8px;
+}
+
+.skeleton-circle {
+  border-radius: 9999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .confirm-backdrop,
+  .confirm-dialog,
+  .skeleton {
+    animation: none;
+  }
+}
+
 /* Collapsible KB context in user messages */
 .kb-entry {
   margin-bottom: 0.5rem;

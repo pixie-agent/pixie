@@ -6,6 +6,8 @@ import { formatShortDate } from "./lib/i18nFormat";
 import { formatShortcut, shortcutMatches, type ShortcutsConfig } from "./lib/shortcuts";
 import Sidebar from "./components/Sidebar";
 import InputBar from "./components/InputBar";
+import ConfirmDialog from "./components/ConfirmDialog";
+import BotAvatar from "./components/BotAvatar";
 import QueueTray from "./components/QueueTray";
 import { openExternal } from "./openExternal";
 import { useChat } from "./hooks/useChat";
@@ -20,7 +22,8 @@ const CliTerminal = lazy(() => import("./components/CliTerminal"));
 const Settings = lazy(() => import("./components/Settings"));
 const MarketplacePanel = lazy(() => import("./components/MarketplacePanel"));
 const ScheduledTasksPanel = lazy(() => import("./components/ScheduledTasksPanel"));
-const BotsPanel = lazy(() => import("./components/BotsPanel"));
+const HumanStudio = lazy(() => import("./components/HumanStudio"));
+const HumanHome = lazy(() => import("./components/HumanHome"));
 const LoopTasksPanel = lazy(() => import("./components/LoopTasksPanel"));
 const FileExplorer = lazy(() => import("./components/RightPanel"));
 const SearchPalette = lazy(() => import("./components/SearchPalette"));
@@ -39,13 +42,18 @@ import type {
   PreviewTarget,
   SkillEntry,
   TaskRunRecord,
+  Bot,
 } from "./types";
-import { canonicalEngineId, pickDefaultEngine, shouldAutoProbe } from "./types";
-import { engineLabel } from "./lib/i18nFormat";
+import { canonicalEngineId, enginePickNote, pickDefaultEngine, shouldAutoProbe } from "./types";
+import { engineLabel, engineNoteLabel } from "./lib/i18nFormat";
 import type { ApplicationChatTarget } from "./components/ApplicationChat";
+import type { ChatHuman } from "./components/ChatView";
+import type { HumanStudioMode, StudioResume } from "./components/HumanStudio";
+import type { ConversationEntry } from "./hooks/useChat";
+import { botGreeting, botPrompt, botStarters, botTagline, isDedicatedBotWorkspace } from "./lib/humans";
 import { bootstrap, getConfig, getHistory, updateConfig, UI_SCALE_OPTIONS, type AppTheme, type UiScale } from "./lib/storage";
 
-type MainView = "chat" | "tasks" | "bots" | "loops" | "skills" | "applications" | "settings";
+type MainView = "chat" | "tasks" | "human-studio" | "loops" | "skills" | "applications" | "settings";
 
 const ABSOLUTE_PATH_RE = /^(\/|\\\\|[a-zA-Z]:[\\/])/;
 const MAIN_VIEW_MOUNT_DELAY_MS = 45;
@@ -147,8 +155,12 @@ function AppShell() {
   /** Settings opened for this engine's environment block — where the composer's
    *  "Pixie is not configured" row lands. null = plain Settings. */
   const [settingsFocusEngine, setSettingsFocusEngine] = useState<AgentEngineId | null>(null);
+  /** The view the main column shows. `mainViewLoading` is derived from it and
+   *  `mainView`, so a change shows the loading state from its first frame and
+   *  can never be left on: returning to the view still shown within the delay
+   *  (Escape, then ⌘D) used to leave the flag set with no timer to clear it. */
   const [displayMainView, setDisplayMainView] = useState<MainView>("chat");
-  const [mainViewLoading, setMainViewLoading] = useState(false);
+  const mainViewLoading = mainView !== displayMainView;
   const mainViewLoadTokenRef = useRef(0);
   const [theme, setTheme] = useState<AppTheme>(() => getConfig().theme);
   const [uiScale, setUiScale] = useState<UiScale>(() => getConfig().uiScale);
@@ -172,6 +184,28 @@ function AppShell() {
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [kbEnabled, setKbEnabled] = useState(false);
+
+  // The digital-human studio. Its state and opener sit with the other state
+  // because the keyboard-shortcut handler, further down, opens it.
+  /** The studio's current visit; `key` gives every visit a fresh mount. */
+  const [studio, setStudio] = useState<{ mode: HumanStudioMode; key: number } | null>(null);
+  const openHumanStudio = useCallback((mode: HumanStudioMode) => {
+    // A fresh mount for every visit: another digital human, or "create" again.
+    setStudio((prev) => ({ mode, key: (prev?.key ?? 0) + 1 }));
+    setMainView("human-studio");
+  }, []);
+
+  // Digital humans first: `useChat` reads them (a conversation takes its
+  // digital human's current prompt when it starts), so they must exist before it.
+  const {
+    bots,
+    loaded: botsLoaded,
+    error: botsError,
+    refresh: refreshBots,
+    create: createBot,
+    update: updateBot,
+    remove: deleteBot,
+  } = useBots();
 
   const {
     unifiedConversations,
@@ -202,6 +236,7 @@ function AppShell() {
     addWorkspacePath,
     createConversation,
     switchConversation,
+    clearActiveConversation,
     renameConversation,
     setConversationModel,
     setConversationEngine,
@@ -223,7 +258,8 @@ function AppShell() {
     enqueueMessage,
     clearQueue,
     removeQueuedMessage,
-  } = useChat(engineModelConfigs);
+    restampBot,
+  } = useChat(engineModelConfigs, bots);
 
   // Latest assistant usage carries the context-occupancy snapshot the input
   // bar's indicator renders (turn usage is refreshed throughout streaming).
@@ -236,31 +272,23 @@ function AppShell() {
     return undefined;
   }, [activeConversation]);
 
+  // A changed view shows a brief loading state first, then mounts. (Mounting
+  // a panel is itself work, and without it the click looks ignored.)
   useEffect(() => {
-    if (mainView === displayMainView) {
-      return;
-    }
+    if (!mainViewLoading) return;
     mainViewLoadTokenRef.current += 1;
     const token = mainViewLoadTokenRef.current;
-    const loadingTimer = window.setTimeout(() => {
-      if (mainViewLoadTokenRef.current !== token) return;
-      setMainViewLoading(true);
-    }, 0);
     const mountTimer = window.setTimeout(() => {
       if (mainViewLoadTokenRef.current !== token) return;
       setDisplayMainView(mainView);
-      setMainViewLoading(false);
     }, MAIN_VIEW_MOUNT_DELAY_MS);
-    return () => {
-      window.clearTimeout(loadingTimer);
-      window.clearTimeout(mountTimer);
-    };
-  }, [displayMainView, mainView]);
+    return () => window.clearTimeout(mountTimer);
+  }, [mainView, mainViewLoading]);
 
+  /** The loading state has a way out: Cancel stays on the view still shown. */
   const cancelMainViewLoad = useCallback(() => {
     mainViewLoadTokenRef.current += 1;
     setMainView(displayMainView);
-    setMainViewLoading(false);
   }, [displayMainView]);
 
   /** Engine a brand-new conversation starts on: the preferred engine when it
@@ -386,13 +414,6 @@ function AppShell() {
     }
     setHeaderEditing(false);
   }, [headerEditValue, activeConversation, renameConversation]);
-
-  const {
-    bots,
-    create: createBot,
-    update: updateBot,
-    remove: deleteBot,
-  } = useBots();
 
   // Companion pet: open the conversation the user clicked in the pet card.
   useCompanionNavigate(switchConversation, setMainView);
@@ -538,6 +559,11 @@ function AppShell() {
         createConversation(undefined, newConversationEngine);
         return;
       }
+      if (shortcutMatches(shortcuts.newDigitalHuman, e)) {
+        e.preventDefault();
+        openHumanStudio({ kind: "create" });
+        return;
+      }
       if (shortcutMatches(shortcuts.toggleSidebar, e)) {
         e.preventDefault();
         setSidebarOpen((prev) => !prev);
@@ -583,14 +609,20 @@ function AppShell() {
       // Stop generation (default: Escape). Skipped while the search palette is
       // open — its own handler consumes Escape to close, and stopping a running
       // agent just because the user dismissed a dialog would be surprising.
-      if (shortcutMatches(shortcuts.stopGeneration, e) && isGenerating && !searchOpen) {
+      // Same for the digital-human studio, where Escape closes the studio.
+      if (
+        shortcutMatches(shortcuts.stopGeneration, e) &&
+        isGenerating &&
+        !searchOpen &&
+        mainView !== "human-studio"
+      ) {
         e.preventDefault();
         stopGeneration();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [createConversation, newConversationEngine, isGenerating, stopGeneration, shortcuts, searchOpen, canToggleCli, handleToggleCliTerminal]);
+  }, [createConversation, newConversationEngine, isGenerating, stopGeneration, shortcuts, searchOpen, canToggleCli, handleToggleCliTerminal, openHumanStudio, mainView]);
 
   const handleThemeChange = useCallback((t: AppTheme) => setTheme(t), []);
   const handleUiScaleChange = useCallback((scale: UiScale) => setUiScale(scale), []);
@@ -785,6 +817,167 @@ ${entries}
 `;
   }
 
+  // -------------------------------------------------------------------------
+  // Digital humans: the studio, the home, and talking to one
+  // -------------------------------------------------------------------------
+
+  /** What a studio visit left unfinished (a creation, or edits to one digital
+   *  human), offered again next time. In memory only. */
+  const [studioResume, setStudioResume] = useState<StudioResume | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Bot | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  /** The delete button that opened the confirmation; focus goes back to it
+   *  when the dialog closes without deleting. */
+  const deleteTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const getDeleteTrigger = useCallback(() => deleteTriggerRef.current, []);
+
+  // What the digital-human actions read when they run, behind one ref. The
+  // callbacks below therefore keep a stable identity across stream flushes,
+  // which is what keeps the sidebar's memoized rows from re-rendering.
+  const humansNavRef = useRef({ entries: unifiedConversations, bots, t, createConversation, switchConversation });
+  useEffect(() => {
+    humansNavRef.current = { entries: unifiedConversations, bots, t, createConversation, switchConversation };
+  });
+
+  /** The digital-human home: the main column with no conversation open. */
+  const openHumansHome = useCallback(() => {
+    setMainView("chat");
+    clearActiveConversation();
+  }, [clearActiveConversation]);
+
+  /** A brand-new conversation with a digital human. It opens on the digital
+   *  human's own folder, which stays out of the workspace list on purpose —
+   *  a plain chat started afterwards must not end up running there. */
+  const startHumanConversation = useCallback((bot: Bot) => {
+    const { createConversation, t } = humansNavRef.current;
+    createConversation(bot.workspace, canonicalEngineId(bot.engine) as AgentEngineId, undefined, {
+      botId: bot.id,
+      botName: bot.name,
+      botAvatar: bot.avatar ?? undefined,
+      // The snapshot serves a conversation that outlives its digital human;
+      //  while the digital human exists, its CURRENT prompt is read when the
+      //  chat starts (see `sendMessage`).
+      botPersona: botPrompt(bot, t),
+      title: t("sidebar.newChat"),
+    });
+    setMainView("chat");
+  }, []);
+
+  /** Continue a digital human: its newest conversation — an empty one that is
+   *  already open for it counts, so repeated clicks never stack drafts. */
+  const continueHumanConversation = useCallback((botId: string) => {
+    const nav = humansNavRef.current;
+    if (!nav.bots.some((b) => b.id === botId)) return;
+    const newest = nav.entries.reduce<ConversationEntry | null>(
+      (best, entry) =>
+        entry.conversation.botId === botId && (!best || entry.conversation.updatedAt > best.conversation.updatedAt)
+          ? entry
+          : best,
+      null,
+    );
+    if (!newest) {
+      const bot = nav.bots.find((b) => b.id === botId);
+      if (bot) startHumanConversation(bot);
+      return;
+    }
+    nav.switchConversation(newest.conversation.id, newest.workspaceId);
+    setMainView("chat");
+  }, [startHumanConversation]);
+
+  const startHumanConversationById = useCallback((botId: string) => {
+    const bot = humansNavRef.current.bots.find((b) => b.id === botId);
+    if (bot) startHumanConversation(bot);
+  }, [startHumanConversation]);
+
+  /** Open the studio on a digital human — on a given step when the caller
+   *  knows what needs attention (an engine that is not ready yet). */
+  const editHuman = useCallback((botId: string, step?: "abilities") => {
+    const bot = humansNavRef.current.bots.find((b) => b.id === botId);
+    if (bot) openHumanStudio(step ? { kind: "edit", bot, step } : { kind: "edit", bot });
+  }, [openHumanStudio]);
+
+  const updateHuman = useCallback(async (next: Bot) => {
+    await updateBot(next);
+    // Conversations carry the name and avatar as a snapshot: keep them in step.
+    restampBot(next);
+  }, [updateBot, restampBot]);
+
+  const requestDeleteHuman = useCallback((bot: Bot, trigger: HTMLButtonElement) => {
+    setDeleteError(null);
+    deleteTriggerRef.current = trigger;
+    setDeleteTarget(bot);
+  }, []);
+
+  const confirmDeleteHuman = useCallback(async () => {
+    if (!deleteTarget) return;
+    const target = deleteTarget;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await deleteBot(target.id);
+      setDeleteTarget(null);
+      // Its conversations stay, to be found among the plain chats — except
+      // the empty ones: nothing of them is lost, and left behind they would
+      // only be so many "new chat" rows for a digital human that is gone.
+      for (const { conversation } of unifiedConversations) {
+        if (conversation.botId === target.id && conversation.messages.length === 0) {
+          deleteConversation(conversation.id);
+        }
+      }
+    } catch (e) {
+      setDeleteError(typeof e === "string" ? e : e instanceof Error ? e.message : String(e));
+    } finally {
+      setDeleting(false);
+    }
+  }, [deleteTarget, deleteBot, unifiedConversations, deleteConversation]);
+
+  /** The digital human behind the open conversation, as the chat shows it:
+   *  the live one, else (it was deleted) the snapshot the conversation
+   *  carries. Depends on values only, so a stream flush — which replaces the
+   *  conversation object — does not replace this one (every reply's identity
+   *  row is memoized against it). */
+  const activeLiveBot = activeConversation?.botId ? bots.find((b) => b.id === activeConversation.botId) : undefined;
+  const activeBotId = activeLiveBot?.id ?? "";
+  const snapshotName = activeConversation?.botName;
+  const snapshotAvatar = activeConversation?.botAvatar;
+  const snapshotPersona = activeConversation?.botPersona;
+  const activeHuman = useMemo<ChatHuman | null>(() => {
+    if (!activeLiveBot && !snapshotName) return null;
+    const name = activeLiveBot?.name ?? snapshotName ?? "";
+    return {
+      name,
+      avatar: activeLiveBot?.avatar ?? snapshotAvatar ?? null,
+      tagline: botTagline(activeLiveBot ?? { persona: snapshotPersona ?? "" }, t("humans.taglineFallback")),
+      greeting: botGreeting(activeLiveBot ?? { name, greeting: null }, t),
+      starters: botStarters(activeLiveBot, t),
+      engineLabel: activeLiveBot ? engineLabel(activeLiveBot.engine, t) : undefined,
+    };
+  }, [activeLiveBot, snapshotName, snapshotAvatar, snapshotPersona, t]);
+  /** Why the digital human behind the conversation cannot run yet — said on
+   *  its start screen, before a message is typed and lost to an error. */
+  const activeHumanEngine = activeLiveBot
+    ? (canonicalEngineId(activeLiveBot.engine) as AgentEngineId)
+    : null;
+  const activeHumanEngineNote = useMemo(() => {
+    if (!activeHumanEngine) return null;
+    const status = engineStatuses?.find((s) => s.id === activeHumanEngine);
+    return engineNoteLabel(enginePickNote(status, readyEngineIds.includes(activeHumanEngine)), t);
+  }, [activeHumanEngine, engineStatuses, readyEngineIds, t]);
+  /** The composer addresses a digital human by name. */
+  const composerPlaceholder = activeHuman
+    ? t("humans.composerPlaceholder", { name: activeHuman.name })
+    : undefined;
+  /** A start-screen question is sent like any typed message. */
+  const sendToActiveConversation = useCallback((text: string) => {
+    void sendMessage(text);
+  }, [sendMessage]);
+  const deleteTargetConversationCount = deleteTarget
+    ? unifiedConversations.filter(
+        (e) => e.conversation.botId === deleteTarget.id && e.conversation.messages.length > 0,
+      ).length
+    : 0;
+
   // Show splash while loading
   if (engineStatuses === null) {
     return <SplashScreen />;
@@ -822,7 +1015,6 @@ ${entries}
         onDelete={deleteConversation}
         onRename={renameConversation}
         onOpenSettings={() => openMainView("settings")}
-        onOpenBots={() => openMainView("bots")}
         onOpenTasks={() => openMainView("tasks")}
         onOpenLoops={() => openMainView("loops")}
         onOpenSkills={() => openMainView("skills")}
@@ -830,6 +1022,16 @@ ${entries}
         isOpen={sidebarOpen}
         onClose={closeSidebar}
         loopTasks={loopTasks}
+        bots={bots}
+        botsLoaded={botsLoaded}
+        botsError={botsError}
+        humansOpen={displayMainView === "chat" && !activeConversation}
+        onRetryHumans={() => void refreshBots()}
+        onOpenHumans={openHumansHome}
+        onCreateHuman={() => openHumanStudio({ kind: "create" })}
+        onSelectHuman={continueHumanConversation}
+        onNewHumanConversation={startHumanConversationById}
+        onEditHuman={editHuman}
       />
 
       <div className="flex-1 flex flex-col min-w-[420px]" data-page-find-scope="main">
@@ -880,6 +1082,51 @@ ${entries}
                   </svg>
                 </button>
                 <div className="min-w-0 flex-1">
+                  {activeHuman ? (
+                    /* A digital human's conversation: the digital human is the
+                       title, the conversation's own title sits under it. */
+                    <>
+                      <div className="flex items-center gap-2">
+                        <BotAvatar name={activeHuman.name} avatar={activeHuman.avatar} />
+                        <h1 className="text-sm font-semibold text-[var(--text-primary)] truncate">
+                          {activeHuman.name}
+                        </h1>
+                      </div>
+                      {activeConversation && (headerEditing ? (
+                        <input
+                          ref={headerEditRef}
+                          type="text"
+                          value={headerEditValue}
+                          onChange={(e) => setHeaderEditValue(e.target.value)}
+                          onBlur={commitHeaderEdit}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") commitHeaderEdit();
+                            if (e.key === "Escape") setHeaderEditing(false);
+                          }}
+                          aria-label={t('header.editTitle')}
+                          className="w-full rounded border border-[var(--accent)] bg-[var(--bg-primary)] px-1 py-0 text-xs text-[var(--text-primary)] outline-none"
+                        />
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setHeaderEditValue(activeConversation.title);
+                            setHeaderEditing(true);
+                            setTimeout(() => headerEditRef.current?.select(), 0);
+                          }}
+                          className="-ml-1 flex max-w-full items-center gap-1 rounded px-1 text-[11px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                          title={t('header.editTitle')}
+                          aria-label={t('header.editTitle')}
+                        >
+                          <span className="truncate">{activeConversation.title}</span>
+                          <svg width="12" height="12" viewBox="0 0 14 14" fill="none" className="shrink-0 opacity-60">
+                            <path d="M10.5 1.5l2 2-9 9H1.5v-2l9-9zM13.5 4.5l-2-2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
+                          </svg>
+                        </button>
+                      ))}
+                    </>
+                  ) : (
+                  <>
                   {headerEditing ? (
                     <input
                       ref={headerEditRef}
@@ -891,6 +1138,7 @@ ${entries}
                         if (e.key === "Enter") commitHeaderEdit();
                         if (e.key === "Escape") setHeaderEditing(false);
                       }}
+                      aria-label={t('header.editTitle')}
                       className="text-sm font-semibold text-[var(--text-primary)] bg-[var(--bg-primary)] border border-[var(--accent)] rounded px-1 py-0 outline-none w-full"
                     />
                   ) : (
@@ -916,6 +1164,8 @@ ${entries}
                       )}
                     </div>
                   )}
+                  </>
+                  )}
                   {(activeWorkspace || activeConversation) && (
                     <p className="text-[10px] text-[var(--text-secondary)] truncate" title={activeWorkspace?.path ?? undefined}>
                       {activeWorkspace && defaultWorkspacePath && activeWorkspace.path !== defaultWorkspacePath && (
@@ -931,6 +1181,35 @@ ${entries}
                   )}
                 </div>
               </div>
+              {/* A digital human's conversation: start another one with it, or
+                  change who it is */}
+              {activeConversation && activeLiveBot && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => startHumanConversationById(activeBotId)}
+                    className="shrink-0 ml-2 p-1.5 rounded-lg text-[var(--accent)] hover:bg-[var(--bg-tertiary)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    title={t('humans.newConversationWith', { name: activeHuman?.name ?? "" })}
+                    aria-label={t('humans.newConversationWith', { name: activeHuman?.name ?? "" })}
+                  >
+                    <svg width="18" height="18" viewBox="0 0 16 16" fill="none">
+                      <path d="M2 3.5A1.5 1.5 0 013.5 2h9A1.5 1.5 0 0114 3.5v6a1.5 1.5 0 01-1.5 1.5H6.5L3 13.5V11h-.5A1.5 1.5 0 011 9.5v-6z" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
+                      <path d="M8 4.5v4M6 6.5h4" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => editHuman(activeBotId)}
+                    className="shrink-0 ml-1 p-1.5 rounded-lg text-[var(--accent)] hover:bg-[var(--bg-tertiary)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    title={t('humans.editName', { name: activeHuman?.name ?? "" })}
+                    aria-label={t('humans.editName', { name: activeHuman?.name ?? "" })}
+                  >
+                    <svg width="18" height="18" viewBox="0 0 14 14" fill="none">
+                      <path d="M10.5 1.5l2 2-9 9H1.5v-2l9-9zM13.5 4.5l-2-2" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round"/>
+                    </svg>
+                  </button>
+                </>
+              )}
               <button
                 onClick={() => setSearchOpen(true)}
                 className="shrink-0 ml-2 p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] transition-colors"
@@ -1041,134 +1320,171 @@ ${entries}
               )
             ) : (
               <>
-            <div className="flex-1 min-h-0 flex flex-col">
-              <Suspense fallback={<LoadingPanel />}>
-                <ChatView conversation={activeConversation} isGenerating={isGenerating} onOpenPreview={handleOpenPreview} onRespondPermission={respondPermission} onRetry={retryFailedMessage} />
-              </Suspense>
-            </div>
+              {/* No conversation open: the digital-human home. With one: the
+                  conversation and the composer. */}
+              {activeConversation ? (
+                <>
+                  <div className="flex-1 min-h-0 flex flex-col">
+                    <Suspense fallback={<LoadingPanel />}>
+                      <ChatView
+                        conversation={activeConversation}
+                        isGenerating={isGenerating}
+                        onOpenPreview={handleOpenPreview}
+                        onRespondPermission={respondPermission}
+                        onRetry={retryFailedMessage}
+                        human={activeHuman}
+                        onSend={sendToActiveConversation}
+                        onEditHuman={activeLiveBot ? () => editHuman(activeLiveBot.id) : undefined}
+                        engineNote={activeHumanEngineNote}
+                        onFixEngine={activeLiveBot ? () => editHuman(activeLiveBot.id, "abilities") : undefined}
+                      />
+                    </Suspense>
+                  </div>
 
-            {activeId && (
-              <QueueTray
-                items={messageQueues[activeId] ?? []}
-                onRemove={(msgId) => removeQueuedMessage(activeId, msgId)}
-                onClearAll={() => clearQueue(activeId)}
-              />
-            )}
+                  {activeId && (
+                    <QueueTray
+                      items={messageQueues[activeId] ?? []}
+                      onRemove={(msgId) => removeQueuedMessage(activeId, msgId)}
+                      onClearAll={() => clearQueue(activeId)}
+                    />
+                  )}
 
-            <InputBar
-              onSend={(msg, images) => {
-                if (kbEnabled) {
-                  void (async () => {
-                    try {
-                      const vaultPath = getConfig().vaultPath ?? null;
-                      const results = await invoke<KbSearchResult[]>("search_kb", {
-                        query: msg.trim(),
-                        vaultPath,
-                      });
-                      if (results.length > 0) {
-                        const ctx = formatKbContext(results);
-                        sendMessage(`${ctx}\n${msg}`, undefined, images);
-                        return;
+                  <InputBar
+                    onSend={(msg, images) => {
+                      if (kbEnabled) {
+                        void (async () => {
+                          try {
+                            const vaultPath = getConfig().vaultPath ?? null;
+                            const results = await invoke<KbSearchResult[]>("search_kb", {
+                              query: msg.trim(),
+                              vaultPath,
+                            });
+                            if (results.length > 0) {
+                              const ctx = formatKbContext(results);
+                              sendMessage(`${ctx}\n${msg}`, undefined, images);
+                              return;
+                            }
+                          } catch (e) {
+                            console.error("[kb-context] search failed:", e);
+                          }
+                          // Fallback: send without KB context.
+                          sendMessage(msg, undefined, images);
+                        })();
+                      } else {
+                        sendMessage(msg, undefined, images);
                       }
-                    } catch (e) {
-                      console.error("[kb-context] search failed:", e);
-                    }
-                    // Fallback: send without KB context.
-                    sendMessage(msg, undefined, images);
-                  })();
-                } else {
-                  sendMessage(msg, undefined, images);
-                }
-              }}
-              onEnqueue={(msg, images) => {
-                if (kbEnabled) {
-                  void (async () => {
-                    try {
-                      const vaultPath = getConfig().vaultPath ?? null;
-                      const results = await invoke<KbSearchResult[]>("search_kb", {
-                        query: msg.trim(),
-                        vaultPath,
-                      });
-                      if (results.length > 0) {
-                        const ctx = formatKbContext(results);
-                        enqueueMessage(`${ctx}\n${msg}`, images);
-                        return;
+                    }}
+                    onEnqueue={(msg, images) => {
+                      if (kbEnabled) {
+                        void (async () => {
+                          try {
+                            const vaultPath = getConfig().vaultPath ?? null;
+                            const results = await invoke<KbSearchResult[]>("search_kb", {
+                              query: msg.trim(),
+                              vaultPath,
+                            });
+                            if (results.length > 0) {
+                              const ctx = formatKbContext(results);
+                              enqueueMessage(`${ctx}\n${msg}`, images);
+                              return;
+                            }
+                          } catch (e) {
+                            console.error("[kb-context] search failed:", e);
+                          }
+                          enqueueMessage(msg, images);
+                        })();
+                      } else {
+                        enqueueMessage(msg, images);
                       }
-                    } catch (e) {
-                      console.error("[kb-context] search failed:", e);
+                    }}
+                    onInterruptSend={(msg, images) => {
+                      void (async () => {
+                        await stopGeneration();
+                        // Same KB enrichment as a normal send for the interrupting
+                        // message (it IS a normal send, just preceded by a stop).
+                        if (kbEnabled) {
+                          try {
+                            const vaultPath = getConfig().vaultPath ?? null;
+                            const results = await invoke<KbSearchResult[]>("search_kb", {
+                              query: msg.trim(),
+                              vaultPath,
+                            });
+                            if (results.length > 0) {
+                              const ctx = formatKbContext(results);
+                              sendMessage(`${ctx}\n${msg}`, undefined, images);
+                              return;
+                            }
+                          } catch (e) {
+                            console.error("[kb-context] search failed:", e);
+                          }
+                        }
+                        sendMessage(msg, undefined, images);
+                      })();
+                    }}
+                    onStop={() => stopGeneration()}
+                    isGenerating={isGenerating}
+                    disabled={false}
+                    disabledHint={t('chat.addWorkspaceHint')}
+                    value={draft}
+                    onChange={handleDraftChange}
+                    textareaRef={composerRef}
+                    stopShortcutLabel={formatShortcut(shortcuts.stopGeneration, t)}
+                    skills={skills}
+                    workspacePath={composerWorkspacePath}
+                    selectedWorkspaceId={composerWorkspaceId}
+                    selectedWorkspaceName={composerWorkspaceName}
+                    workspaceLocked={
+                      !!activeConversation &&
+                      activeConversation.messages.length > 0 &&
+                      activeConversationWorkspaceId !== "__pixie_unbound__"
                     }
-                    enqueueMessage(msg, images);
-                  })();
-                } else {
-                  enqueueMessage(msg, images);
-                }
-              }}
-              onInterruptSend={(msg, images) => {
-                void (async () => {
-                  await stopGeneration();
-                  // Same KB enrichment as a normal send for the interrupting
-                  // message (it IS a normal send, just preceded by a stop).
-                  if (kbEnabled) {
-                    try {
-                      const vaultPath = getConfig().vaultPath ?? null;
-                      const results = await invoke<KbSearchResult[]>("search_kb", {
-                        query: msg.trim(),
-                        vaultPath,
-                      });
-                      if (results.length > 0) {
-                        const ctx = formatKbContext(results);
-                        sendMessage(`${ctx}\n${msg}`, undefined, images);
-                        return;
-                      }
-                    } catch (e) {
-                      console.error("[kb-context] search failed:", e);
+                    onPickWorkspace={chooseActiveConversationWorkspace}
+                    workspaces={recentWorkspaces}
+                    onSelectWorkspace={selectExistingWorkspace}
+                    engine={activeConversation?.engine}
+                    conversationId={activeId}
+                    engineLocked={
+                      !!activeConversation && activeConversation.messages.length > 0
                     }
-                  }
-                  sendMessage(msg, undefined, images);
-                })();
-              }}
-              onStop={() => stopGeneration()}
-              isGenerating={isGenerating}
-              disabled={false}
-              disabledHint={t('chat.addWorkspaceHint')}
-              value={draft}
-              onChange={handleDraftChange}
-              textareaRef={composerRef}
-              stopShortcutLabel={formatShortcut(shortcuts.stopGeneration, t)}
-              skills={skills}
-              workspacePath={composerWorkspacePath}
-              selectedWorkspaceId={composerWorkspaceId}
-              selectedWorkspaceName={composerWorkspaceName}
-              workspaceLocked={
-                !!activeConversation &&
-                activeConversation.messages.length > 0 &&
-                activeConversationWorkspaceId !== "__pixie_unbound__"
-              }
-              onPickWorkspace={chooseActiveConversationWorkspace}
-              workspaces={recentWorkspaces}
-              onSelectWorkspace={selectExistingWorkspace}
-              engine={activeConversation?.engine}
-              conversationId={activeId}
-              engineLocked={
-                !!activeConversation && activeConversation.messages.length > 0
-              }
-              onEngineChange={handleEngineChange}
-              readyEngineIds={readyEngineIds}
-              onRedetectEngine={probeEngineStatus}
-              engineStatuses={engineStatuses}
-              installReminder={installReminder}
-              onInstallEngine={installEngine}
-              onLoginEngine={engineLogin}
-              onOpenSettings={() => openMainView("settings")}
-              onConfigureEngine={(engine) => openMainView("settings", engine)}
-              model={activeConversation?.model}
-              onModelChange={handleModelChange}
-              engineModelConfigs={engineModelConfigs}
-              kbEnabled={kbEnabled}
-              onToggleKb={() => setKbEnabled((v) => !v)}
-              usage={lastAssistantUsage}
-              onNewSession={() => void resetSession(activeId ?? undefined)}
-            />
+                    onEngineChange={handleEngineChange}
+                    readyEngineIds={readyEngineIds}
+                    onRedetectEngine={probeEngineStatus}
+                    engineStatuses={engineStatuses}
+                    installReminder={installReminder}
+                    onInstallEngine={installEngine}
+                    onLoginEngine={engineLogin}
+                    onOpenSettings={() => openMainView("settings")}
+                    onConfigureEngine={(engine) => openMainView("settings", engine)}
+                    model={activeConversation?.model}
+                    onModelChange={handleModelChange}
+                    engineModelConfigs={engineModelConfigs}
+                    kbEnabled={kbEnabled}
+                    onToggleKb={() => setKbEnabled((v) => !v)}
+                    usage={lastAssistantUsage}
+                    onNewSession={() => void resetSession(activeId ?? undefined)}
+                    placeholder={composerPlaceholder}
+                  />
+                  </>
+              ) : (
+                <Suspense fallback={<LoadingPanel />}>
+                  <HumanHome
+                    bots={bots}
+                    loaded={botsLoaded}
+                    error={botsError}
+                    conversations={unifiedConversations}
+                    generatingIds={generatingIds}
+                    engineStatuses={engineStatuses}
+                    readyEngineIds={readyEngineIds}
+                    onRetry={() => void refreshBots()}
+                    onCreate={(templateId) => openHumanStudio(templateId ? { kind: "create", templateId } : { kind: "create" })}
+                    onChat={continueHumanConversation}
+                    onNewConversation={startHumanConversationById}
+                    onEdit={editHuman}
+                    onDelete={requestDeleteHuman}
+                    onNewPlainChat={() => handleNewConversation()}
+                  />
+                </Suspense>
+              )}
               </>
             )}
           </>
@@ -1209,34 +1525,28 @@ ${entries}
           </Suspense>
         )}
 
-        {!mainViewLoading && displayMainView === "bots" && (
+        {/* The digital-human studio: create wizard and editor */}
+        {!mainViewLoading && displayMainView === "human-studio" && studio && (
           <Suspense fallback={<LoadingPanel />}>
-          <BotsPanel
-            workspaces={workspaces}
+          <HumanStudio
+            key={studio.key}
+            mode={studio.mode}
+            resume={studioResume}
             bots={bots}
+            workspaces={workspaces}
+            defaultEngine={newConversationEngine}
+            engineStatuses={engineStatuses}
+            readyEngineIds={readyEngineIds}
             onCreate={createBot}
-            onUpdate={updateBot}
-            onDelete={deleteBot}
-            onChat={(bot) => {
-              // Always start a FRESH conversation with this bot — previous bot
-              // chats remain in the sidebar as history under their badge. The
-              // persona snapshot is taken at creation, so recent persona edits
-              // apply to the new chat immediately.
-              createConversation(bot.workspace, canonicalEngineId(bot.engine) as AgentEngineId, undefined, {
-                botId: bot.id,
-                botName: bot.name,
-                botPersona: bot.persona,
-                botAvatar: bot.avatar ?? undefined,
-              });
-              setMainView("chat");
-            }}
-            onCreateWorkspace={async (name) => {
-              const path = await invoke<string>("create_bot_workspace", { name });
-              // Register so bot conversations group under a named workspace.
-              addWorkspacePath(path);
-              return path;
-            }}
+            onUpdate={updateHuman}
+            onInstallEngine={installEngine}
+            onLoginEngine={engineLogin}
+            onRedetectEngine={probeEngineStatus}
+            onOpenSettings={() => openMainView("settings")}
+            onConfigureEngine={(engine) => openMainView("settings", engine)}
+            onStartChat={startHumanConversation}
             onClose={() => setMainView("chat")}
+            onResumeChange={setStudioResume}
           />
           </Suspense>
         )}
@@ -1381,6 +1691,40 @@ ${entries}
           />
         </Suspense>
       )}
+
+      {/* Removing a digital human cannot be undone: it is confirmed in-app
+          (not with the webview's blocking confirm()), saying exactly what
+          stays — its conversations and its folder. */}
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title={t("humans.deleteTitle", { name: deleteTarget?.name ?? "" })}
+        body={
+          <>
+            <p>{t("humans.deleteBody")}</p>
+            {deleteTargetConversationCount > 0 && (
+              <p className="mt-1.5">{t("humans.deleteKeepsChats", { count: deleteTargetConversationCount })}</p>
+            )}
+            {deleteTarget && isDedicatedBotWorkspace(deleteTarget.workspace) && (
+              <p className="mt-1.5">{t("humans.deleteKeepsFolder")}</p>
+            )}
+            {deleteError && (
+              <p role="alert" className="mt-2 text-red-300 [overflow-wrap:anywhere]">
+                {t("humans.deleteFailed", { error: deleteError })}
+              </p>
+            )}
+          </>
+        }
+        confirmLabel={t("common.delete")}
+        busyLabel={t("humans.deleting")}
+        cancelLabel={t("common.cancel")}
+        danger
+        busy={deleting}
+        onConfirm={() => void confirmDeleteHuman()}
+        onCancel={() => {
+          if (!deleting) setDeleteTarget(null);
+        }}
+        returnFocusTo={getDeleteTrigger}
+      />
     </div>
   );
 }

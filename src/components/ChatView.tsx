@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback } from "react";
 import { useTranslation } from "../hooks/useTranslation";
-import MessageBubble from "./MessageBubble";
+import MessageBubble, { type ChatSpeaker } from "./MessageBubble";
+import BotAvatar from "./BotAvatar";
 import type { Conversation, PreviewRequest } from "../types";
 
 // Brand mark — same art as the app/README icon.
@@ -13,8 +14,25 @@ interface ChatViewProps {
   onRespondPermission?: (convId: string, requestId: string, allow: boolean) => void;
   /** Retry the failed turn that ends the given conversation. */
   onRetry?: (convId: string) => void;
+  /** The digital human the open conversation is with; null for a plain agent
+   *  chat. One stable object per (digital human + conversation) pair. */
+  human?: ChatHuman | null;
+  /** Send a message in the open conversation — used by the start screen's
+   *  opening questions. */
+  onSend?: (text: string) => void;
+  /** Change who the digital human is — offered on an empty conversation, where
+   *  the greeting and opening questions are what it says about itself. Absent
+   *  once the digital human was deleted (the chat keeps its snapshot). */
+  onEditHuman?: () => void;
+  /** Why the digital human's engine cannot run yet (null when it can): said
+   *  on its start screen, before a message is typed and lost to an error. */
+  engineNote?: string | null;
+  /** Open the studio where that is fixed. */
+  onFixEngine?: () => void;
 }
 
+/** How long a switched-to conversation shows its loading state. */
+const SWITCH_LOADING_MS = 45;
 const INITIAL_MESSAGE_RENDER_COUNT = 48;
 const MESSAGE_RENDER_CHUNK = 80;
 const MESSAGE_RENDER_CHUNK_DELAY_MS = 16;
@@ -78,15 +96,117 @@ function ComponentLoading({ onCancel }: { onCancel?: () => void }) {
   );
 }
 
-function TypingIndicator() {
+function TypingIndicator({ speaker }: { speaker?: ChatSpeaker }) {
   return (
     <div className="flex justify-start mb-4 message-enter">
-      <div className="bg-[var(--bg-assistant-msg)] rounded-2xl rounded-bl-sm px-5 py-3">
-        <div className="flex items-center gap-1.5">
-          <span className="typing-dot" />
-          <span className="typing-dot" />
-          <span className="typing-dot" />
+      <div>
+        {speaker && (
+          <div className="mb-1.5 flex items-center gap-1.5">
+            <BotAvatar name={speaker.name} avatar={speaker.avatar} size="xs" />
+            <span className="text-[11px] font-medium text-[var(--text-primary)]">{speaker.name}</span>
+          </div>
+        )}
+        <div className="bg-[var(--bg-assistant-msg)] rounded-2xl rounded-bl-sm px-5 py-3">
+          <div className="flex items-center gap-1.5">
+            <span className="typing-dot" />
+            <span className="typing-dot" />
+            <span className="typing-dot" />
+          </div>
         </div>
+      </div>
+    </div>
+  );
+}
+
+/** The digital human a conversation is with, as the chat shows it: its name
+ *  and avatar on every reply, and what fills the screen before the first
+ *  message. Built once per conversation by the caller. */
+export interface ChatHuman {
+  name: string;
+  avatar?: string | null;
+  tagline: string;
+  greeting: string;
+  starters: string[];
+  /** What it runs on, as the engine picker names it. */
+  engineLabel?: string;
+}
+
+/** An empty conversation with a digital human: who is on the other side, how
+ *  it opens, and questions that start the chat with one click. */
+function BotStartScreen({
+  human,
+  onSend,
+  onEditHuman,
+  engineNote,
+  onFixEngine,
+}: {
+  human: ChatHuman;
+  onSend?: (text: string) => void;
+  onEditHuman?: () => void;
+  /** Why its engine cannot run yet, null when it can. */
+  engineNote?: string | null;
+  /** Open the studio on the step where that is fixed. */
+  onFixEngine?: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex h-full flex-col items-center justify-center overflow-y-auto px-6 py-8 text-center">
+      <div className="flex w-full max-w-md flex-col items-center">
+        <BotAvatar name={human.name} avatar={human.avatar} size="xl" className="mb-4" />
+        <h2 className="text-lg font-semibold text-[var(--text-primary)]">{human.name}</h2>
+        <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-[var(--text-secondary)]">{human.tagline}</p>
+        {onEditHuman && (
+          <button
+            type="button"
+            onClick={onEditHuman}
+            className="mt-2 rounded-md px-2 py-1 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+          >
+            {t("common.edit")}
+          </button>
+        )}
+
+        <div className="mt-7 flex w-full items-start gap-2 text-left">
+          <BotAvatar name={human.name} avatar={human.avatar} size="xs" className="mt-1.5" />
+          <div className="max-w-[85%] rounded-2xl rounded-bl-sm bg-[var(--bg-assistant-msg)] px-4 py-2.5 text-sm leading-relaxed text-[var(--text-primary)] [overflow-wrap:anywhere]">
+            {human.greeting}
+          </div>
+        </div>
+
+        <div
+          role={onSend ? "group" : undefined}
+          aria-label={onSend ? t("humans.starters") : undefined}
+          className="mt-5 flex flex-wrap justify-center gap-2"
+        >
+          {human.starters.map((starter) => (
+            <button
+              key={starter}
+              type="button"
+              disabled={!onSend}
+              onClick={() => onSend?.(starter)}
+              className="rounded-full border border-[var(--border-color)] px-3.5 py-1.5 text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] disabled:cursor-default"
+            >
+              {starter}
+            </button>
+          ))}
+        </div>
+
+        {engineNote && (
+          <p
+            role="status"
+            className="mt-5 flex max-w-md flex-wrap items-center justify-center gap-x-1 rounded-lg bg-amber-500/10 px-3 py-1.5 text-[11px] leading-relaxed text-amber-300"
+          >
+            <span>{t("humans.home.engineWarning", { engine: human.engineLabel ?? "", reason: engineNote })}</span>
+            {onFixEngine && (
+              <button
+                type="button"
+                onClick={onFixEngine}
+                className="rounded underline hover:text-amber-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              >
+                {t("humans.home.fixEngine")}
+              </button>
+            )}
+          </p>
+        )}
       </div>
     </div>
   );
@@ -132,58 +252,60 @@ function WelcomeScreen() {
   );
 }
 
-export default function ChatView({ conversation, isGenerating, onOpenPreview, onRespondPermission, onRetry }: ChatViewProps) {
+export default function ChatView({
+  conversation,
+  isGenerating,
+  onOpenPreview,
+  onRespondPermission,
+  onRetry,
+  human,
+  onSend,
+  onEditHuman,
+  engineNote,
+  onFixEngine,
+}: ChatViewProps) {
   const { t } = useTranslation();
   const containerRef = useRef<HTMLDivElement>(null);
   const loadTokenRef = useRef(0);
-  const latestConversationRef = useRef<Conversation | null>(conversation);
   // Previous message count — used to detect when the user sends a new turn.
   const prevCountRef = useRef(0);
   const [showJump, setShowJump] = useState(false);
-  const [displayConversation, setDisplayConversation] = useState<Conversation | null>(conversation);
-  const [switching, setSwitching] = useState(false);
   const [renderLimit, setRenderLimit] = useState(INITIAL_MESSAGE_RENDER_COUNT);
   const conversationId = conversation?.id ?? null;
-  // During streaming, render the live `conversation` prop directly — a second
-  // `displayConversation` mirror + setTimeout sync painted a stale frame on
-  // every flush (visible flicker) and doubled renders. The mirror state only
-  // matters during the switching transition (loading + mount).
-  const effectiveConversation = switching ? displayConversation : conversation;
+  /** The conversation this view has settled on. `switching` is derived from it
+   *  during render, so a switch shows the loading state from its very first
+   *  frame — not one frame of the new conversation, then the spinner, then
+   *  the conversation again (which is what setting a flag from an effect
+   *  did). */
+  const [settledId, setSettledId] = useState<string | null>(conversationId);
+  const switching = settledId !== conversationId;
+  // Who answers, for the identity row on each reply. Derived here (not passed
+  // in ready-made) so that a stream flush — which hands this component a new
+  // `human`-less render, but the same `human` object — never changes it.
+  const speaker = useMemo<ChatSpeaker | undefined>(
+    () => (human ? { name: human.name, avatar: human.avatar } : undefined),
+    [human],
+  );
+  // The live `conversation` prop is rendered directly. (An earlier version
+  // mirrored it into state and synced after a timer: that painted a stale
+  // frame on every stream flush — a visible flicker — and doubled renders.)
+  const effectiveConversation = switching ? null : conversation;
 
+  // A switch shows a brief loading state first: mounting a long conversation
+  // is itself work, and without it the click looks ignored.
   useEffect(() => {
-    latestConversationRef.current = conversation;
-  }, [conversation]);
-
-  useEffect(() => {
-    if (displayConversation?.id === conversationId) return;
+    if (!switching) return;
     loadTokenRef.current += 1;
     const token = loadTokenRef.current;
-
-    const startTimer = window.setTimeout(() => {
+    const timer = window.setTimeout(() => {
       if (loadTokenRef.current !== token) return;
+      // A conversation arriving on screen starts at its end, in one chunk.
       setShowJump(false);
       setRenderLimit(INITIAL_MESSAGE_RENDER_COUNT);
-      const next = latestConversationRef.current;
-      if (!next) {
-        setDisplayConversation(null);
-        setSwitching(false);
-        return;
-      }
-      setSwitching(true);
-      setDisplayConversation(null);
-    }, 0);
-
-    const mountTimer = window.setTimeout(() => {
-      if (loadTokenRef.current !== token) return;
-      setDisplayConversation(latestConversationRef.current);
-      setSwitching(false);
-    }, 45);
-
-    return () => {
-      window.clearTimeout(startTimer);
-      window.clearTimeout(mountTimer);
-    };
-  }, [conversationId, displayConversation?.id]);
+      setSettledId(conversationId);
+    }, SWITCH_LOADING_MS);
+    return () => window.clearTimeout(timer);
+  }, [conversationId, switching]);
 
   useEffect(() => {
     if (!effectiveConversation) return;
@@ -197,10 +319,13 @@ export default function ChatView({ conversation, isGenerating, onOpenPreview, on
     return () => window.clearTimeout(timer);
   }, [effectiveConversation, renderLimit]);
 
+  /** The loading state has a way out: show the conversation as it is. */
   const cancelConversationLoad = useCallback(() => {
     loadTokenRef.current += 1;
-    setSwitching(false);
-  }, []);
+    setShowJump(false);
+    setRenderLimit(INITIAL_MESSAGE_RENDER_COUNT);
+    setSettledId(conversationId);
+  }, [conversationId]);
 
   // Show a "jump to latest" button only when the user has manually scrolled up.
   const handleScroll = useCallback(() => {
@@ -254,11 +379,22 @@ export default function ChatView({ conversation, isGenerating, onOpenPreview, on
     );
   }
 
-  // Empty conversation
+  // Empty conversation: with a digital human, its own start screen — who is
+  // answering, how it opens, and where to begin.
   if (effectiveConversation.messages.length === 0) {
     return (
       <div className="flex-1 overflow-hidden">
-        <WelcomeScreen />
+        {human ? (
+          <BotStartScreen
+            human={human}
+            onSend={onSend}
+            onEditHuman={onEditHuman}
+            engineNote={engineNote}
+            onFixEngine={onFixEngine}
+          />
+        ) : (
+          <WelcomeScreen />
+        )}
       </div>
     );
   }
@@ -292,7 +428,7 @@ export default function ChatView({ conversation, isGenerating, onOpenPreview, on
                 {showCompactDivider && (
                   <CompactDivider conversation={effectiveConversation} />
                 )}
-                <MessageBubble message={msg} onOpenPreview={onOpenPreview} onRespondPermission={onRespondPermission} onRetry={onRetry} conversationId={effectiveConversation.id} />
+                <MessageBubble message={msg} onOpenPreview={onOpenPreview} onRespondPermission={onRespondPermission} onRetry={onRetry} conversationId={effectiveConversation.id} speaker={speaker} />
               </div>
             );
           })}
@@ -300,7 +436,7 @@ export default function ChatView({ conversation, isGenerating, onOpenPreview, on
           {/* Show typing indicator when the last message is a user message and we're generating */}
           {isGenerating &&
             lastMessage.role === "user" && (
-              <TypingIndicator />
+              <TypingIndicator speaker={speaker} />
             )}
         </div>
       </div>
