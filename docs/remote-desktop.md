@@ -1,0 +1,338 @@
+# Pixie / Pixie APP 屏幕共享与远程控制（远程办公）— 调研与方案
+
+日期：2026-12-26。状态：**调研与方案，不含产品代码**。作者：pixie-remote worker。
+上游资产：`~/projects/p2p-screen`（只读参考）。目标仓库：`pixie`（桌面，macOS/Windows/Linux）与 `pixie-app`（Android）。
+
+主人原话（2026-12-26）：「把这两个功能放到我们的 Pixie 和 Pixie APP 上面。屏幕共享这些功能要迁过去，主要是用来处理我们远程办公的能力。」
+
+「这两个功能」= p2p-screen 已交付的两条链路：
+
+1. **手机 → 电脑**：手机（Pixie APP）看 / 操作一台电脑（Pixie 桌面）。
+2. **电脑 → 电脑**：一台电脑（Pixie 桌面）看 / 操作另一台电脑。
+
+目标场景：办公室 Mac 上开着 Pixie，人在外面用手机 Pixie APP 或另一台电脑的 Pixie 连上来，画面、鼠标键盘、剪贴板、文件都能用；局域网与跨网络都通。
+
+---
+
+## 0. 结论速览
+
+| 问题 | 结论 |
+|---|---|
+| 信令服务 | **原样复用** Cloudflare Worker `p2ps.1forgen.site`（proto 2，room + pair code，Durable Object）。两个产品共用，不用改一行 |
+| 协议 / /view 页面 JS / 文件协议 | **原样复用**。/view 是无构建纯 JS，控制端在 Tauri WebView 里跑的就是这份代码 |
+| 控制端（Pixie 桌面 + Pixie APP） | **工作量小、风险低**：一个专用 WebviewWindow 加载 /view 页面（先加载线上 URL 打通，再改内嵌资产）+ 注入剪贴板/取文件两个小桥 + 权限/全屏处理。约每端 3–5 人日 |
+| 被控端（Pixie 桌面） | **是整个迁移的主要工作**。Electron 依赖 Chromium 做 WebRTC + 采集，Tauri/WKWebView 没有这条路（无 `getDisplayMedia`），必须原生采集 + 原生 WebRTC 栈 + 原生输入注入（注入可先复用 Swift 辅助进程 sidecar） |
+| 推荐路线 | **C 混合**：M0 用一天验证两端 WebView 能收流收输入 → M1 先交付两个控制端（被控端暂用已装好的 p2p-screen 宿主）→ M2 把宿主 Rust 化进 Pixie（libdatachannel + ScreenCaptureKit + VideoToolbox/openh264 + Swift 注入器 sidecar）→ M3 补局域网信令服务与 Windows |
+| 安装包体积 | Rust 化方案每平台约 **+8–12 MB**；sidecar 整个 Electron 宿主方案 **+约 250 MB**（不可接受）；「用户另装 p2p-screen、Pixie 只编排」为 0 MB 的过渡态 |
+| 关键风险 | WKWebView WebRTC 的 macOS 版本下限（Pixie 目前 `minimumSystemVersion 10.15`，需要实测）；Android WebView 硬解 H.264 因机型而异（协议已有 VP8 兜底）；跨网络无默认 TURN 时打洞失败率（p2p-screen 现状如此，需要主人决定是否自建 coturn）；内嵌 /view 资产与信令地址同源耦合（需一个小补丁，见 §4.1） |
+
+---
+
+## 1. 范围与角色假设
+
+- **Pixie 桌面**：既是**被控端**（共享办公室 Mac 的屏幕、接收输入、文件、剪贴板），也是**控制端**（看/操作另一台电脑）。
+- **Pixie APP（Android）**：只做**控制端**。不做「手机屏幕被电脑看」的反向链路（现 p2p-screen 也没有）。
+- 被控端首批只做 **macOS**（办公室机器是 Mac）；Windows/Linux 排进 M3，方案里留好接口位。
+- 首批不做的：多对多、会话录制、音频转发（p2p-screen 协议 v2 本来也没有音频）。
+
+---
+
+## 2. p2p-screen 资产盘点与可复用性
+
+p2p-screen 实际代码分布（与最初转述略有出入）：共享页面 JS 在 `src/shared/`，`public/` 下只有 `view.html / view.js / view.css` 与手机调试页；部署副本由 `scripts/view-assets.js` 同步到 `cloudflare/dl/view/`。
+
+| 部件 | 位置（p2p-screen） | 现状 | 可复用性 | 迁移动作 |
+|---|---|---|---|---|
+| 信令 Worker（云端） | `cloudflare/worker.js` + `signaling/core.js`，部署于 `https://p2ps.1forgen.site` | 已上线，proto 2，Durable Object，房间 + 配对码 + 宿主/访客凭据 | **原样复用，不改** | 无。Pixie 两端直接当客户端 |
+| 协议文档 | `PROTOCOL.md`（v2，1127 行） | 稳定契约：信令、配对（SRP-6a）、输入、状态、9.1 剪贴板、9.2 画质、9.3 切显示器、9.4 文件、9.5 剪贴板推送 | **原样复用** | Pixie 侧实现以它为唯一契约；附录 A/B 有 SRP 测试向量与凭据推导，直接用于 Rust 实现验收 |
+| /view 控制页 | `public/view.html/view.js/view.css` + `src/shared/view-core.js / view-session.js / protocol.js / keys.js / filex.js / srp.js / crypto.js / signal-client.js / pattern-clock.js` | 无构建、无第三方依赖；桌面 Electron 端与网页版同构；`VIEW_FILES` 一张表定义文件清单 | **原样复用**（可能带一个极小的补丁，见 §4.1） | 打包进两端 app；Electron 桌面端证明这条路成立 |
+| 宿主策略状态机 | `src/main/host.js`（1496 行）+ `pairing.js` + `input-router.js` + `focus-tracker.js` + `filex-host.js` | **不依赖 Electron**（采集与 WebRTC 在渲染进程、注入在辅助进程），有单元测试 | **逻辑可照抄，代码要移植**（Rust 化或临时继续跑 Node） | Rust 移植时逐条对照原测试 |
+| 采集管理纯逻辑 | `src/renderer/capture.js`（串行 + 最新优先的换显示器状态机） | 纯逻辑，可单测 | **移植** | 简单，Rust 里 ~100 行 |
+| WebRTC 管道 | `src/main/rtc-pipe.js`（命令/事件总线）+ `src/renderer/host.js`（Chromium PC、H.264 优先、`contentHint: detail`、`maintain-resolution`、码率上限 8 Mbps、占位画面、`replaceTrack` 换屏） | 绑死 Chromium 渲染进程 | **参数与约定照抄，实现重写** | Rust 侧用 libdatachannel 重建，视频参数逐项对齐 |
+| 输入注入辅助进程 | `native/injector/`（Swift，编译产物 `p2ps-injector`，stdin/stdout 一行一个 JSON） | macOS CGEvent 注入 + 权限检测 + 显示器枚举 + 三层防卡键 + 自动重复 + 修饰键引用计数 | **二进制可原样作 Tauri sidecar**；Swift 源码随 Pixie 带 | Tauri `externalBin` sidecar 即可，协议就是行式 JSON |
+| 局域网信令服务 | `src/main/signal-server.js`（复用 `signaling/core.js`，306 行纯逻辑） | 宿主内置，`ws://<ip>:8899/signal` | **逻辑复用，Rust 重写**（约 400–600 行） | 放 M3；跨网络先通，局域网信令随后 |
+| 宿主 HTTP 静态服务 | `src/main/http-server.js`（`/pair`、`/view`、`/status`） | 局域网配对入口 | **Rust 重写**（简单，静态表 + 一对页面） | 随 M3 |
+| 文件协议逻辑 | `src/shared/filex.js`（chunk/ack/temp 文件/看门狗）+ `src/main/filex-host.js` | 协议 9.4 | **逻辑复用，两端各自移植** | 控制端不改（页面自带）；宿主 Rust 重写（直白） |
+| 剪贴板 | `host.js` 内（读剪贴板→截 8192 字符→`clipboard` 消息；`clipboard-sync` 推送开关） | 协议 9.1/9.5 | **逻辑复用** | Rust 用 `arboard` |
+| Electron 控制端 | `src/desktop/`（control.js、viewer-preload.js、viewer-security.js、pair-link.js、mode.js） | 证明「控制端=一个加载 /view 的加固窗口」；预置了两个桥：`__p2psDesktopClipboard`（剪贴板读/写）与 `window.p2psd`（取文件落盘、全屏）；打包内嵌页面、权限白名单、快捷键只留全屏 | **架构照搬** | Tauri 里同样四个东西：专用窗口、两个桥、资产来源策略、按键策略 |
+
+**两个从 p2p-screen 带过来的关键经验**（写进方案，别丢）：
+
+1. **mDNS/ICE 候选**：Chromium 在页面没有 media 权限「检查」时把主机候选换成 mDNS 名字，原生端解析不了 → 局域网连不上。p2p-screen 的解法是宿主/控制端都放行「检查」。WKWebView/WebKit **不做** mDNS 混淆，Tauri 两端天然没这个问题；但若被控端 Rust 化后用 libdatachannel，也要确认它枚举网卡、发明文地址（libjuice 默认如此，需实测）。
+2. **配对前不采集**：视频轨先传画布占位画面，配对成功才 `replaceTrack` 真实屏幕；没人看 1.5 秒后停止采集。这是安全设计也是省电设计，Rust 宿主要原样保留。
+
+---
+
+## 3. 两仓现状调研
+
+### 3.1 Pixie 桌面（`~/projects/pixie-agent/pixie`，v1.1.15）
+
+- **技术栈**：Tauri v2.11.2（features：`protocol-asset`、`tray-icon`、`macos-private-api`）+ React 19 + TS + Tailwind v4 + Vite 8；i18next 三语（`src/i18n/locales/` zh/en/ja）；无路由库，`src/App.tsx` 单页 + 状态切换面板（HumanHome/ChatView/RightPanel/Settings 等均为懒加载组件）。
+- **多窗口先例**：`src-tauri/src/companion.rs:1014-1026` 用 `WebviewWindowBuilder::new(app, "companion", WebviewUrl::App("companion.html".into()))` 从 Rust 创建第二个窗口、独立 capability 文件（`capabilities/companion.json` 按 `windows: ["companion"]` 授权）。**远程桌面窗口照这个模式即可**。
+- **权限模型**：`capabilities/default.json` 现有 `core:default / dialog / notification / updater / process`。Tauri v2 的 capability 可以按窗口标签授权，也支持给 `remote: { urls: [...] }` 的远端页面授**有限**权限——这是控制端桥接的通道（§4.3）。
+- **CSP**：`tauri.conf.json` 里 `csp: null`，assetProtocol 全开。对内嵌 /view 无阻碍；但产品化时建议给远程窗口单独收紧。
+- **Rust 后端**：`lib.rs` 13.5k 行（send_message、调度、托盘、PTY…），`engine/`、`pty.rs`、`companion.rs`、`search/`、`summarizer.rs`。**已有**：tokio（full）、reqwest（native-tls）、futures-util、tokio-util。**没有**：任何 HTTP/WS 服务端、WebRTC、屏幕采集、剪贴板 crate。`arboard`、`tokio-tungstenite`、`datachannel` 等都是新增依赖。
+- **对远程办公有利的既有事实**：关窗=隐藏到托盘（`on_window_event`），应用常驻、调度任务继续跑——被控端需要的「机器上常驻一个守着的东西」Pixie 已经具备。
+- **构建**：`pnpm tauri dev` / `pnpm tauri build`；Rust 侧 `cargo check/fmt/clippy -D warnings/test`，测试只有 Rust 单测。
+
+### 3.2 Pixie APP（`~/projects/pixie-agent/pixie-app`，v0.1.0）
+
+- **技术栈**：与桌面同构的 React 19 前端（组件更少：ChatView/RightPanel/Settings 等 12 个组件，i18n 同三语）；Rust 后端只有 engine + search + summarizer（无 PTY、无 companion），`lib.rs` 1.8k 行、34 个命令。
+- **Android 工程**：`src-tauri/gen/android/`，`minSdk 24 / targetSdk 36`，**AndroidManifest 只有 `INTERNET` 权限**；`MainActivity.kt` 已在自定义 WebView（键盘高度注入 padding），说明改 WebView 行为有现成落点。
+- **WebView**：Tauri Android 用系统 WebView（Chromium 内核）。WebRTC（RTCPeerConnection / DataChannel / 收流播放）在 WebView 里可用；**收流方向不需要任何系统权限**，也不触发权限弹窗。注意点见 §3.4。
+- **构建链（今日实测可用）**：
+  - cargo 不在系统 PATH，但 `RUSTUP_HOME=/private/tmp/pixie-model-gateway/rustup PATH+=/private/tmp/pixie-model-gateway/cargo/bin` 可用；工具链 `stable-aarch64-apple-darwin`，**已装 target `aarch64-linux-android`**（另需 host 编译时补 `aarch64-apple-darwin` 已在）。
+  - Android SDK 在 `~/Library/Android/sdk`（ndk 27.1.12297006、platforms、build-tools 齐），Java 17（Azul Zulu）。
+  - pnpm 用 `/Users/siwen/.nvm/versions/node/v22.21.1/bin` + `corepack pnpm@11.5.2`。
+  - 结论：**两仓今天都能在本机完成 dev/build**（Android 出 APK 走 `pnpm tauri android build`，首次需确认 gradle 走 NDK 的环境变量齐）。
+
+### 3.3 WebView 能力结论（控制端可行性）
+
+| 能力 | macOS WKWebView（Pixie 桌面） | Android WebView（Pixie APP） |
+|---|---|---|
+| WebRTC 收流 + `<video>` 播放 | 支持（Safari/WebKit 同源实现）；**版本下限待实测**（Pixie 声明 min 10.15，保守预期需要 12+，M0 实测定门槛） | 支持（Chromium 内核，minSdk 24 无碍） |
+| `RTCPeerConnection` / DataChannel | 支持；普通 http 来源也能建（getUserMedia 才强制安全上下文） | 同左；`tauri.localhost` 的 http scheme 是否算安全上下文需实测（见 §4.1） |
+| `getDisplayMedia`（采集屏幕） | **不支持** — 控制端不需要，被控端因此不能走 WebView 这条路 | 同左 |
+| H.264 硬解 | 好 | **因机型而异**；协议已有 VP8 兜底，软解 720p30 可接受 |
+| 触摸/键盘事件 → 协议消息 | 页面自带（view-core 的键盘映射） | 页面自带；IME 上屏文字已有处理 |
+| `navigator.clipboard` | https 来源 + 用户手势可用；**局域网 http 来源不可用** → 必须注入桥（§4.3） | 同左（WebView 对 async clipboard 较严） |
+| `<a download>` 保存文件 | **不可用** → 必须走桥（§4.3，Electron 桌面端同样是桥） | 不可用 → 同左 |
+| 全屏 `requestFullscreen` | 页面已用，WKWebView 需要容器允许（Tauri 窗口可代劳，见 §4.3） | 需 Activity 层配合 |
+| `<video>` 自动播放 | 需要手势或容器放行（页面在用户点连接后 `video.play()`，通常够；不行就容器层放行 muted/autoplay） | WebView 默认 `setMediaPlaybackRequiresUserGesture(true)`，需在 MainActivity/wry 设置层确认或放行 |
+
+**被控端为什么必须原生**：p2p-screen 宿主的采集靠 Electron `desktopCapturer`/`getDisplayMedia`、WebRTC 靠 Chromium 渲染进程——Tauri 的 WKWebView 两者都没有（无 `getDisplayMedia`）。考虑过「宿主也用一个隐藏 WebView」的偷懒路线，直接排除：WebKit 没有 getDisplayMedia，Rust 侧拿不到屏幕流。所以被控端的三件套（采集、WebRTC、注入）都必须原生，只剩「注入」可以原样复用 Swift 辅助进程。
+
+### 3.4 与本任务红线相关的核实
+
+未运行任何产品、未读写系统剪贴板、未开模拟器、未触碰 `8899` 试用宿主 / `/tmp/p2ps-trial` / `/tmp/p2ps-owner-trial4.log`；三个仓库均只读（本 worktree 除外）。
+
+---
+
+## 4. 控制端方案（两个 Pixie 都怎么嵌 /view）
+
+### 4.1 资产来源：两条路
+
+/view 页面把**信令 WebSocket 地址绑定在页面自己的 origin 上**（`view-core.parseViewSearch(search, location.origin)` → `wsOrigin(origin)`；粘贴地址那条路也要求「必须就是本页面所在站点」）。这决定了两条路：
+
+| 路 | 做法 | 优点 | 缺点 |
+|---|---|---|---|
+| **1a. 加载线上页面**（推荐 M0 与跨网络首选） | 专用 WebviewWindow 直接 `WebviewUrl::External("https://p2ps.1forgen.site/view?r=…&g=…")`；局域网则 `http://<ip>:8899/view?r=…&k=…` | **零改动**、零维护；安全上下文天然正确（https / localhost 语义）；和 Electron 网页版行为完全一致 | 依赖站点可访问；产品迭代要重部署 Worker；远端 origin 拿 Tauri 桥需要 capability 放行（§4.3） |
+| **1b. 内嵌资产**（推荐 M1 起采用） | `public/remote-view/` 打包进两端 app（Vite 会拷贝 `public/` 到 dist），Rust 注册一个 uri-scheme/本地静态路由提供这组文件；给 `view-core.js` 打一个**极小补丁**：页面 URL 多认一个 `s=<信令地址>` 参数（或由注入脚本提供 `signalUrl` 覆盖），没有时行为不变 | 离线可用；控制端 UI 迭代不用动 Worker；桥在同 origin 更干净 | **维护一个 vendored 副本 + 小补丁**（要建同步脚本：每次从 p2p-screen 拉 `VIEW_FILES` 清单后应用补丁并跑差异检查，类似他们的 `view:sync --check`）；自定义 scheme 的安全上下文问题要处理（Android 用 `useHttpsScheme` 或本地 `127.0.0.1` 静态服务——127.0.0.1 按规范是安全上下文） |
+
+Electron 桌面端的做法是第三种（拦截对已批准站点的请求、用包内文件应答，origin 保持站点不变）——Tauri 没有 webRequest 拦截 API，做不到原样照搬，所以才有 1a/1b 之分。**推荐：M0 用 1a 验证，M1 切 1b 并保留 1a 作为兜底开关**（内嵌页面起不来时直接开线上 URL，一个 if 的事）。
+
+### 4.2 窗口与权限（Pixie 桌面）
+
+- 新窗口标签 `remote-view`，从 Rust 创建（照 `companion.rs` 的模式），`WebviewUrl::External` 或 `App("remote-view/view.html")`。
+- 新 capability 文件 `capabilities/remote-view.json`：`windows: ["remote-view"]`，只授最小集合——我们自己的 4–5 个桥命令（§4.3）+ `core:window` 里全屏/关闭所需的最小项。**不给** dialog/notification/updater 等任何东西。
+- 若走 1a（线上页面）：capability 用 `remote: { urls: ["https://p2ps.1forgen.site/*"] }` 授权同一批命令；局域网地址是动态的，退路是把 1a 只用于跨网络、局域网一律走 1b（或运行期生成 capability——Tauri v2 有 runtime capability API 但不稳定，不建议首批依赖）。
+- **按键策略**照搬 viewer-security.js：除全屏键（F11、⌃⌘F）外所有键都透传给页面发往对端；Pixie 的全局快捷键（若有）在 `remote-view` 窗口聚焦时让路。
+- 窗口关闭即断开（页面有 `bye` 处理），不留后台连接。
+
+### 4.3 桥接（两个平台的共用设计）
+
+Electron 桌面端只暴露两个桥，Tauri 照抄接口形状（页面代码零改动）：
+
+| 桥 | Electron 接口 | Tauri 实现 |
+|---|---|---|
+| 剪贴板 | `window.__p2psDesktopClipboard = { readText, writeText }` | 用 Tauri `initialization_script`（对该窗口每次页面加载注入，origin 无关）定义同名对象，内部 `invoke("p2ps_clip_read") / invoke("p2ps_clip_write")`；Rust 侧用 `arboard`。取文件的落盘路径必须显式调用——**不读写系统剪贴板除用户手势触发的这两个命令** |
+| 取文件落盘 | `window.p2psd = { desktop: true, downloadsPath, saveBegin(id,name,size), saveData(id,bytes), saveEnd(id), saveFail(id,reason) }` | 同样 initialization_script + 5 个 Tauri 命令：Rust 侧复刻 `filex-host` 的落盘规则（`.p2ps-<id>.part` 临时文件、完成改名、不覆盖重名、失败清理）写到「下载/Pixie」目录；`desktop: true` 的存在本身就是页面声明 `files` 扩展的开关 |
+| 全屏 | `p2psd:fullscreen` IPC | 窗口 `set_fullscreen`；页面自己的 `requestFullscreen` 在 WKWebView 可能被容器拦，桥里兜底 |
+| 选地址/启动 | `p2psd:pick` | Pixie 自己的 UI（§4.4），不需要照搬 |
+
+安全注意：这几个命令只挂在 `remote-view` 窗口的 capability 上；主窗口永远拿不到，远端页面也只拿得到这几个。
+
+### 4.4 Pixie 桌面的产品入口
+
+- 设置页新增「远程办公」区块 + 托盘菜单项：**「允许远程连接」（被控端，M2 前是跳转/启动外部 p2p-screen）**、**「连接到电脑」（控制端）**。
+- 控制端连接 UX 直接复刻 p2p-screen desktop shell：粘贴配对地址（`pair-link.js` 的解析规则可原样移植成 TS/或直接让 /view 页面自己解析——页面本来就会）。
+- 配对地址的生成与二维码属于**被控端**（M2）。
+
+### 4.5 Pixie APP（Android）要加的东西
+
+- **权限**： Manifest 已有 `INTERNET`，收流+DataChannel 不需要任何新系统权限。若日后 APP 也做被控端才要 `FOREGROUND_SERVICE` + 投屏 MediaProjection——不在本期。
+- **WebView 行为**（`MainActivity.kt` 有现成落点）：
+  - `setMediaPlaybackRequiresUserGesture(false)`（或验证现有手势链已够）——远端画面在连接建立后自动播放；
+  - 键盘：页面自带 IME 处理，现有 `adjustResize`/padding 逻辑不冲突，需实测横屏全屏时的 IME；
+  - 返回键：全屏时先退全屏，再关窗口（wry 的 back 处理在 Tauri Android 默认是退页面历史，需要拦一下）。
+- **全屏/横屏**：远程画面时锁横屏可选；窗口用 Tauri 的独立 label，Android 上对应新 Activity（wry 自动生成），验证 `android:configChanges` 已覆盖（现有 manifest 已配 orientation 等）。
+- **取文件落盘**：桥命令在 Rust 写到 app 外部存储 `Downloads/`（MediaStore 插入），或先写到 app 内目录 + 通知栏「已保存」（简单、无权限）。首批建议后者。
+- **指纹/安全上下文**：若走 1b 且 Android 侧自定义 scheme 不算安全上下文导致 `RTCPeerConnection` 被禁，退路是 Android 也走 1a（线上 https 页面）或本地 `127.0.0.1` 服务。M0 里一并测。
+
+### 4.6 控制端工作量与验证
+
+- Pixie 桌面控制端：3–5 人日（窗口+capability+桥+入口+i18n）。
+- Pixie APP 控制端：3–5 人日（同上 + WebView/Activity 适配）。
+- 验证：M0/M1 的验收都在「对端是 p2p-screen 宿主」下进行——局域网（同 Wi-Fi 扫码/粘贴地址）与跨网络（访客凭据链接）各一轮；检查画面可看、点按/拖动/滚轮/键盘/IME 生效、剪贴板双向、取文件落盘、断开/暂停的 UX。
+
+---
+
+## 5. 被控端方案对比（Pixie 桌面做宿主）
+
+### 5.1 宿主要做的事（按 p2p-screen 宿主职责分解）
+
+1. 信令客户端（连云端 Worker，proto 2 宿主侧：宿主凭据、房间创建、config/offer/candidate 转发）
+2. 配对（SRP-6a，DTLS 指纹绑定，配对码/令牌、限流与锁定）
+3. WebRTC：PeerConnection、H.264 优先编码、占位画面→真实屏幕 `replaceTrack`、DataChannel、ICE 失败判定（15 秒）
+4. 屏幕采集（ScreenCaptureKit；串行+最新优先换显示器；无人看 1.5 秒停采）
+5. 输入路由（校验→顺序合并→限流 500/s→安全释放→辅助进程桥）
+6. 文件网关（协议 9.4 宿主侧）
+7. 剪贴板（9.1/9.5，含推送开关）
+8. （M3）局域网信令服务 + HTTP 配对页
+9. 权限引导（屏幕录制、辅助功能）与 UI（配对码、二维码、设备列表、暂停开关）
+
+### 5.2 选项 A：sidecar
+
+**A1 — 把 p2p-screen 整个 Electron 宿主打包成 Pixie 的 sidecar**
+
+- 做法：Tauri `externalBin` 带上打包后的 p2p-screen app，Pixie 负责启停、展示配对码（从它的 `--status-file` 读）。
+- 工作量：中（3–5 人日启动/监管/UX 接线，加上打包流水线）。
+- 风险：低（宿主是已验证过的成品）。
+- 维护成本：高——两套运行时（Electron + Tauri）、两份 mac 权限授予（两个 bundle id 都要屏幕录制+辅助功能）、升级两条线；macOS 公证/签名要对内嵌 app 处理。
+- 体积：**+约 250 MB**。对 Pixie 这种分发形态不可接受。
+- 结论：**否**。除非作为内部尝鲜通道，不进产品。
+
+**A2 — 不打包：要求用户另装 p2p-screen，Pixie 只编排**
+
+- 做法：Pixie 检测本机是否装了 p2p-screen；有则提供「启动共享/停止」按钮并读取状态；无则引导安装。控制端照 §4 正常做（控制端本来就是连信令，与被控端是谁无关）。
+- 工作量：**小（1–2 人日）**；体积 0。
+- 风险：低。维护成本：低（只是进程编排 + 状态文件读取）。
+- 缺点：用户装两个 app；办公 Mac 上「开着 Pixie」的愿景要等 M2 才闭环。
+- 结论：**作为 C 路线的第一阶段形态**（见 §6 M1）。
+
+### 5.3 选项 B：Pixie Rust 后端原生重写宿主
+
+逐件选型（macOS 首批）：
+
+| 件 | 选型 | 备注 |
+|---|---|---|
+| WebRTC 传输 | **`datachannel` crate（libdatachannel）**：DataChannel + 媒体轨（H.264 RTP 打包）+ ICE/STUN/TURN 一体，C 库静态链接，成熟度远高于 webrtc-rs 的媒体路径 | 备选 webrtc-rs（纯 Rust）：DataChannel 可用、媒体要自己拼 RTP/编码管线，不建议首批。**需验证**：libjuice 的 TURN 客户端覆盖（不行就编 libnice 后端） |
+| 屏幕采集 | **ScreenCaptureKit**（`screencapturekit` crate 或薄 FFI）；Windows 后续用 Windows.Graphics.Capture | SC 要求 macOS 12.3+；老系统退 CGDisplayStream。串行/最新优先照抄 capture.js |
+| 编码 | 首选 **VideoToolbox 硬编**（objc2-video-toolbox 薄封装，H.264 Constrained Baseline 对齐现参数）；兜底 **openh264 软编**（`openh264` crate；注意 Cisco 二进制分发条款——从源码编即可） | 码率上限 8 Mbps、`contentHint: detail`、maintain-resolution 的语义在编码器配置层对齐 |
+| 输入注入 | **复用 Swift 辅助进程作 Tauri sidecar**（`p2ps-injector`，行式 JSON 协议不变）；它自带三层防卡键/自动重复/修饰键计数 | 后续可评估 Rust 直写 CGEvent（`core-graphics` crate），但「独立进程崩溃隔离 + stdin 关闭即松键」的设计值得保留 |
+| 配对 SRP | `srp` crate（RustCrypto）或按附录 A 自写（num-bigint，~200 行）；**测试向量现成** | DTLS 指纹从 libdatachannel 的 SDP 取 |
+| 信令客户端 | `tokio-tungstenite`（rustls） | proto 2 宿主侧语义照 host.js |
+| 文件 | Rust 移植 filex-host 逻辑 | 直白 |
+| 剪贴板 | `arboard` | 8192 截断、推送开关照协议 |
+| 局域网信令+HTTP | M3：axum/tokio-tungstenite 移植 `signaling/core.js`（306 行→约 400–600 行）+ 静态配对页 | 两端共用一份 Rust 实现后，pixie-app 将来想反向共享手机屏也有地基 |
+| 宿主 UI | Pixie 设置页 + 托盘：开关、配对码/二维码、设备列表、暂停、权限引导 | 二维码用 `qrcode` Rust crate 或前端生成 |
+
+- 工作量：**约 15–25 人日**（含单测移植；最大的单块是宿主策略状态机 host.js 的 Rust 移植，约 1/3 工作量）。
+- 风险：中高——编码/传输是新接的原生栈；策略移植的回归靠 p2p-screen 现成的协议测试对照；TURN 打洞成功率取决于主人是否自建 coturn。
+- 维护成本：**最低**（单仓库、单语言、单权限流）。
+- 体积：+8–12 MB/平台。
+- 结论：**终点形态**，走 C 的第二阶段到达。
+
+### 5.4 选项 C：混合（先 sidecar/编排打通，再逐步 Rust 化）
+
+即：控制端照 §4 先行（对任何符合 proto 2 的宿主可用）→ 被控端先 A2（编排已装 p2p-screen）→ M2 起 Rust 宿主按模块落地（顺序：信令+配对+DataChannel 输入回环（无视频）→ 采集+编码（视频通）→ 文件+剪贴板 → 权限 UX 打磨 → M3 局域网）。
+
+### 5.5 对比总表
+
+| 维度 | A1 整包 sidecar | A2 编排外部 p2p-screen | B Rust 原生 | C 混合分阶段 |
+|---|---|---|---|---|
+| 首个可用里程碑 | 3–5 人日 | 1–2 人日（控制端另计） | 15–25 人日 | 控制端 1–1.5 周即有完整可用链路 |
+| 安装包增量 | +约 250 MB | 0 | +8–12 MB | 同 A2 → 同 B |
+| 跨团队/双 app 维护 | 高（Electron 常驻） | 中（依赖 p2p-screen 独立发版） | 低 | A2 阶段同左，落地后变低 |
+| macOS 权限授予 | 两个 app 各授一遍 | 两个 app 各授一遍 | **一个 app 一遍** | A2 阶段同左 |
+| 与「办公室 Mac 开着 Pixie」的愿景 | 名义上满足 | 不满足（要另开一个 app） | **满足** | 终点满足 |
+| 主要风险 | 体积/签名/公证 | 用户少装一步就失败 | 原生栈调试成本 | 每步都小、可回退 |
+
+---
+
+## 6. 推荐方案与分阶段计划
+
+**推荐 C 混合路线**，理由：控制端价值独立成立（迁移后手机/另一台电脑立刻能操作办公室 Mac——只要那台 Mac 跑着已装好的 p2p-screen 宿主），风险前置在一天就能做完的 WebView 验证上；Rust 宿主是终点但不必阻塞交付。
+
+### M0 — WebView 控制端可行性 spike（0.5–1 人日，本周内可做）
+
+- Pixie 桌面与 Pixie APP 各加一个临时入口：开 `remote-view` 窗口加载 `https://p2ps.1forgen.site/view?…`（手工拿一个试用宿主的房间）。
+- 验证点（每条都是 Go/No-Go）：
+  1. WKWebView 能建 PC、收到 H.264/VP8 流并播放（记录 macOS 版本下限，Pixie 的 `minimumSystemVersion` 可能要改）；
+  2. Android WebView 同上 + 触摸/IME 消息到达宿主（自动播放是否被手势策略拦住）；
+  3. DataChannel 输入端到端生效；
+  4. initialization_script 注入的两个桥在远端 https origin 上可用（配合 runtime/remote capability）。
+- **通过标准**：局域网与跨网络各完成一次「看 + 操作」。
+
+### M1 — 控制端产品化（桌面 + APP，各 3–5 人日；被控端为 A2 编排或手工启动 p2p-screen）
+
+- §4 全部落地：内嵌资产（1b）+ `s` 参数补丁与同步脚本、`remote-view` capability、剪贴板/文件桥、全屏、入口 UI、i18n 三语。
+- Pixie 桌面加「连接到电脑」入口；Pixie APP 同。
+- 若装了 p2p-screen：Pixie 提供「在这台电脑上共享屏幕」一键启动/停止（A2）。
+- 验证：与 M0 相同的两轮 + 文件双向 + 剪贴板双向 + 断开重连；对 p2p-screen 宿主新版协议（proto 2）全兼容。
+
+### M2 — Pixie Rust 宿主（macOS，15–25 人日，可拆 4 个可验证子步）
+
+1. 信令 + SRP 配对 + DataChannel 输入链路（**无视频**）：控制端已配对、输入生效、画面还是占位图。验证：M1 控制端 + 网页版一起连。
+2. 采集 + VideoToolbox/openh264 编码 + libdatachannel 媒体轨：真实画面出现，切换显示器、画质档位。验证：三档画质切换、双显示器、Retina 非 1x 缩放、无人看 1.5 秒停采。
+3. 文件 + 剪贴板扩展。验证：协议 9.4/9.1/9.5 各用例（大文件分块、取消、半截文件清理、8192 截断）。
+4. 权限引导与宿主 UI（配对码/二维码/设备列表/暂停）、屏幕录制与辅助功能授权流。验证：全新 Mac 装一次走通。
+- 回归手段：把 p2p-screen 的宿主侧单测清单（输入路由顺序/限流/安全释放、配对限流锁定、协议校验）作为 Rust 移植的验收表；SRP 用附录 A 向量。
+
+### M3 — 局域网信令服务 + HTTP 配对页 + Windows 宿主 + TURN 配置
+
+- Rust 移植 `signaling/core.js`（与云端共享语义、共享测试）、`http-server.js`（/pair + /view + /status）。
+- Windows：WGC 采集 + SendInput（Rust 直写，不再需要 Swift 辅助进程）。
+- TURN：设置页允许配置自建 coturn（static-auth-secret 短期凭据照现实现）；`--force-relay` 等价开关。
+- 验证：断网云端只跑局域网全链路；跨网强制中继模式全链路。
+
+### M4（可选）
+
+- 输入注入 Rust 化（去 Swift sidecar）——仅当 sidecar 的签名/公证成为负担时做。
+- Pixie APP 反向（手机屏幕被电脑看）——需要新协议扩展与 MediaProjection，另立任务书。
+
+---
+
+## 7. 安全与权限
+
+p2p-screen v2 经独立安全审查后的设计（宿主凭据、SRP 配对、DTLS 指纹绑定、票据/访客凭据、限流、安全释放、占位画面）**全部继承**，Rust 移植以 PROTOCOL.md 为唯一契约。Pixie 侧新增的安全面：
+
+- `remote-view` capability 最小化：远端页面（尤其局域网 http origin）只拿得到剪贴板读/写、文件落盘、全屏这 4–5 个命令；主窗口与其它窗口拿不到。剪贴板读仅在用户点「粘贴到电脑」的手势里发生。
+- 内嵌 /view 的 vendored 副本走「同步脚本 + 差异检查」进 CI，防止有人手工改了包内页面无人知晓（对齐 p2p-screen 自己 `view:sync --check` 的纪律）。
+- 被控端默认**关闭**，托盘/设置显式开启；开启时才申请屏幕录制与辅助功能权限；「暂停远程控制」一键松键断流（继承宿主既有行为）。
+- 凡涉及权限批准方式的改动都按 CLAUDE.md 的安全红线对待：改前单独评审。
+
+## 8. 风险清单
+
+| # | 风险 | 影响 | 缓解 |
+|---|---|---|---|
+| 1 | WKWebView WebRTC 的 macOS 版本下限高于 Pixie 声明的 10.15 | 控制端在老 Mac 不可用 | M0 实测定线；`minimumSystemVersion` 调整或在老系统禁用入口 |
+| 2 | Android WebView 硬解 H.264 机型差异 | 部分手机画质/帧率差 | 协议已有 VP8 兜底；控制端默认画质 `medium` |
+| 3 | 跨网络打洞失败率（无默认 TURN） | 外网直连成功率不可控 | 问主人是否自建 coturn（§9-4）；UI 上把「需要中继」的原因讲清（宿主已有文案） |
+| 4 | libdatachannel 的 TURN 支持/行为 | 中继回退失效 | M2 第 1 步先做 relay 强制模式验证；不行换 libnice 后端 |
+| 5 | 内嵌 /view 的 vendored 补丁漂移 | 页面与协议悄然不一致 | 同步脚本 + CI 差异检查；补丁控制在一个参数注入点 |
+| 6 | Rust 策略移植引入回归（卡键类事故代价高） | 远程操作期间办公机失控感 | 三层防卡键原样保留（sidecar 首批自带）；单测对照表逐条过 |
+| 7 | openh264 许可（若用软编兜底） | 分发合规 | 源码编译随 app 分发（Cisco 条款允许的场景需法务确认）或仅保留硬编 |
+| 8 | 两个产品共用一个信令站点 | 站点故障同时影响 p2p-screen 与 Pixie | Worker 本身无状态化部署容易（DO 休眠设计已很省）；可后续独立域名部署一份给 Pixie（问主人） |
+| 9 | pixie-app 发布链（APK 签名/分发）尚未验证过 WebRTC 路径 | APP 里程碑延期 | M0 就在真机/APK 上验（不开模拟器，遵守红线——用已装好的测试 APK 走真机） |
+
+## 9. 待主人拍板的问题
+
+1. **跨网络中继**：要不要自建一台 coturn（建议澳洲外/国内可达的位置，`static-auth-secret`）？不自建的话跨网成功率接受现状（STUN 打洞）。
+2. **信令站点归属**：Pixie 与 p2p-screen 共用 `p2ps.1forgen.site`，还是给 Pixie 单独部署一份（同代码、独立子域）？
+3. **M1 的过渡形态**：接受「M1 阶段办公室 Mac 需要另装 p2p-screen 宿主（Pixie 里一键启动），M2 才收敛成只装 Pixie」吗？还是 M1 直接跳 A1 整包 sidecar（+250 MB，不建议）？
+4. **平台范围**：宿主首批只 macOS，Windows 排 M3，Linux 暂不做——确认？Pixie APP 首批只做控制端，确认？
+5. **入口与命名**：Pixie 里的功能名叫什么（「远程办公」「远程桌面」？）、入口放在设置页+托盘还是侧栏工具行？数字人首页要不要露出？
+6. **采集范围**：只共享指定显示器（沿用现协议 9.3 的切换），还是需要「整块虚拟桌面/单窗口」？后者协议要扩展。
+7. **画质默认档**：桌面控制端默认 `high` 还是 `medium`（手机端建议 `medium`）？
+8. **i18n**：zh/en/ja 三语同步交付，还是 zh 先行？
+
+## 10. 附录：关键文件索引
+
+**p2p-screen（只读参考）**
+- 协议：`PROTOCOL.md`（9.1 剪贴板 / 9.2 画质 / 9.3 显示器 / 9.4 文件 / 9.5 剪贴板推送 / 附录 A SRP 向量 / 附录 B 凭据推导）
+- 设计与结论：`DESIGN.md`（§3 架构与选型、§3.6 输入路径与防卡键、§3.7 安全表）、`REPORT.md`、`REVIEW-FIX.md`
+- 页面文件表与安全策略：`src/shared/view-core.js`（`VIEW_FILES`、`VIEW_CSP`、`parseViewSearch`、`parsePastedTarget`）
+- 控制端样板：`src/desktop/control.js`、`viewer-preload.js`（两个桥）、`viewer-security.js`（权限白名单与按键策略）、`pair-link.js`（地址解析）
+- 宿主：`src/main/host.js`（状态机）、`input-router.js`、`filex-host.js`、`signal-server.js`、`native/injector/`（Swift）
+- 云端：`cloudflare/worker.js` + `signaling/core.js` + `scripts/view-assets.js`（资产同步纪律的样板）
+
+**Pixie 桌面**
+- 第二窗口先例：`src-tauri/src/companion.rs:1014`（`WebviewWindowBuilder` + `companion.html` + `capabilities/companion.json`）
+- 权限：`src-tauri/capabilities/*.json`；配置：`src-tauri/tauri.conf.json`（`csp: null`、`macOSPrivateApi`、`minimumSystemVersion 10.15`）
+- 托盘：`src-tauri/src/lib.rs`（关窗隐藏到托盘）；i18n：`src/i18n/locales/{zh,en,ja}.json`
+
+**Pixie APP**
+- WebView 定制点：`src-tauri/gen/android/app/src/main/java/com/pixie/app/MainActivity.kt`
+- Android 配置：`src-tauri/gen/android/app/build.gradle.kts`（minSdk 24）、`AndroidManifest.xml`（仅 INTERNET）
+- 后端：`src-tauri/src/lib.rs`（34 命令；Android 用 rustls 依赖先例在 reqwest 配置里）
