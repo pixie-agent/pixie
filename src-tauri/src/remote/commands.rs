@@ -491,6 +491,8 @@ pub async fn remote_view_open(app: AppHandle, url: String) -> Result<(), String>
             &url[..url.len().min(12)]
         ));
     }
+    // /pair 配对地址 → /view 查看页（与 p2p-screen viewLink 同规则）
+    let url = super::view::pair_to_view_url(&url);
     super::viewer::open_remote_view(&app, &url)
 }
 

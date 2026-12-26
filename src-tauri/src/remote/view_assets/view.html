@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <!-- 电脑连电脑：在另一台电脑的浏览器里看这台电脑的屏幕并操作它。协议、信令、数据通道和配对流程都与手机端相同（PROTOCOL.md v2）。
+       同一份文件由宿主自己的 HTTP 服务（http://<局域网地址>:<端口>/view）和信令站点的 Worker（https://<站点>/view）提供，
+       见 src/shared/view-core.js 的 VIEW_FILES。页面没有内联的脚本和样式（内容安全策略只放行本站的脚本和样式），也不依赖任何第三方资源。 -->
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>电脑画面</title>
+  <link rel="stylesheet" href="/view/view.css">
+  <link rel="icon" href="data:,">
+</head>
+<body>
+  <header id="bar" class="bar">
+    <span id="status" class="status">未连接</span>
+    <span id="host-name" class="host"></span>
+    <span id="banner" class="banner" hidden></span>
+    <span class="spacer"></span>
+    <label class="switch" title="只看：不向电脑发送任何鼠标、键盘输入（移动和滚轮也不发）">
+      <input type="checkbox" id="view-only"> 只看
+    </label>
+    <label class="field" title="适应：等比缩放，留黑边，点不到黑边；拉伸铺满：画面变形成铺满窗口">显示
+      <select id="view-mode">
+        <option value="fit">适应</option>
+        <option value="fill">拉伸铺满</option>
+      </select>
+    </label>
+    <label class="field" title="放大画面的一部分（适应模式下）">放大
+      <select id="zoom">
+        <option value="1">100%</option>
+        <option value="1.5">150%</option>
+        <option value="2">200%</option>
+        <option value="3">300%</option>
+      </select>
+    </label>
+    <span id="pan" class="pan" hidden>
+      <button type="button" id="pan-left" title="画面往左看" aria-label="往左看">‹</button>
+      <button type="button" id="pan-up" title="画面往上看" aria-label="往上看">˄</button>
+      <button type="button" id="pan-down" title="画面往下看" aria-label="往下看">˅</button>
+      <button type="button" id="pan-right" title="画面往右看" aria-label="往右看">›</button>
+    </span>
+    <label class="field">画质
+      <select id="quality">
+        <option value="auto">自动</option>
+        <option value="high">高</option>
+        <option value="medium">中</option>
+        <option value="low">低</option>
+      </select>
+    </label>
+    <label class="field" id="display-field" hidden>显示器 <select id="display"></select></label>
+    <button type="button" id="paste" title="把这台电脑剪贴板里的文字发到那台电脑并粘贴（浏览器会询问是否允许读取剪贴板）">粘贴到电脑</button>
+    <button type="button" id="fetch-files" hidden title="在那台电脑上选文件（会弹出那台电脑的文件选择框），传回到这台电脑的「下载/P2P Screen」文件夹">从电脑取文件…</button>
+    <button type="button" id="fullscreen" title="全屏（F 键旁边的按钮；退出按 Esc 长按或者再点一次）">全屏</button>
+    <button type="button" id="collapse" title="收起工具栏，画面占满窗口">收起</button>
+    <button type="button" id="disconnect" class="danger">断开</button>
+  </header>
+
+  <main id="stage" class="stage">
+    <video id="screen" autoplay playsinline muted disablepictureinpicture controlslist="nodownload"></video>
+    <!-- 输入法的「接盘」：一个看不见的小输入框，点画面时移到点的位置并获得焦点。电脑上的输入法要有一个输入框才会组字；
+         组字期间什么都不发，上屏的文字（compositionend）才作为一条 text 发出去。平时按下的可打印字符也在 keydown 里拦下来
+         （preventDefault），所以它始终是空的。 -->
+    <textarea id="catcher" class="catcher" rows="1" cols="1" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-hidden="true" tabindex="-1"></textarea>
+    <div id="compose-chip" class="chip" hidden></div>
+    <div id="hint" class="hint" hidden></div>
+    <!-- 拖文件进来时的提示（第 9.4 节）：dragenter 显示、dragleave/drop 隐藏 -->
+    <div id="drop-veil" class="veil" hidden>松开鼠标，把文件传到那台电脑</div>
+
+    <!-- 连接、配对、断开时的提示 -->
+    <div id="overlay" class="overlay">
+      <section class="card">
+        <h1 id="ov-title">正在连接…</h1>
+        <p id="ov-text" class="muted"></p>
+        <form id="pair-form" class="row" autocomplete="off" hidden>
+          <input id="code" class="code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="6 位配对码" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="配对码">
+          <button type="submit">配对</button>
+        </form>
+        <div class="row">
+          <button type="button" id="reconnect">重新连接</button>
+          <button type="button" id="open-address" hidden>换一个配对地址</button>
+        </div>
+        <form id="address-form" class="stack" autocomplete="off" hidden>
+          <textarea id="address-box" rows="2" placeholder="粘贴电脑窗口里的配对地址（和这个页面在同一个站点）"></textarea>
+          <button type="submit">连接</button>
+        </form>
+      </section>
+    </div>
+    <!-- 防回声：认定这台电脑在控制它自己之后，页面停止发送输入、切到只看；要人点一下才恢复 -->
+    <div id="self-card" class="card float" hidden>
+      <p>检测到这台电脑在控制它自己，已经停止发送操作。</p>
+      <div class="row">
+        <button type="button" id="self-recover">点这里恢复</button>
+      </div>
+    </div>
+    <!-- 粘贴框：读不到操作者的剪贴板时（或者操作者想先核对）在这里粘贴 -->
+    <div id="paste-card" class="card float" hidden>
+      <p id="paste-text" class="muted"></p>
+      <form id="paste-form" class="stack" autocomplete="off">
+        <textarea id="paste-box" rows="6" placeholder="在这里粘贴（Ctrl/⌘ + V），再点「发到电脑」"></textarea>
+        <div class="row">
+          <button type="submit">发到电脑</button>
+          <button type="button" id="paste-cancel">取消</button>
+        </div>
+      </form>
+    </div>
+    <!-- 文件传输（第 9.4 节）：每个正在进行的传输一行（名字、进度、速度、取消） -->
+    <div id="files-card" class="card float" hidden>
+      <div id="files-list" class="files"></div>
+    </div>
+    <button type="button" id="reveal" class="reveal" title="显示工具栏" aria-label="显示工具栏" hidden>⌄</button>
+  </main>
+
+  <!-- 工具条：按住式的修饰键和常用键。无论操作者的键盘是什么布局，都能用这里的键组成任意组合。 -->
+  <footer id="keys" class="keys" hidden>
+    <div class="keys-row" id="keys-mods"></div>
+    <div class="keys-row" id="keys-edit"></div>
+    <div class="keys-row" id="keys-chars"></div>
+  </footer>
+
+  <!-- 加载顺序有要求：后面的依赖前面的（和调试页 phone.html 相同的共享模块） -->
+  <script src="/view/shared/keys.js"></script>
+  <script src="/view/shared/protocol.js"></script>
+  <script src="/view/shared/filex.js"></script>
+  <script src="/view/shared/crypto.js"></script>
+  <script src="/view/shared/srp.js"></script>
+  <script src="/view/shared/signal-client.js"></script>
+  <script src="/view/shared/core.js"></script>
+  <script src="/view/view-core.js"></script>
+  <script src="/view/view-session.js"></script>
+  <script src="/view/view.js"></script>
+</body>
+</html>

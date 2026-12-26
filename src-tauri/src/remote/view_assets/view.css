@@ -1,0 +1,74 @@
+:root { color-scheme: dark; --bg: #0b0d12; --panel: #151821; --text: #e6e8ef; --muted: #98a2b3; --line: #30343f; --accent: #7c9bff; --warn: #ffcf66; --danger: #ff8a80; --ok: #5bd6ab; }
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { height: 100%; }
+body { margin: 0; display: flex; flex-direction: column; overflow: hidden; font: 14px/1.5 -apple-system, system-ui, "PingFang SC", "Microsoft YaHei", sans-serif; color: var(--text); background: var(--bg); }
+[hidden] { display: none !important; }
+button, select, input, textarea { font: inherit; }
+button { font-size: 13px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 5px 11px; cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+button.danger { color: var(--danger); }
+button.active { color: #0b0d12; background: var(--accent); border-color: var(--accent); }
+button.locked { color: #0b0d12; background: var(--ok); border-color: var(--ok); }
+label.field, label.switch { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+select { font-size: 13px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; max-width: 180px; }
+select:disabled { opacity: .45; }
+
+/* 工具栏 */
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.spacer { flex: 1; }
+.status { font-size: 12px; padding: 2px 9px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); white-space: nowrap; }
+.status.on { color: var(--ok); border-color: var(--ok); }
+.status.off { color: var(--danger); border-color: var(--danger); }
+.host { font-size: 13px; max-width: 26vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.banner { font-size: 12px; padding: 2px 9px; border-radius: 999px; color: #0b0d12; background: var(--warn); white-space: nowrap; }
+.pan { display: inline-flex; gap: 2px; }
+.pan button { padding: 3px 9px; }
+
+/* 画面 */
+.stage { position: relative; flex: 1; min-height: 0; background: #000; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; }
+.stage.control { cursor: none; }
+.stage.ready { cursor: default; }
+/* 画面填满自己的框（框的位置和大小由脚本按适应 / 拉伸 / 放大算出来）；不写 object-fit 的话「拉伸铺满」里浏览器会在框里留黑边，坐标就对不上 */
+video { position: absolute; background: #000; visibility: hidden; object-fit: fill; }
+.stage.ready video { visibility: visible; }
+.catcher { position: absolute; width: 8px; height: 18px; padding: 0; margin: 0; border: 0; outline: 0; resize: none; overflow: hidden; opacity: 0; color: transparent; background: transparent; caret-color: transparent; font-size: 16px; line-height: 18px; }
+.catcher:focus { outline: 0; }
+.catcher::selection { background: transparent; }
+.chip { position: absolute; max-width: 60%; padding: 2px 8px; border-radius: 6px; font-size: 14px; color: #0b0d12; background: rgba(124, 155, 255, .92); white-space: pre; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
+.hint { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); max-width: 90%; padding: 4px 10px; border-radius: 6px; font-size: 12px; color: var(--text); background: rgba(21, 24, 33, .92); border: 1px solid var(--line); pointer-events: none; white-space: pre-wrap; }
+.reveal { position: absolute; top: 0; right: 0; width: 30px; height: 15px; padding: 0; border: 0; border-radius: 0 0 0 8px; color: var(--muted); background: rgba(21, 24, 33, .75); opacity: .6; }
+.reveal:hover { opacity: 1; }
+
+/* 连接 / 配对 / 断开的提示 */
+.overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 20px; background: rgba(0, 0, 0, .55); }
+.card { width: min(460px, 92vw); padding: 20px 22px; border-radius: 12px; background: var(--panel); border: 1px solid var(--line); box-shadow: 0 12px 40px rgba(0, 0, 0, .5); }
+.card h1 { margin: 0 0 6px; font-size: 18px; font-weight: 600; }
+.card p { margin: 0 0 12px; }
+.muted { color: var(--muted); font-size: 13px; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.stack { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.code { width: 9.5em; font: 22px/1.3 Menlo, Consolas, monospace; letter-spacing: .25em; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 4px 6px 10px; }
+.float { position: absolute; right: 14px; bottom: 14px; width: min(420px, 90%); }
+textarea { width: 100%; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; resize: vertical; }
+
+/* 文件传输（第 9.4 节）：拖放提示、传输列表 */
+.veil { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 16px; color: var(--text); background: rgba(124, 155, 255, .18); border: 2px dashed var(--accent); border-radius: 8px; pointer-events: none; z-index: 5; }
+.files { display: flex; flex-direction: column; gap: 10px; }
+.file-row { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.file-head { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; }
+.file-name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-info { font-size: 12px; white-space: nowrap; }
+.file-bar { height: 5px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.file-bar-fill { height: 100%; background: var(--accent); transition: width .15s linear; }
+.file-bar-fill.good { background: var(--ok); }
+.file-bar-fill.bad { background: var(--danger); }
+.file-cancel { align-self: flex-end; font-size: 12px; padding: 2px 10px; }
+.file-error { font-size: 12px; }
+
+/* 按键条 */
+.keys { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border-top: 1px solid var(--line); background: var(--panel); }
+.keys-row { display: flex; flex-wrap: wrap; gap: 4px; justify-content: center; }
+.keys button { min-width: 30px; padding: 3px 8px; font-size: 12px; font-family: inherit; }
+.keys button.wide { min-width: 64px; }
+.keys .sep { width: 12px; }

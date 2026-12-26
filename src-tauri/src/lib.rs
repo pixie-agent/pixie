@@ -11077,6 +11077,7 @@ pub fn run() {
             // 远程办公（M0 验收/冒烟开发钩子）：设了 PIXIE_REMOTE_VIEW_URL
             // 就自动开控制端查看窗口。
             remote::viewer::auto_open_from_env(app.handle());
+            remote::viewer::host_autostart_from_env(app.handle());
 
             Ok(())
         })

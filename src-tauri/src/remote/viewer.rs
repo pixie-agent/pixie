@@ -49,10 +49,13 @@ pub fn open_remote_view(app: &AppHandle, url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 开发/验收模式：调试构建 + 明确设置了 PIXIE_REMOTE_VIEW_URL 才注入 M0 上报。
-/// release 构建永远为 false，页面上不会有任何上报行为。
+/// 开发/验收模式：调试构建 + 明确设置了 PIXIE_REMOTE_VIEW_URL 或
+/// PIXIE_REMOTE_HOST_AUTOSTART 才注入 M0 上报。release 构建永远为 false，
+/// 页面上不会有任何上报行为。
 fn m0_enabled() -> bool {
-    cfg!(debug_assertions) && std::env::var("PIXIE_REMOTE_VIEW_URL").is_ok()
+    cfg!(debug_assertions)
+        && (std::env::var("PIXIE_REMOTE_VIEW_URL").is_ok()
+            || std::env::var("PIXIE_REMOTE_HOST_AUTOSTART").is_ok())
 }
 
 /// 注入页面的桥与（可选的）M0 证据上报。桥的形状与 p2p-screen
@@ -124,6 +127,51 @@ fn init_script(m0: bool) -> String {
 "#;
     }
     js
+}
+
+/// 启动时的开发钩子（Pixie↔Pixie 冒烟）：设 PIXIE_REMOTE_HOST_AUTOSTART=1，
+/// 调试构建里自动做三件事——起宿主（LAN 信令 + 配对 + 图案视频）、拿配对地址、
+/// 用控制端查看窗口打开同源 /view。一条命令完成「自己连自己」的端到端回路。
+/// 静态入口 auto_open_from_env 只认 PIXIE_REMOTE_VIEW_URL，二者互不干扰。
+pub fn host_autostart_from_env(app: &AppHandle) {
+    let Ok(v) = std::env::var("PIXIE_REMOTE_HOST_AUTOSTART") else {
+        return;
+    };
+    if v.trim().is_empty() || !cfg!(debug_assertions) {
+        return;
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // 等窗口/monitor 初始化（display_geom 要 primary_monitor）
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        if let Err(e) = super::commands::remote_host_start(handle.clone()).await {
+            log::error!("[remote] autostart: host failed: {e}");
+            return;
+        }
+        let info = match super::commands::remote_host_pair_info().await {
+            Ok(v) => v,
+            Err(e) => {
+                log::error!("[remote] autostart: pair info failed: {e}");
+                return;
+            }
+        };
+        let pair = info
+            .get("pairUrl")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if pair.is_empty() {
+            log::error!("[remote] autostart: empty pair url");
+            return;
+        }
+        // 同机回路走 127.0.0.1（回环一定通；capability 只放行回环 + 明确地址）
+        let view = super::view::self_hosted_view_url(&pair);
+        // 配对地址含令牌，日志里只说开了窗口、不打印地址
+        log::info!("[remote] autostart: opening own controller window");
+        if let Err(e) = open_remote_view(&handle, &view) {
+            log::error!("[remote] autostart: open failed: {e}");
+        }
+    });
 }
 
 /// M0 上报是否允许落盘：与 m0_enabled 同一开关（调试构建 + 开发钩子）。

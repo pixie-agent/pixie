@@ -37,6 +37,7 @@ pub mod room;
 pub mod signal;
 pub mod signal_core;
 pub mod srp;
+pub mod view;
 pub mod viewer;
 pub mod webrtc;
 

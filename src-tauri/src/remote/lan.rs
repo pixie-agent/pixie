@@ -106,6 +106,8 @@ pub fn spawn_lan_server(cfg: LanConfig) -> (tokio::task::JoinHandle<()>, mpsc::R
             .route("/healthz", get(healthz))
             .route("/status", get(status))
             .route("/pair", get(pair_page))
+            .route("/view", get(view_asset))
+            .route("/view/{*rest}", get(view_asset))
             .route("/", get(root))
             .with_state(state.clone());
 
@@ -126,6 +128,25 @@ fn now_ms() -> u64 {
 }
 
 // ---- 端点 ----
+
+/// 控制页资产（/view 及其脚本样式）：内嵌的 p2p-screen 原版文件，
+/// 带 CSP 原样头部（view-core.js 的 VIEW_CSP）。
+async fn view_asset(uri: axum::http::Uri) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let path = uri.path();
+    match super::view::view_file(path) {
+        Some(a) => (
+            [
+                ("content-type", a.content_type),
+                ("content-security-policy", super::view::VIEW_CSP),
+                ("referrer-policy", "no-referrer"),
+            ],
+            a.body,
+        )
+            .into_response(),
+        None => (axum::http::StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
 
 async fn healthz() -> Json<Value> {
     Json(json!({
