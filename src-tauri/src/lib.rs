@@ -10823,13 +10823,6 @@ pub fn run() {
                     remote::commands::remote_file_end,
                     remote::commands::remote_file_fail,
                     remote::commands::remote_m0_report,
-                    remote::commands::remote_host_start,
-                    remote::commands::remote_host_stop,
-                    remote::commands::remote_host_status,
-                    remote::commands::remote_host_rotate_code,
-                    remote::commands::remote_host_set_control,
-                    remote::commands::remote_host_pair_info,
-                    remote::commands::remote_view_open,
                 ])
                 .build(),
         )
@@ -11218,6 +11211,17 @@ pub fn run() {
             companion::focus_conversation,
             companion::reset_companion_chat,
             companion::companion_ask,
+            // 远程办公：主窗口（设置页 RemoteOffice / 托盘）直接调用的命令。
+            // 这些原先只注册在 remote-bridge 插件里，主窗口按裸命令名 invoke 会报
+            // "Command remote_host_pair_info not found"（2026-12-27 真机实测）——
+            // 插件的命令只能以 plugin:remote-bridge|… 调用，所以挪到主 handler。
+            remote::commands::remote_host_start,
+            remote::commands::remote_host_stop,
+            remote::commands::remote_host_status,
+            remote::commands::remote_host_rotate_code,
+            remote::commands::remote_host_set_control,
+            remote::commands::remote_host_pair_info,
+            remote::commands::remote_view_open,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

@@ -79,7 +79,19 @@ export default function RemoteOffice() {
       setCloudQrSvg(info.cloudQrSvg ?? "");
       setError(null);
     } catch (e) {
-      if (mountedRef.current) setError(String(e));
+      if (!mountedRef.current) return;
+      const msg = String(e);
+      // 还没开启被控时 pair_info 返回「宿主未启动」——那是正常空闲态，不显示成红字报错。
+      if (msg.includes("宿主未启动")) {
+        setStatus(IDLE);
+        setPairUrl("");
+        setQrSvg("");
+        setCloudPairUrl("");
+        setCloudQrSvg("");
+        setError(null);
+      } else {
+        setError(msg);
+      }
     }
   }, []);
 
