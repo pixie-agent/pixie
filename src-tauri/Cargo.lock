@@ -4031,6 +4031,7 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-shell",
  "tauri-plugin-updater",
+ "tauri-utils",
  "thiserror 2.0.18",
  "tokio",
  "tokio-tungstenite 0.30.0",

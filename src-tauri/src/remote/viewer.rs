@@ -60,8 +60,8 @@ fn init_script(m0: bool) -> String {
   const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
   // 剪贴板桥（9.1/9.5）：view.js 每 1s 轮询 readText，写走 writeText。
   window.__p2psDesktopClipboard = {
-    readText: () => invoke('remote_clipboard_read'),
-    writeText: (text) => invoke('remote_clipboard_write', { text: String(text) }),
+    readText: () => invoke('plugin:remote-bridge|remote_clipboard_read'),
+    writeText: (text) => invoke('plugin:remote-bridge|remote_clipboard_write', { text: String(text) }),
   };
   // 文件桥（9.4）：desktop === true 让页面在 hello 里申报 files feature。
   const b64 = (bytes) => {
@@ -74,11 +74,11 @@ fn init_script(m0: bool) -> String {
   };
   window.p2psd = {
     desktop: true,
-    downloadsPath: () => invoke('remote_downloads_path'),
-    saveBegin: (id, name, size) => invoke('remote_file_begin', { id: String(id), name: String(name), size: Number(size) || 0 }),
-    saveData: (id, bytes) => invoke('remote_file_data', { id: String(id), dataB64: b64(bytes) }),
-    saveEnd: (id) => invoke('remote_file_end', { id: String(id) }),
-    saveFail: (id, reason) => invoke('remote_file_fail', { id: String(id), reason: String(reason || '').slice(0, 64) }),
+    downloadsPath: () => invoke('plugin:remote-bridge|remote_downloads_path'),
+    saveBegin: (id, name, size) => invoke('plugin:remote-bridge|remote_file_begin', { id: String(id), name: String(name), size: Number(size) || 0 }),
+    saveData: (id, bytes) => invoke('plugin:remote-bridge|remote_file_data', { id: String(id), dataB64: b64(bytes) }),
+    saveEnd: (id) => invoke('plugin:remote-bridge|remote_file_end', { id: String(id) }),
+    saveFail: (id, reason) => invoke('plugin:remote-bridge|remote_file_fail', { id: String(id), reason: String(reason || '').slice(0, 64) }),
   };
 })();
 "#);
@@ -89,7 +89,15 @@ fn init_script(m0: bool) -> String {
   // 周期性报告 <video> 解码状态，并在画面出现后派发合成指针事件
   // （view.js 不过滤 isTrusted，合成事件会真的走输入通道）。
   const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
-  const report = (o) => { try { invoke('remote_m0_report', { line: JSON.stringify(Object.assign({ t: Date.now(), url: location.href }, o)) }); } catch (_) {} };
+  let ipcDead = false;
+  const report = (o) => {
+    try {
+      invoke('plugin:remote-bridge|remote_m0_report', { line: JSON.stringify(Object.assign({ t: Date.now(), url: location.href }, o)) });
+    } catch (e) { ipcDead = true; document.title = 'M0-IPC-ERR ' + String(e && e.message || e).slice(0, 160); }
+  };
+  invoke('plugin:remote-bridge|remote_m0_report', { line: JSON.stringify({ t: Date.now(), kind: 'ipc-probe', hasInternals: typeof window.__TAURI_INTERNALS__, hasTauriGlobal: typeof window.__TAURI__ }) })
+    .catch((e) => { ipcDead = true; document.title = 'M0-IPC-REJ ' + String(e && e.message || e).slice(0, 160); });
+  if (ipcDead) return;
   report({ kind: 'page-load' });
   window.addEventListener('error', (e) => report({ kind: 'page-error', message: String(e.message || '').slice(0, 200) }));
   let moves = 0;
@@ -121,13 +129,45 @@ pub fn m0_report_allowed() -> bool {
 /// 启动时的开发钩子：设了 PIXIE_REMOTE_VIEW_URL 就自动开查看窗口
 ///（M0 验证与冒烟自动化用；不影响正常启动路径）。
 pub fn auto_open_from_env(app: &AppHandle) {
-    if let Ok(url) = std::env::var("PIXIE_REMOTE_VIEW_URL") {
-        if !url.trim().is_empty() {
-            log::info!("[remote] dev auto-open remote view: {}", url);
-            if let Err(e) = open_remote_view(app, url.trim()) {
-                log::error!("[remote] dev auto-open failed: {e}");
+    let Ok(url) = std::env::var("PIXIE_REMOTE_VIEW_URL") else { return };
+    if url.trim().is_empty() {
+        return;
+    }
+    log::info!("[remote] dev auto-open remote view: {}", url);
+    if let Err(e) = open_remote_view(app, url.trim()) {
+        log::error!("[remote] dev auto-open failed: {e}");
+        return;
+    }
+    // 验收模式：盯住窗口标题，把页面上报的 IPC 错误捞出来（invoke 失败时页面
+    // 只能改标题——这正是我们要验证的通道）。
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut last = String::new();
+        for _ in 0..120 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let Some(win) = handle.get_webview_window(WINDOW_LABEL) else { continue };
+            let Ok(title) = win.title() else { continue };
+            if title != last {
+                last = title.clone();
+                if title.starts_with("M0-IPC-") || !title.contains("Pixie") {
+                    log::warn!("[remote] m0 title probe: {title}");
+                    m0_write_report(format!("{{\"kind\":\"title-probe\",\"title\":\"{}\"}}", title.replace('\"', "'")));
+                }
             }
         }
+    });
+}
+
+/// 验收模式下的旁路落盘（不经 IPC）：Rust 侧直接写。
+fn m0_write_report(line: String) {
+    if !m0_report_allowed() {
+        return;
+    }
+    let mut path = std::env::temp_dir();
+    path.push("pixie-m0-report.jsonl");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        use std::io::Write as _;
+        let _ = writeln!(f, "{line}");
     }
 }
 
@@ -154,5 +194,31 @@ mod tests {
         let js_m0 = init_script(true);
         assert!(js_m0.contains("remote_m0_report"));
         assert!(js_m0.contains("mousemove"));
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    /// tauri 的 remote capability 匹配：pattern 必须真的能匹配 /view 页面的完整地址。
+    /// 注意空路径/“/”默认按“*”处理，所以“无路径”的 pattern 也能命中带路径的页面。
+    #[test]
+    fn remote_url_patterns_match() {
+        use tauri_utils::acl::RemoteUrlPattern;
+        let page: url::Url = "http://192.168.1.3:18990/view?r=apsyusct5qfaxmnd&k=x".parse().unwrap();
+        let page_loop: url::Url = "http://127.0.0.1:8790/view".parse().unwrap();
+        let cases = [
+            ("http://192.168.1.3:*", true, "通配端口，路径缺省按 * 处理"),
+            ("http://192.168.1.3:*/*", true, "通配端口 + 通配路径"),
+            ("http://192.168.1.3:18990/*", true, "显式端口"),
+            ("http://127.0.0.1:8790/*", true, "回环内嵌服务器端口"),
+            ("http://10.0.0.9:18990/*", false, "别的地址不应命中"),
+        ];
+        for (pattern, should, why) in cases {
+            let parsed = pattern.parse::<RemoteUrlPattern>().unwrap_or_else(|e| panic!("{pattern}: {e}"));
+            let hit_lan = parsed.test(&page);
+            let hit_loop = parsed.test(&page_loop);
+            let hit = hit_lan || hit_loop;
+            assert_eq!(hit, should, "pattern {pattern} ({why}): lan={hit_lan} loopback={hit_loop}");
+        }
     }
 }

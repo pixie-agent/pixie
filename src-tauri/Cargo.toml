@@ -116,3 +116,7 @@ objc2-video-toolbox = { version = "0.3", default-features = false, features = ["
 # a plain string with the workspace list.
 [target.'cfg(windows)'.dependencies]
 dunce = "1.0"
+
+[dev-dependencies]
+tauri-utils = "2"
+url = "2"

@@ -10804,6 +10804,22 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(
+            // remote 办公桥（剪贴板/文件落盘/验收上报），以 inlined plugin 暴露，
+            // 权限只授予 remote-view 窗口（见 capabilities/remote-view.json）。
+            tauri::plugin::Builder::new("remote-bridge")
+                .invoke_handler(tauri::generate_handler![
+                    remote::commands::remote_clipboard_read,
+                    remote::commands::remote_clipboard_write,
+                    remote::commands::remote_downloads_path,
+                    remote::commands::remote_file_begin,
+                    remote::commands::remote_file_data,
+                    remote::commands::remote_file_end,
+                    remote::commands::remote_file_fail,
+                    remote::commands::remote_m0_report,
+                ])
+                .build(),
+        )
         .setup(|app| {
             // Logging comes FIRST: the registry load and the legacy-env
             // migration below report what they did (and what they refused to
@@ -11070,14 +11086,6 @@ pub fn run() {
             open_external,
             open_html_in_browser,
             reveal_in_file_manager,
-            remote::commands::remote_clipboard_read,
-            remote::commands::remote_clipboard_write,
-            remote::commands::remote_downloads_path,
-            remote::commands::remote_file_begin,
-            remote::commands::remote_file_data,
-            remote::commands::remote_file_end,
-            remote::commands::remote_file_fail,
-            remote::commands::remote_m0_report,
             list_skills,
             plugin_marketplace_list,
             plugin_available,

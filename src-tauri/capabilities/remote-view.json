@@ -7,12 +7,13 @@
   ],
   "remote": {
     "urls": [
-      "http://127.0.0.1:*",
-      "http://localhost:*",
-      "http://192.168.1.3:*"
+      "http://127.0.0.1:8790/*",
+      "http://localhost:8790/*",
+      "http://192.168.1.3:18990/*"
     ]
   },
   "permissions": [
-    "core:default"
+    "core:default",
+    "remote-bridge:default"
   ]
 }
