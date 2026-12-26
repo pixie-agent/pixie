@@ -20,8 +20,10 @@ pub const EPHEMERAL_BYTES: usize = 32;
 pub const BINDING_LABEL: &str = "p2ps-channel-v1";
 /// PAD(A)、PAD(B)、PAD(S) 的字节数（组的字节长度）。
 pub const PAD_BYTES: usize = 256;
+/// 群模数的字节长度（256）。
+pub const GROUP_BYTES: usize = 256;
 
-fn group_n() -> BigUint {
+pub fn group_n() -> BigUint {
     from_bytes(&hex_to_bytes(GROUP_2048_HEX))
 }
 
@@ -58,6 +60,7 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 fn ephemeral_secret() -> BigUint {
     loop {
         let mut buf = [0u8; EPHEMERAL_BYTES];
+        use rand::RngCore;
         rand::thread_rng().fill_bytes(&mut buf);
         let v = from_bytes(&buf);
         if !v.is_zero() {

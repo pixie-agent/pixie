@@ -4002,6 +4002,7 @@ dependencies = [
  "dunce",
  "futures-util",
  "hex",
+ "hmac",
  "jieba-rs",
  "libc",
  "log",

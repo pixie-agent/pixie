@@ -67,6 +67,7 @@ num-bigint = "0.5"
 num-traits = "0.2"
 rand = "0.9"
 sha2 = "0.11"
+hmac = "0.13"
 hex = "0.4"
 # Pairing QR code (rendered as SVG for the settings panel).
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
