@@ -10807,7 +10807,7 @@ pub fn run() {
         .plugin(
             // remote 办公桥（剪贴板/文件落盘/验收上报），以 inlined plugin 暴露，
             // 权限只授予 remote-view 窗口（见 capabilities/remote-view.json）。
-            tauri::plugin::Builder::new("remote-bridge")
+            tauri::plugin::Builder::<tauri::Wry>::new("remote-bridge")
                 .invoke_handler(tauri::generate_handler![
                     remote::commands::remote_clipboard_read,
                     remote::commands::remote_clipboard_write,

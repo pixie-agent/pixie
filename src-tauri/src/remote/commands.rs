@@ -205,6 +205,7 @@ pub async fn remote_file_fail(id: String, reason: String) -> Result<(), String> 
 
 #[tauri::command]
 pub async fn remote_m0_report(line: String) -> Result<(), String> {
+    log::warn!("[remote] m0 report reached rust: {}", &line[..line.len().min(80)]);
     if !super::viewer::m0_report_allowed() {
         return Ok(()); // 生产：静默忽略
     }
