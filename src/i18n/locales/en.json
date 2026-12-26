@@ -1082,5 +1082,31 @@
       "nameRequired": "Give it a name first.",
       "workspaceRequired": "Pick a folder for it to work in."
     }
+  },
+  "remoteOffice": {
+    "title": "Remote Office",
+    "hostSection": "Allow remote connections (this computer is controlled)",
+    "hostIdle": "Off. When on, phones or other computers on the same network can scan the code or open the link to connect to this computer.",
+    "hostConnecting": "Connecting to the LAN signaling server…",
+    "hostOnline": "Ready. Scan the QR code with your phone, or send yourself the link to open on another device.",
+    "start": "Allow connections",
+    "stop": "Stop",
+    "pairCode": "Pairing code",
+    "pairLink": "Pairing link",
+    "copyLink": "Copy link",
+    "copied": "Copied",
+    "controlOn": "Allow control: on",
+    "controlOff": "Allow control: off",
+    "rotateCode": "New pairing code",
+    "controllerSection": "Connect to a computer (this computer controls)",
+    "joinPlaceholder": "Paste the other computer's pairing link (http://…/pair?r=…)",
+    "connect": "Connect",
+    "joinHint": "Generate a pairing link in Pixie settings on the other computer and paste it here to see and control that computer in a separate window.",
+    "hint": "Compatible with the P2P Screen protocol: direct connection over the local network — video and input never touch a third-party server. Pairing links contain credentials; do not share them publicly.",
+    "peer_paired": "Connected",
+    "peer_pairing": "Pairing…",
+    "peer_connecting": "Connecting…",
+    "peer_unpaired": "Unpaired",
+    "peer_gone": "Disconnected"
   }
 }

@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef, lazy, Suspense } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useDragRegion } from "./hooks/useDragRegion";
 import { useTranslation } from "./hooks/useTranslation";
 import { formatShortDate } from "./lib/i18nFormat";
@@ -347,6 +348,20 @@ function AppShell() {
     setMainView(view);
   }, []);
   const closeSidebar = useCallback(() => setSidebarOpen(false), []);
+
+  // 托盘菜单「Remote Office…」→ 打开设置页（远程办公区块在里面）
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    void listen("remote-office-open", () => openMainView("settings")).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [openMainView]);
 
   // Per-conversation composer draft. Keyed by the active conversation id so each
   // session keeps its own input; a workspace-level scratch key covers the brief

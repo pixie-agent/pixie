@@ -1082,5 +1082,31 @@
       "nameRequired": "请先给它起个名字。",
       "workspaceRequired": "请选择一个工作目录。"
     }
+  },
+  "remoteOffice": {
+    "title": "远程办公",
+    "hostSection": "允许远程连接（本机被控）",
+    "hostIdle": "未开启。开启后，同一局域网内的手机或其他电脑可以扫码或粘贴链接连接到这台电脑。",
+    "hostConnecting": "正在连接局域网信令…",
+    "hostOnline": "已就绪。用手机扫描二维码，或把链接发给自己在另一台设备上打开。",
+    "start": "允许连接",
+    "stop": "停止",
+    "pairCode": "配对码",
+    "pairLink": "配对链接",
+    "copyLink": "复制链接",
+    "copied": "已复制",
+    "controlOn": "允许对方控制：开",
+    "controlOff": "允许对方控制：关",
+    "rotateCode": "更换配对码",
+    "controllerSection": "连接到电脑（本机控制）",
+    "joinPlaceholder": "粘贴另一台电脑的配对链接（http://…/pair?r=…）",
+    "connect": "连接",
+    "joinHint": "在对方电脑的 Pixie 设置里生成配对链接，粘贴到这里即可在独立窗口中看到并操作那台电脑。",
+    "hint": "与 P2P Screen 协议兼容：同一网络下直连，画面与输入不经过第三方服务器。配对链接含凭据，请勿公开分享。",
+    "peer_paired": "已连接",
+    "peer_pairing": "配对中…",
+    "peer_connecting": "连接中…",
+    "peer_unpaired": "未配对",
+    "peer_gone": "已断开"
   }
 }

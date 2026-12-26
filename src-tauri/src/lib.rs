@@ -10823,6 +10823,7 @@ pub fn run() {
                     remote::commands::remote_host_rotate_code,
                     remote::commands::remote_host_set_control,
                     remote::commands::remote_host_pair_info,
+                    remote::commands::remote_view_open,
                 ])
                 .build(),
         )
@@ -11012,8 +11013,16 @@ pub fn run() {
             companion::init(app.handle());
 
             let show_item = MenuItem::with_id(app, "show", "Show Pixie", true, None::<&str>)?;
+            // 远程办公：托盘入口（被控端开关 + 控制端连接都在设置页的区块里）
+            let remote_item = MenuItem::with_id(
+                app,
+                "remote-office",
+                "Remote Office…",
+                true,
+                None::<&str>,
+            )?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit Pixie", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&show_item, &remote_item, &quit_item])?;
 
             let icon = app
                 .default_window_icon()
@@ -11031,6 +11040,14 @@ pub fn run() {
                             let _ = win.show();
                             let _ = win.set_focus();
                         }
+                    }
+                    "remote-office" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                        // 前端收到后打开设置页的远程办公区块
+                        let _ = app.emit("remote-office-open", ());
                     }
                     "quit" => {
                         app.exit(0);

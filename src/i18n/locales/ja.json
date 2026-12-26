@@ -1082,5 +1082,31 @@
       "nameRequired": "先に名前を決めてください。",
       "workspaceRequired": "作業フォルダーを選んでください。"
     }
+  },
+  "remoteOffice": {
+    "title": "リモートオフィス",
+    "hostSection": "リモート接続を許可（この PC が操作される側）",
+    "hostIdle": "オフ。オンにすると、同じネットワーク上のスマホや別の PC から、QR コードまたはリンクでこの PC に接続できます。",
+    "hostConnecting": "LAN シグナリングサーバーに接続中…",
+    "hostOnline": "準備完了。スマホで QR コードをスキャンするか、リンクを別のデバイスで開いてください。",
+    "start": "接続を許可",
+    "stop": "停止",
+    "pairCode": "ペアリングコード",
+    "pairLink": "ペアリングリンク",
+    "copyLink": "リンクをコピー",
+    "copied": "コピーしました",
+    "controlOn": "相手による操作を許可：オン",
+    "controlOff": "相手による操作を許可：オフ",
+    "rotateCode": "ペアリングコードを再生成",
+    "controllerSection": "PC に接続（この PC が操作する側）",
+    "joinPlaceholder": "相手の PC のペアリングリンクを貼り付け（http://…/pair?r=…）",
+    "connect": "接続",
+    "joinHint": "相手の PC の Pixie 設定でペアリングリンクを生成し、ここに貼り付けると、別ウィンドウでその PC を操作できます。",
+    "hint": "P2P Screen プロトコルと互換：LAN 内で直接接続し、映像と入力が第三者サーバーを経由しません。ペアリングリンクには認証情報が含まれるため、公開しないでください。",
+    "peer_paired": "接続済み",
+    "peer_pairing": "ペアリング中…",
+    "peer_connecting": "接続中…",
+    "peer_unpaired": "未ペアリング",
+    "peer_gone": "切断"
   }
 }

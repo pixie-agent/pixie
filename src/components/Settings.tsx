@@ -28,6 +28,7 @@ import { useDragRegion } from "../hooks/useDragRegion";
 import { UI_SCALE_OPTIONS, type AppTheme, type UiScale } from "../lib/storage";
 import LanguageSelector from "./LanguageSelector";
 import { CompanionSettings } from "./CompanionSettings";
+import RemoteOffice from "./RemoteOffice";
 
 // Brand mark — same art as the app/README icon.
 const iconUrl = new URL("../assets/icon.svg", import.meta.url).href;
@@ -385,6 +386,9 @@ export default function Settings({
 
           {/* Companion pet (小精灵) */}
           <CompanionSettings />
+
+          {/* 远程办公（被控端 + 控制端入口） */}
+          <RemoteOffice />
 
           {/* Knowledge Base */}
           <section>

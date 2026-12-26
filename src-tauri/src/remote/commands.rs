@@ -477,6 +477,23 @@ pub async fn remote_host_pair_info() -> Result<serde_json::Value, String> {
     }))
 }
 
+/// 控制端入口「连接到电脑」：粘贴 p2p-screen 的配对地址（/pair?r=… 或 /view?…）
+/// 开独立的查看窗口。地址解析/重定向由查看页自己完成（pair-link.js 同规则）。
+#[tauri::command]
+pub async fn remote_view_open(app: AppHandle, url: String) -> Result<(), String> {
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return Err("empty pair url".into());
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(format!(
+            "unsupported url scheme: {}",
+            &url[..url.len().min(12)]
+        ));
+    }
+    super::viewer::open_remote_view(&app, &url)
+}
+
 fn urlencode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
