@@ -103,7 +103,10 @@ async fn signal_loop(
             Err(closed_code) => {
                 // 服务端主动关闭：上报，然后重连（宿主位置被占时也重试）
                 let _ = events
-                    .send(SignalEvent::Closed { src, code: closed_code })
+                    .send(SignalEvent::Closed {
+                        src,
+                        code: closed_code,
+                    })
                     .await;
             }
         }
@@ -246,7 +249,11 @@ fn sanitize_url(url: &str) -> String {
                     q.split('&')
                         .filter_map(|kv| {
                             let (k, v) = kv.split_once('=')?;
-                            let v = if k == "h" || k == "g" || k == "k" { "<redacted>" } else { v };
+                            let v = if k == "h" || k == "g" || k == "k" {
+                                "<redacted>"
+                            } else {
+                                v
+                            };
                             Some(format!("{k}={v}"))
                         })
                         .collect::<Vec<_>>()

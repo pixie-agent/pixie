@@ -20,4 +20,10 @@ fn main() {
         ),
     )
     .expect("failed to run tauri-build");
+
+    // ScreenCaptureKit 需要 macOS 14+。ObjC 类引用在 dyld 是启动期急绑定，
+    // 弱化整个 framework 后老系统上引用为 NULL、不会启动即崩；capture.rs 里
+    // 再用 Darwin 版本守卫保证永不解引用 NULL（无权限/老系统 → 测试图案）。
+    #[cfg(target_os = "macos")]
+    println!("cargo:rustc-link-arg-bins=-Wl,-weak_framework,ScreenCaptureKit");
 }

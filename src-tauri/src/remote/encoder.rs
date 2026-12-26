@@ -1,12 +1,11 @@
 //! H.264 编码与视频泵。
 //!
-//! v1 的画面源是**测试图案**：直接在 YUV 里画渐变 + 移动的方块（不需要屏幕录制权限），
-//! 让「宿主 → 查看端」的视频路径可以端到端验证——方块每秒移动一格并带秒数条纹，
-//! 查看端能看到方块在动就说明编码、RTP 打包和解码都通了。
-//!
-//! macOS 真实采集（ScreenCaptureKit）在 [`super::capture`]：需要系统弹窗授权，
-//! 验收期间不点系统弹窗（红线），所以默认用图案；`use_screen = true` 时才走采集
-//! （见 capture.rs 的可用性说明）。
+//! 画面源二选一（`use_screen`）：
+//! - **真实采集**（macOS）：[`super::capture`] 的 ScreenCaptureKit 截图轮询，
+//!   生产默认走这条；无权限/老系统/超时自动退回图案。
+//! - **测试图案**：直接在 YUV 里画渐变 + 移动的方块（不需要屏幕录制权限），
+//!   DEV_SAFE=1 或采集不可用时用——方块每秒移动一格并带秒数条纹，
+//!   查看端能看到方块在动就说明编码、RTP 打包和解码都通了。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -17,13 +16,32 @@ use openh264::formats::YUVSource;
 use tokio::sync::mpsc;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
-/// 一帧 YUV420 图案（实现 openh264 的 YUVSource）。
+/// 一帧 YUV420（实现 openh264 的 YUVSource）。图案源与真实采集共用这个载体。
 pub struct PatternFrame {
     width: usize,
     height: usize,
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
+}
+
+impl PatternFrame {
+    /// 真实采集（capture.rs）用：装进一份已经转换好的 I420 平面。
+    pub(crate) fn from_yuv_planes(
+        width: usize,
+        height: usize,
+        y: Vec<u8>,
+        u: Vec<u8>,
+        v: Vec<u8>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            y,
+            u,
+            v,
+        }
+    }
 }
 
 impl YUVSource for PatternFrame {
@@ -139,11 +157,20 @@ pub fn spawn_video_pump(
                 None
             }
         };
-        // 真实采集只在 macOS 且显式要求时尝试；失败退回图案（见 capture.rs）。
+        // 真实采集只在 macOS 且 use_screen 时尝试；失败逐帧退回图案（见 capture.rs）。
         let screen = if use_screen {
             #[cfg(target_os = "macos")]
             {
-                crate::remote::capture::ScreenCapture::new(width, height).ok()
+                match crate::remote::capture::ScreenCapture::new(width, height) {
+                    Ok(sc) => {
+                        log::info!("[remote] ScreenCaptureKit 真采屏就绪（{width}x{height}）");
+                        Some(sc)
+                    }
+                    Err(e) => {
+                        log::warn!("[remote] 真采屏不可用，退回测试图案：{e}");
+                        None
+                    }
+                }
             }
             #[cfg(not(target_os = "macos"))]
             {

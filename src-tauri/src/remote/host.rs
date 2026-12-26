@@ -448,7 +448,8 @@ pub fn spawn_host(cfg: HostConfig) -> Result<HostHandle, String> {
 
     let pairing = cfg.pairing.clone();
     let (sig_ev_tx, sig_ev_rx) = mpsc::channel(256);
-    let signal = super::signal::spawn_signal_client(cfg.signal_url.clone(), SRC_LAN, sig_ev_tx.clone());
+    let signal =
+        super::signal::spawn_signal_client(cfg.signal_url.clone(), SRC_LAN, sig_ev_tx.clone());
     let cloud = cfg.cloud_signal.as_ref().map(|c| {
         let c = c.clone();
         super::signal::spawn_signal_client_with(
@@ -812,7 +813,11 @@ impl HostSession {
                 self.on_signal_message(&from, msg).await;
             }
             SignalEvent::ServerError { src, code, message } => {
-                let where_ = if src == SRC_CLOUD { "云端信令" } else { "信令" };
+                let where_ = if src == SRC_CLOUD {
+                    "云端信令"
+                } else {
+                    "信令"
+                };
                 self.note("signal", &format!("{where_}错误：{code} {message}"));
             }
             SignalEvent::Closed { src, code } => {
@@ -833,9 +838,15 @@ impl HostSession {
                     self.signal_state = state;
                 }
                 if code == 4001 {
-                    self.note("signal", &format!("{where_}：宿主位置被占用（另一个宿主在同一个房间）"));
+                    self.note(
+                        "signal",
+                        &format!("{where_}：宿主位置被占用（另一个宿主在同一个房间）"),
+                    );
                 } else if code != 0 {
-                    self.note("signal", &format!("{where_}断开（code {code}），两秒后重连"));
+                    self.note(
+                        "signal",
+                        &format!("{where_}断开（code {code}），两秒后重连"),
+                    );
                 }
                 let prefix = format!("{src}:");
                 let ids: Vec<String> = self
@@ -984,7 +995,10 @@ impl HostSession {
                 // offer 还没发出去，重建一次 PeerConnection（= 重开一次分配）
                 // 不违反协议 v2 的一次 offer 约束。只重试一次；仍失败就继续
                 //（srflx/host 直连路径仍在，有票连接只是少了 relay 兜底）。
-                if offer_result.is_ok() && ice.iter().any(|s| s.urls.iter().any(|u| u.starts_with("turn")))
+                if offer_result.is_ok()
+                    && ice
+                        .iter()
+                        .any(|s| s.urls.iter().any(|u| u.starts_with("turn")))
                     && !worker.has_relay_after_gather(3000).await
                 {
                     self.note(
@@ -1888,8 +1902,14 @@ mod tests {
             ws_base("https://p2ps.1forgen.site"),
             "wss://p2ps.1forgen.site"
         );
-        assert_eq!(ws_base("http://192.168.1.3:18990"), "ws://192.168.1.3:18990");
-        assert_eq!(ws_base("https://p2ps.1forgen.site/"), "wss://p2ps.1forgen.site");
+        assert_eq!(
+            ws_base("http://192.168.1.3:18990"),
+            "ws://192.168.1.3:18990"
+        );
+        assert_eq!(
+            ws_base("https://p2ps.1forgen.site/"),
+            "wss://p2ps.1forgen.site"
+        );
     }
 
     #[test]
@@ -1913,7 +1933,7 @@ mod tests {
         assert_eq!(q.get("role").map(String::as_str), Some("host"));
         assert_eq!(q.get("v").map(String::as_str), Some("2"));
         assert_eq!(q.get("name").map(String::as_str), Some("MacBook Pro")); // query_pairs 已解码
-        // h 与「当前时间窗 + 同一密钥」独立派生的值一致
+                                                                            // h 与「当前时间窗 + 同一密钥」独立派生的值一致
         let window = signal_core::time_window(unix_ms());
         let expected_h = signal_core::derive_host_credential(
             "test-service-key-0123456789",
@@ -1922,7 +1942,10 @@ mod tests {
         );
         assert_eq!(q.get("h").map(String::as_str), Some(expected_h.as_str()));
         assert_eq!(q.get("h").map(|s| s.len()), Some(43));
-        assert!(!url.contains("test-service-key"), "service key 决不能出现在 URL 里");
+        assert!(
+            !url.contains("test-service-key"),
+            "service key 决不能出现在 URL 里"
+        );
     }
 
     #[test]
@@ -1942,7 +1965,10 @@ mod tests {
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
         assert_eq!(q.get("r").map(String::as_str), Some("apsyusct5qfaxmnd"));
-        assert_eq!(q.get("k").map(String::as_str), Some("AbCdEfGhIjKlMnOpQrStUv"));
+        assert_eq!(
+            q.get("k").map(String::as_str),
+            Some("AbCdEfGhIjKlMnOpQrStUv")
+        );
         let window = signal_core::time_window(unix_ms());
         let expected_g = signal_core::derive_guest_credential(
             "test-service-key-0123456789",
@@ -1951,7 +1977,10 @@ mod tests {
         );
         assert_eq!(q.get("g").map(String::as_str), Some(expected_g.as_str()));
         assert_eq!(q.get("g").map(|s| s.len()), Some(16));
-        assert!(!url.contains("test-service-key"), "service key 决不能出现在配对链接里");
+        assert!(
+            !url.contains("test-service-key"),
+            "service key 决不能出现在配对链接里"
+        );
     }
 
     #[test]

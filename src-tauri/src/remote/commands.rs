@@ -255,9 +255,7 @@ mod tests {
 // 码 / 令牌每次启动重新生成（重启即失效）。云端形态（试用站点）的 service key
 // 存在设置里，不进 git / 日志；这里给配置入口。
 
-use super::host::{
-    spawn_host, CloudSignalConfig, HostConfig, HostHandle, HostStatus, TurnConfig,
-};
+use super::host::{spawn_host, CloudSignalConfig, HostConfig, HostHandle, HostStatus, TurnConfig};
 use super::signal_core::{constant_time_equal, new_host_credential, new_room_id, ticket_for};
 use std::sync::atomic::{AtomicU16, Ordering as AtomicOrdering};
 use tokio::sync::Mutex as AsyncMutex;
@@ -403,7 +401,13 @@ pub async fn remote_host_start(app: AppHandle) -> Result<HostStatus, String> {
         clipboard: !safe,
         clipboard_push: !safe,
         files: true,
-        use_screen: false, // SCK 需要屏幕录制授权弹窗：本验收不点弹窗，用测试图案
+        // 真采屏：生产默认开；DEV_SAFE=1 默认关（图案可预期，验收不碰权限弹窗）。
+        // PIXIE_REMOTE_USE_SCREEN=1/0 可强制覆盖，便于在 DEV_SAFE 下验证真采屏。
+        use_screen: match std::env::var("PIXIE_REMOTE_USE_SCREEN").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => !safe,
+        },
         injector_path,
         injector_dry_run: safe,
     };

@@ -106,6 +106,13 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 objc2 = "0.6"
 block2 = "0.6"
 dispatch2 = "0.3"
+# capture.rs 真采屏：SCScreenshotManager 轮询截图 → BGRA → I420。
+# ScreenCaptureKit 需要 macOS 14+；build.rs 里 -weak_framework 让老系统照常启动
+# （运行时 Darwin 版本守卫退回测试图案，见 capture.rs）。
+objc2-screen-capture-kit = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-foundation = { version = "0.3", features = ["CFRunLoop", "CFDate"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSError"] }
 
 # Canonical paths without the `\\?\` verbatim prefix. A task's workspace is
 # stored canonically when the task is created, and the frontend compares it as
