@@ -56,6 +56,27 @@ tokio-util = "0.7"
 # Builtin engine: in-process agent loop via the pixie-pi library crate.
 pixie-pi = { git = "https://github.com/white1or1black/pixie-pi", tag = "v0.1.2" }
 
+# 远程办公 (remote office): screen sharing + remote control, protocol-compatible
+# with p2p-screen v2 (PROTOCOL.md is the contract).
+# Signaling client (wss to the shared worker / ws to the LAN signaling server).
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+# WebRTC stack: data channel + H.264 media track + ICE/STUN/TURN, pure Rust.
+webrtc = "0.21"
+# SRP-6a pairing arithmetic (RFC 5054 2048-bit group, SHA-256), ported from srp.js.
+num-bigint = "0.5"
+num-traits = "0.2"
+rand = "0.9"
+sha2 = "0.11"
+hex = "0.4"
+# Pairing QR code (rendered as SVG for the settings panel).
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+# LAN signaling server + pairing page (localhost static server for the embedded viewer too).
+axum = { version = "0.8", features = ["ws"] }
+# Host-side clipboard sharing (protocol 9.1/9.5).
+arboard = "3"
+# H.264 software encoder fallback (VideoToolbox is primary on macOS).
+openh264 = { version = "0.9", features = ["source"] }
+
 # Companion pet window: sets NSWindowCollectionBehavior::FullScreenAuxiliary so
 # the pet stays visible over macOS fullscreen apps. Feature set mirrors tao's
 # (NSWindow only would do, but sharing tao's features keeps ONE build of the
@@ -81,6 +102,14 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSWorkspace",
     "NSUserActivity",
 ] }
+# 远程办公被控端：ScreenCaptureKit 采集 + VideoToolbox H.264 硬编。
+objc2 = "0.6"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "alloc", "objc2", "CMSampleBuffer", "CMBlockBuffer", "CMFormatDescription", "CMTime"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std", "objc2", "CVPixelBuffer", "CVImageBuffer", "CVPixelBufferPool", "CVReturn"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "alloc", "block2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "SCShareableContent", "SCStream", "SCScreenshotManager"] }
+objc2-video-toolbox = { version = "0.3", default-features = false, features = ["std", "alloc", "objc2", "objc2-core-graphics", "objc2-core-media", "objc2-core-video", "VTBase", "VTCompressionSession", "VTCompressionProperties", "VTSession", "VTUtilities", "VTErrors"] }
 
 # Canonical paths without the `\\?\` verbatim prefix. A task's workspace is
 # stored canonically when the task is created, and the frontend compares it as

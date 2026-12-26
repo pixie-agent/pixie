@@ -1,6 +1,7 @@
 pub mod cli;
 mod companion;
 mod engine;
+pub mod remote;
 mod pty;
 mod search;
 mod summarizer;
