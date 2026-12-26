@@ -100,13 +100,45 @@ fn init_script(m0: bool) -> String {
   let ipcDead = false;
   const report = (o) => {
     try {
-      invoke('plugin:remote-bridge|remote_m0_report', { line: JSON.stringify(Object.assign({ t: Date.now(), url: location.href }, o)) });
+      const line = Object.assign({ t: Date.now(), url: location.href }, o);
+      if (['ice', 'local-cands', 'video', 'page-status', 'vstat', 'input'].includes(o.kind)) delete line.url; // 日志插件截断：短报告不带 url
+      invoke('plugin:remote-bridge|remote_m0_report', { line: JSON.stringify(line) });
     } catch (e) { ipcDead = true; document.title = 'M0-IPC-ERR ' + String(e && e.message || e).slice(0, 160); }
   };
   invoke('plugin:remote-bridge|remote_m0_report', { line: JSON.stringify({ t: Date.now(), kind: 'ipc-probe', hasInternals: typeof window.__TAURI_INTERNALS__, hasTauriGlobal: typeof window.__TAURI__ }) })
     .catch((e) => { ipcDead = true; document.title = 'M0-IPC-REJ ' + String(e && e.message || e).slice(0, 160); });
   if (ipcDead) return;
   report({ kind: 'page-load' });
+  // ICE 诊断（排障用）：包一层 RTCPeerConnection，setLocalDescription 后统计本地 SDP 里的候选类型，
+  // 周期上报里带 iceConnectionState / connectionState / 候选计数。
+  try {
+    const NativePC = window.RTCPeerConnection;
+    window.__pcs = [];
+    if (NativePC) {
+      const Wrapped = function(...args) {
+        const pc = new NativePC(...args);
+        window.__pcs.push(pc);
+        const c = { host: 0, srflx: 0, relay: 0, prflx: 0, tcp: 0 };
+        pc.__cand = c;
+        pc.__lastIce = 'new';
+        pc.addEventListener('icecandidate', (e) => {
+          try {
+            const s = (e.candidate && e.candidate.candidate) || '';
+            const typ = (s.match(/typ (host|srflx|relay|prflx)/) || [])[1];
+            if (typ && c[typ] != null) c[typ]++;
+            if (/ tcp /.test(s)) c.tcp++;
+            if (!e.candidate) report({ kind: 'gather-done', a: [c.host, c.srflx, c.relay, c.prflx, c.tcp] });
+          } catch (err) {}
+        });
+        pc.addEventListener('iceconnectionstatechange', () => {
+          try { pc.__lastIce = pc.iceConnectionState; report({ kind: 'ice-state', s: pc.__lastIce }); } catch (err) {}
+        });
+        return pc;
+      };
+      Wrapped.prototype = NativePC.prototype;
+      window.RTCPeerConnection = Wrapped;
+    }
+  } catch (e) { report({ kind: 'pc-wrap-error', message: String(e) }); }
   window.addEventListener('error', (e) => report({ kind: 'page-error', message: String(e.message || '').slice(0, 200) }));
   let moves = 0;
   const timer = setInterval(() => {
@@ -116,6 +148,26 @@ fn init_script(m0: bool) -> String {
     const statusEl = document.querySelector('.status, [class*="status"], #status');
     const txt = (statusEl ? statusEl.textContent : document.body.innerText).replace(/\s+/g, ' ').trim().slice(0, 160);
     report({ kind: 'page-status', status: txt });
+    const pcs = window.__pcs || [];
+    const pc = pcs[pcs.length - 1];
+    const c = pc && pc.__cand ? pc.__cand : { host: 0, srflx: 0, relay: 0, prflx: 0, tcp: 0 };
+    report({ kind: 'ice', s: pc ? pc.__lastIce : null, a: [c.host, c.srflx, c.relay, c.prflx, c.tcp] });
+    if (pc && pc.getStats) {
+      pc.getStats().then((rs) => {
+        const o = {};
+        rs.forEach((r) => {
+          if (r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) {
+            o.in = r.bytesReceived; o.pk = r.packetsReceived; o.fr = r.framesDecoded; o.lost = r.packetsLost;
+          }
+          if (r.type === 'outbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) o.out = r.bytesSent;
+        });
+        if (o.in !== undefined) report({ kind: 'vstat', in: o.in, pk: o.pk, fr: o.fr, lost: o.lost, out: o.out });
+      }).catch(() => {});
+    }
+    try {
+      const st = window.__view && window.__view.state();
+      if (st && st.counters) report({ kind: 'input', c: JSON.stringify(st.counters) });
+    } catch (e) {}
     if (v && v.videoWidth > 0 && moves < 3) {
       moves += 1;
       const r = v.getBoundingClientRect();

@@ -37,7 +37,10 @@
   // 各个等待的时间（毫秒），和手机端取相同的值；测试可以用 options.timeouts 改短。
   const DEFAULT_TIMEOUTS = Object.freeze({
     offer: 15000, // 进了房间之后多久没收到 offer 就放弃
-    channel: 20000, // 发出 answer 之后多久数据通道没打开就放弃
+    // 发出 answer 之后多久数据通道没打开就放弃。LAN 直连 20s 足够；走 TURN 中继（免费公共 TURN、跨境路径）
+    // ICE 校验就要 12~25s，再加 DTLS/SCTP，20s 会把恰好差一点的连接掐死（2026-12-27 同机冒烟：20.0s 整秒输给
+    // 定时器、页面 teardown 顺手把信令也关了，宿主按协议把会话结束掉）。放宽到 45s，和宿主侧 60s 建连上限一致。
+    channel: 45000,
     pair: 10000, // pair-start / pair-confirm 之后多久没有下文就放弃
     disconnected: 5000, // 点对点连接断开之后给多久恢复
     keepaliveIdle: 3000, // 第 13 节：已配对的设备每 2–5 秒发一次 ping

@@ -336,3 +336,52 @@ p2p-screen v2 经独立安全审查后的设计（宿主凭据、SRP 配对、DT
 - WebView 定制点：`src-tauri/gen/android/app/src/main/java/com/pixie/app/MainActivity.kt`
 - Android 配置：`src-tauri/gen/android/app/build.gradle.kts`（minSdk 24）、`AndroidManifest.xml`（仅 INTERNET）
 - 后端：`src-tauri/src/lib.rs`（34 命令；Android 用 rustls 依赖先例在 reqwest 配置里）
+
+---
+
+## 11. 实现状态与验证记录（2026-12-27，M2 第一轮交付）
+
+### 11.1 已落地（ Pixie 桌面，分支 `white1or1black/pixie-remote`）
+
+- **宿主栈（Rust 原生，`src-tauri/src/remote/`）**：LAN 信令服务器（axum，`/signal` 房间 + `/pair` 说明页 + 内嵌 `/view` 资产服务）、信令客户端、宿主会话状态机（设备接纳/顶替/保护期、配对、设备表）、SRP-6a（与 p2p-screen JS 实现逐字节互通向量）、协议校验（DcMessage/HostMessage 全集）、输入路由（顺序/合并/限流/安全释放/重试）、Swift 注入器 sidecar 桥（`--dry-run` 可测）、H.264 编码泵（openh264 软编图案 + SCK 采集位，编码放专用阻塞线程）、文件网关、剪贴板（DEV_SAFE 下禁用）、Webrtc：每设备一条 PeerConnection（H264 轨 + "input" DataChannel，QueryOnly mDNS、仅 IPv4、含 127.0.0.1 候选）。
+- **控制端**：设置页「远程办公」区块（zh/en/ja）+ 托盘入口；被控端开关/配对码/二维码/设备列表/换码/暂停控制；控制端输入框粘贴 `/pair` 链接一键打开内嵌 `/view` 窗口（`remote-view` capability 白名单只给桥命令）。
+- **Tauri 命令**：remote_host_start/stop/status/rotate_code/set_control/pair_info + remote_view_open。
+- **e2e（Rust↔Rust，`remote/e2e.rs`）**：LAN 房间 + 宿主栈 对 自家 answerer + 手机侧 SRP，走完整协议 2 —— 票据接入 → config/offer → 真实 DTLS answer（指纹进通道绑定）→ ICE 连通 → DataChannel → hello → SRP token 配对（m2 校验）→ ping/pong → 输入路由（速率桶打爆收 rate-limited 回执）→ bye 清理。约 2.6s，280 条 lib 测试全绿，`clippy --all-targets -D warnings` 干净。
+
+### 11.2 e2e 抓出来修掉的真 bug（协议栈，真机同样会踩）
+
+1. `validate()` 没有 `"bye"` 分支：客户端 bye 一律被当 unknown 丢弃，宿主侧 bye 处理是死代码 → 干净断开永远不生效。
+2. `srp_proof_valid` 复用写死 342 长度的 `srp_public_valid`：43 字符 m1 永远过不了 → token/code 配对必败。
+3. `remote_host_start` 与 `spawn_host` 各自生成 Pairing：QR 里的令牌过得了信令票据层，但对不上 DC 层 SRP 密码。现在一份 Pairing 三处共用（`HostConfig.pairing` + `ticket_slot` 共享槽，换码后 LAN 票据同步失效）。
+
+### 11.3 WKWebView↔webrtc-rs 同机互通：已打通（TURN 中继 + 5 个真修复）
+
+**结论：控制端（WKWebView）↔ 宿主（webrtc-rs）全链路已验证**——票据入房 → config/offer → ICE 经免费 Jami TURN 中继连通 → DTLS → DataChannel → SRP 令牌配对 → **1920×1080 实时视频解码播放** → 合成鼠标输入走出 DataChannel（`moves:2, blocked:0`）。证据：2026-12-27 04:41 冒烟（`已配对` + video `w:1920 h:1080 ready:4, time +3.0s/3s, paused:false`，M0 上报文件逐条可查），280 条测试 + e2e 全绿，clippy `-D warnings` 干净。
+
+排障历程（保留证据链，供后人）：
+- 前期绑定包不到达是 WARP 环境所致：`.local`（WKWebView 强制 mDNS）经系统解析得 172.16.0.2（WARP 隧道口，错）；WKWebView 的 UDP 对本机 socket 单向不通，但其对公网 UDP 正常（srflx 104.28… 可得）。
+- **破局：TURN 中继**（owner 已批的免费 `turn:turn.jami.net:3478`）。中继候选是公网地址，两侧到 Jami 服务器的路径都通，ICE 在 relay↔relay 上校验成功，完全绕开 WARP 的本地拦截。LAN 直连路径在关 WARP 后应同样可用（未验，见 11.4）。
+- 注意：免费公共 TURN 的单次分配不保证成功（一次冒烟 webview 未产出 relay 候选、重开即好）。LAN 直连可用后此问题自然消失。
+- ICE-TCP 兜底不可用是库限制：webrtc-ice 0.13 的 gatherer 里 TCP 收集是 TODO 桩（`ice_gatherer.rs:135`），`NetworkType::Tcp4` 只影响接受、不产出候选。
+
+ICE 能连之后，同机冒烟连环抓出 **5 个真问题**（每一个都会在真实跨机场景踩到）：
+1. **宿主建连超时 15s 太短**（`CONNECT_TIMEOUT_MS`）：走中继时 ICE 校验就要 12~25s，实测宿主 ICE 在 20:11:07 连上、超时在 20:11:08 触发——差 1 秒把快成功的会话掐死。放宽到 60s。
+2. **页面「20 秒 DC 没开就放弃」太短**（`view_assets/view-session.js` DEFAULT_TIMEOUTS.channel）：DC 恰好在 answer 后 20.0s 打开，定时器先赢，`fail()` 会连信令一起关；宿主按协议（信令断开=会话结束）跟着收尾。放宽到 45s。
+3. **payload type 绑错（最隐蔽）**：`register_default_codecs()` 在 offer 里放 4 种 H264 组合；轨道 capability 不带 fmtp，webrtc-rs 的 `codec_parameters_fuzzy_search` 按 offer 清单顺序绑到第一个（102 = 42001f）；Safari 的 answer 把 42001f 全裁掉只留 42e01f——宿主从此一直用浏览器没有解码器的 PT 发包：字节涨、帧为 0。修复：只注册一种 H264（`42e01f, packetization-mode=1`），offer/answer 两边都只剩 PT 102。SDP 对照见 `PIXIE_REMOTE_SDP_DUMP=1` 钩子落盘的双向 SDP。
+4. **openh264 默认无周期 IDR**：`intra_frame_period` 默认 0 = 只有第一帧是关键帧，观看端中途加入永远等不到可解码帧（浏览器发 PLI 也没人应答）。修复：2 秒一个 IDR（`from_num_frames(30)` @15fps）。
+5. （此前已记）ICE-TCP 在 webrtc-ice 0.13 未实现，见上。
+
+配套排障工具（保留，全部 dev-only）：M0 注入脚本里加了 `local-cands`/`ice-state`/`gather-done`/`vstat`(getStats bytesReceived/framesDecoded)/`input`(页面发送计数) 上报与 RTCPeerConnection 包装；宿主侧 `PIXIE_REMOTE_SDP_DUMP=1` 把双向 SDP 落盘。区分「包没到」与「包不可解码」靠的就是 vstat 的 bytes 与 frames 两个数。
+
+### 11.4 诚实清单：已验 / 未验
+
+已验证：协议与配对全链路（Rust↔Rust e2e，含通道绑定 m2 校验）；输入路由与限流回执；LAN 信令房间/票据/候选转发；内嵌 /view 资产与 CSP 与 p2p-screen 逐字节一致；pair→view 链接转换；**WKWebView 控制端 ↔ 本机 Rust 宿主全链路（经 Jami TURN 中继）：配对、实时 1080p 视频解码、输入出站（见 11.3）**；视频轨占位画面路径（e2e 里轨道建立）。
+
+未验证（环境或红线限制，逐条如实）：
+- WKWebView 与宿主的**直连**（不经 TURN）路径：WARP 在跑，对 webview 的本地 UDP 是单向的（11.3 证据链）。关 WARP/加白名单后 LAN 直连应当可用——环境属共享机器，本次不动 WARP；
+- SCK 真实屏幕采集与真实屏幕 H.264 路径（屏幕录制授权弹窗红线，现用测试图案；真实采集代码在 `capture.rs`，未跑过）；
+- 注入器对真实系统事件的投递（不点辅助功能弹窗；`--dry-run` 模式已验协议与进程桥，页面出站输入已验到 DC 层）；
+- 剪贴板 9.1/9.5 真实读写（系统剪贴板红线，DEV_SAFE 禁用）；
+- 文件 9.4 发送方向的选择文件对话框路径（落盘/拉取的协议层已验）；
+- 云端信令（`p2ps.1forgen.site`）模式、Windows 宿主、Pixie APP（Android）端；
+- 画质自动阶梯（quality 扩展只验了协议往返）；PLI/FIR 应答（现靠周期 IDR 兜底，没做按需关键帧）。

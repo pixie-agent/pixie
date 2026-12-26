@@ -712,6 +712,11 @@ impl HostSession {
                 let sdp = sdp.unwrap_or_default();
                 dev.remote_set = true;
                 dev.fp_phone = protocol::dtls_fingerprint(&sdp);
+                if std::env::var("PIXIE_REMOTE_SDP_DUMP").is_ok() {
+                    // 排障钩子：把双方 SDP 落盘，便于对照协商参数（不进日志，避免超长）。
+                    let _ =
+                        std::fs::write(std::env::temp_dir().join("pixie-remote-answer.sdp"), &sdp);
+                }
                 let peer = dev.peer.clone();
                 if let Some(mut peer) = peer {
                     if let Err(e) = peer.set_answer(sdp).await {
@@ -822,6 +827,13 @@ impl HostSession {
                 // 先建 offer（拿到指纹后再登记连接超时）
                 match worker.make_offer().await {
                     Ok(sdp) => {
+                        if std::env::var("PIXIE_REMOTE_SDP_DUMP").is_ok() {
+                            // 排障钩子：宿主 offer 落盘，便于对照协商参数。
+                            let _ = std::fs::write(
+                                std::env::temp_dir().join("pixie-remote-offer.sdp"),
+                                &sdp,
+                            );
+                        }
                         dev.offered = true;
                         dev.state = DeviceState::Signaling;
                         dev.fp_host = protocol::dtls_fingerprint(&sdp);

@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate};
+use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod};
 use openh264::formats::YUVSource;
 use tokio::sync::mpsc;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
@@ -211,7 +211,10 @@ pub fn spawn_video_pump(
 fn new_encoder() -> Result<Encoder, String> {
     let config = EncoderConfig::new()
         .bitrate(BitRate::from_bps(1_500_000))
-        .max_frame_rate(FrameRate::from_hz(15.0));
+        .max_frame_rate(FrameRate::from_hz(15.0))
+        // 默认 0 = 只有第一帧是 IDR、之后全是 P 帧；观看端中途加入就永远解不出第一帧
+        // （浏览器会发 PLI，但本宿主不响应）。2 秒一个 IDR，观看端最多 2 秒同步上画面。
+        .intra_frame_period(IntraFramePeriod::from_num_frames(30));
     Encoder::with_api_config(openh264::OpenH264API::from_source(), config)
         .map_err(|e| e.to_string())
 }

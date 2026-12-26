@@ -19,7 +19,10 @@ use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::sdp_type::RTCSdpType;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
+use webrtc::rtp_transceiver::rtp_codec::{
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+};
+use webrtc::rtp_transceiver::RTCPFeedback;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
 
@@ -109,7 +112,47 @@ async fn resolve_mdns_candidate(candidate: &str) -> String {
 /// 全局 API（共享 MediaEngine + 默认拦截器）。
 pub fn global_api() -> Result<API, String> {
     let mut m = MediaEngine::default();
-    m.register_default_codecs().map_err(|e| e.to_string())?;
+    // 只注册一种视频编码：H264 constrained-baseline、packetization-mode=1。
+    // 不要 register_default_codecs()：它把 4 种 H264 参数组合都放进 offer，
+    // 而轨道的 capability 不带 fmtp，codec_parameters_fuzzy_search 会按 offer
+    // 清单顺序绑到第一个 H264（42001f）上；Safari/WKWebView 的 answer 会把
+    // 42001f 全部裁掉（只留 42e01f），宿主就一直在用一个浏览器没有解码器的
+    // payload type 发包——字节在涨、帧永远是 0（2026-12-27 同机冒烟实测）。
+    // openh264 输出就是 constrained baseline，42e01f 是双方都能接受的最大交集。
+    m.register_codec(
+        RTCRtpCodecParameters {
+            capability: RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_H264.to_owned(),
+                clock_rate: 90000,
+                channels: 0,
+                sdp_fmtp_line:
+                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                        .to_owned(),
+                rtcp_feedback: vec![
+                    RTCPFeedback {
+                        typ: "goog-remb".to_owned(),
+                        parameter: "".to_owned(),
+                    },
+                    RTCPFeedback {
+                        typ: "ccm".to_owned(),
+                        parameter: "fir".to_owned(),
+                    },
+                    RTCPFeedback {
+                        typ: "nack".to_owned(),
+                        parameter: "".to_owned(),
+                    },
+                    RTCPFeedback {
+                        typ: "nack".to_owned(),
+                        parameter: "pli".to_owned(),
+                    },
+                ],
+            },
+            payload_type: 102,
+            ..Default::default()
+        },
+        RTPCodecType::Video,
+    )
+    .map_err(|e| e.to_string())?;
     let registry = Registry::new();
     // 宿主候选一律真实 IP（QueryOnly：本地候选用 IP、接受对端 mDNS 名）。
     // WKWebView 的 mDNS 解析路径在本机不可靠，mDNS 候选会让对端连不上。
@@ -117,8 +160,19 @@ pub fn global_api() -> Result<API, String> {
     se.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::QueryOnly);
     // 只收 IPv4：本机有 Cloudflare WARP 隧道，IPv6 路径会经隧道 NAT，
     // ICE 校验的源地址对不上；局域网/同机直连都走 IPv4（libdatachannel
-    // 宿主与 WKWebView 互通已验证的路径）。
-    se.set_network_types(vec![webrtc::ice::network_type::NetworkType::Udp4]);
+    // 宿主与 WKWebView 互通已验证的路径）。Tcp4 只是「接受对端 TCP 候选」
+    // （WKWebView 会发）；本 crate 的 TCP 候选收集没实现（webrtc-ice 0.13
+    // ice_gatherer.rs 里是 TODO 桩），宿主不会产出 TCP 候选。
+    se.set_network_types(vec![
+        webrtc::ice::network_type::NetworkType::Udp4,
+        webrtc::ice::network_type::NetworkType::Tcp4,
+    ]);
+    // 带上 127.0.0.1 候选：同机查看（控制端与宿主在同一台机器）时，它是
+    // 对端唯一能稳定发到我们 socket 的地址——WARP+mDNS 环境下 LAN/WARP
+    // 候选的绑定包到不了（排障记录见 docs/remote-desktop.md）。注意 Safari
+    // 按 WebRTC 规范忽略 loopback 对，这条候选实际由 TURN 中继兜底；
+    // 远端设备会自然忽略这条不可达候选。
+    se.set_include_loopback_candidate(true);
     Ok(APIBuilder::new()
         .with_setting_engine(se)
         .with_media_engine(m)

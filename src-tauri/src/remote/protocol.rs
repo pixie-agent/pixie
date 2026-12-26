@@ -19,8 +19,9 @@ pub const MAX_UNPAIRED: usize = 4;
 pub const MAX_UNPAIRED_UNTICKETED: usize = 2;
 pub const REPLACE_PROTECT_MS: i64 = 30_000;
 pub const UNPAIRED_TIMEOUT_MS: u64 = 60_000;
-// 第 3、4 节：建连
-pub const CONNECT_TIMEOUT_MS: u64 = 15_000;
+// 第 3、4 节：建连。LAN 直连几秒内就能开 DC；走 TURN 中继时（免费公共 TURN、跨境路径），
+// 分配 + 校验对可能要 25~40s，15s 会把还差 1s 就成功的连接掐死（2026-12-27 同机冒烟实测）。
+pub const CONNECT_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_CANDIDATES: usize = 64;
 pub const MAX_CANDIDATE_BYTES: usize = 1024;
 // 第 13 节：输入
