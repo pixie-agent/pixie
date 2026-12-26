@@ -10858,7 +10858,8 @@ pub fn run() {
                 if !targets.is_empty() {
                     let _ = app.handle().plugin(
                         tauri_plugin_log::Builder::new()
-                            .level(log::LevelFilter::Info)
+                            // RUST_LOG 优先（冒烟/排障时临时拉高 webrtc_ice 等内部日志），默认 Info
+                            .level(std::env::var("RUST_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(log::LevelFilter::Info))
                             .targets(targets)
                             .max_file_size(5_000_000) // rotate at ~5 MB
                             .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(3))

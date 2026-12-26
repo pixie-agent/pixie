@@ -112,6 +112,10 @@ fn init_script(m0: bool) -> String {
   const timer = setInterval(() => {
     const v = document.querySelector('video');
     report({ kind: 'video', has: !!v, w: v ? v.videoWidth : 0, h: v ? v.videoHeight : 0, ready: v ? v.readyState : -1, time: v ? v.currentTime : -1, paused: v ? v.paused : null });
+    // 页面自己的状态行（view-session 的 changed/fail 文案）—— 冒烟排障的关键观测
+    const statusEl = document.querySelector('.status, [class*="status"], #status');
+    const txt = (statusEl ? statusEl.textContent : document.body.innerText).replace(/\s+/g, ' ').trim().slice(0, 160);
+    report({ kind: 'page-status', status: txt });
     if (v && v.videoWidth > 0 && moves < 3) {
       moves += 1;
       const r = v.getBoundingClientRect();

@@ -75,12 +75,51 @@ impl PeerWorker {
     }
 }
 
+/// mDNS 候选（`….local`）用系统解析器换成真实 IP；解析失败原样返回
+/// （让 webrtc-rs 自己的组播解析兜底）。
+async fn resolve_mdns_candidate(candidate: &str) -> String {
+    if !candidate.contains(".local") {
+        return candidate.to_string();
+    }
+    let body = candidate.strip_prefix("candidate:").unwrap_or(candidate);
+    let parts: Vec<&str> = body.split_whitespace().collect();
+    if parts.len() < 6 {
+        return candidate.to_string();
+    }
+    let (addr, port) = (parts[4], parts[5]);
+    if !addr.ends_with(".local") {
+        return candidate.to_string();
+    }
+    let Ok(port) = port.parse::<u16>() else {
+        return candidate.to_string();
+    };
+    match tokio::net::lookup_host((addr, port)).await {
+        Ok(mut addrs) => {
+            if let Some(sa) = addrs.next() {
+                log::info!("[remote] mDNS {} -> {}", addr, sa.ip());
+                return candidate.replace(addr, &sa.ip().to_string());
+            }
+        }
+        Err(e) => log::warn!("[remote] mDNS resolve {addr} failed: {e}"),
+    }
+    candidate.to_string()
+}
+
 /// 全局 API（共享 MediaEngine + 默认拦截器）。
 pub fn global_api() -> Result<API, String> {
     let mut m = MediaEngine::default();
     m.register_default_codecs().map_err(|e| e.to_string())?;
     let registry = Registry::new();
+    // 宿主候选一律真实 IP（QueryOnly：本地候选用 IP、接受对端 mDNS 名）。
+    // WKWebView 的 mDNS 解析路径在本机不可靠，mDNS 候选会让对端连不上。
+    let mut se = webrtc::api::setting_engine::SettingEngine::default();
+    se.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::QueryOnly);
+    // 只收 IPv4：本机有 Cloudflare WARP 隧道，IPv6 路径会经隧道 NAT，
+    // ICE 校验的源地址对不上；局域网/同机直连都走 IPv4（libdatachannel
+    // 宿主与 WKWebView 互通已验证的路径）。
+    se.set_network_types(vec![webrtc::ice::network_type::NetworkType::Udp4]);
     Ok(APIBuilder::new()
+        .with_setting_engine(se)
         .with_media_engine(m)
         .with_interceptor_registry(registry)
         .build())
@@ -109,6 +148,9 @@ pub async fn create_peer(
             let ev = ev.clone();
             Box::pin(async move {
                 if let Some(c) = c {
+                    log::info!("[remote] local candidate: {} {} {}:{} ({} ...)",
+                        c.typ, c.protocol, c.address, c.port,
+                        &c.to_json().map(|i| i.candidate).unwrap_or_default()[..40.min(c.to_json().map(|i| i.candidate).unwrap_or_default().len())]);
                     if let Ok(init) = c.to_json() {
                         let _ = ev.try_send(PeerEvent::Candidate {
                             candidate: init.candidate,
@@ -225,6 +267,14 @@ impl PeerWorker {
         sdp_mid: Option<String>,
         sdp_mline_index: Option<u16>,
     ) -> Result<(), String> {
+        log::info!(
+            "[remote] remote candidate: {}",
+            &candidate[..candidate.len().min(80)]
+        );
+        // Safari/WKWebView 的 host 候选一律是 mDNS 名。webrtc-rs 自己的原始
+        // 组播解析在本机不等 mDNSResponder 的应答；系统解析器（getaddrinfo）
+        // 是可靠路径 —— libdatachannel（p2p-screen 宿主）就是这样解析成功的。
+        let candidate = resolve_mdns_candidate(&candidate).await;
         let cand = webrtc::ice_transport::ice_candidate::RTCIceCandidateInit {
             candidate,
             sdp_mid,
@@ -276,3 +326,4 @@ impl PeerWorker {
 pub fn dtls_fingerprint_of(sdp: &str) -> Option<String> {
     crate::remote::protocol::dtls_fingerprint(sdp)
 }
+
