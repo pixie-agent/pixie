@@ -124,6 +124,8 @@ impl DeviceState {
 }
 
 #[derive(Clone, Debug)]
+// client/proto/features 是协议形状的一部分（日志与 files 扩展门要用），先记着
+#[allow(dead_code)]
 struct HelloInfo {
     name: String,
     client: String,
@@ -200,6 +202,7 @@ impl Device {
     }
 
     /// hello 里声明过某个扩展吗。
+    #[allow(dead_code)] // files（9.4）方向的闸门后续版本接上
     fn has_feature(&self, f: &str) -> bool {
         self.hello.as_ref().map(|h| h.features.iter().any(|x| x == f)).unwrap_or(false)
     }

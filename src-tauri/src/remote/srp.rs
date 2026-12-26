@@ -61,7 +61,7 @@ fn ephemeral_secret() -> BigUint {
     loop {
         let mut buf = [0u8; EPHEMERAL_BYTES];
         use rand::RngCore;
-        rand::thread_rng().fill_bytes(&mut buf);
+        rand::rng().fill_bytes(&mut buf);
         let v = from_bytes(&buf);
         if !v.is_zero() {
             return v;
@@ -205,7 +205,7 @@ fn fixed_bytes(b64: &str, bytes: usize, what: &str) -> Result<Vec<u8>, String> {
 /// 生成新的 16 字节盐（base64url，22 个字符）。
 pub fn new_salt() -> String {
     let mut buf = [0u8; SALT_BYTES];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     base64url_encode(&buf)
 }
 

@@ -162,6 +162,7 @@ struct RetryItem {
 }
 
 struct DeviceState {
+    #[allow(dead_code)] // 与 JS 版对齐的字段（日志里用）
     id: String,
     epoch: u64,
     held: Held,
@@ -757,10 +758,12 @@ impl Router {
         self.next_entry_id
     }
 
+    #[allow(dead_code)] // 与 JS 版对齐的辅助；看门狗读的是解构出来的局部
     fn has_held(&self, id: &str) -> bool {
         self.devices.get(id).is_some_and(|s| s.held.any())
     }
 
+    #[allow(dead_code)]
     fn has_pending_releases(&self) -> bool {
         self.devices.values().any(|s| s.held.any())
     }

@@ -61,6 +61,7 @@ struct FileSave {
     file: std::fs::File,
     written: u64,
     /// 手机申报的总字节数（9.4）。目前只用于记录；真正的上限按已写字节算。
+    #[allow(dead_code)]
     declared_size: f64,
 }
 

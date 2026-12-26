@@ -25,18 +25,19 @@ fn now_ms() -> u64 {
 
 fn random_code() -> String {
     let mut buf = [0u8; 4];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     let n = u32::from_be_bytes(buf) % 1_000_000;
     format!("{n:06}")
 }
 
 fn random_token() -> String {
     let mut buf = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     srp::base64url_encode(&buf)
 }
 
 #[derive(Clone)]
+#[allow(dead_code)] // password 字段是 SRP 身份的一部分，协议形状如此
 struct Secret {
     password: String,
     salt: String,
@@ -247,7 +248,7 @@ impl Pairing {
         };
         if presented.len() == proofs.m1.len() && presented == proofs.m1 {
             let mut buf = [0u8; 5];
-            rand::thread_rng().fill_bytes(&mut buf);
+            rand::rng().fill_bytes(&mut buf);
             let session: String = buf.iter().map(|b| format!("{b:02x}")).collect();
             return ConfirmResult::Paired { method: pending.method, m2: srp::base64url_encode(&proofs.m2), session };
         }

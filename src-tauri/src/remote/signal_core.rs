@@ -72,7 +72,7 @@ pub fn base32(bytes: &[u8]) -> String {
 /// 局域网的宿主凭据：宿主每次启动随机生成，只存在于宿主进程内部。
 pub fn new_host_credential() -> String {
     let mut buf = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut buf);
+        rand::rng().fill_bytes(&mut buf);
     crate::remote::srp::base64url_encode(&buf)
 }
 
@@ -103,14 +103,14 @@ pub fn is_room_id(s: &str) -> bool {
 /// 房间 id：16 个字符的 base32 小写。
 pub fn new_room_id() -> String {
     let mut buf = [0u8; 10];
-        rand::thread_rng().fill_bytes(&mut buf);
+        rand::rng().fill_bytes(&mut buf);
     base32(&buf)[..ROOM_RE_CHARS].to_string()
 }
 
 /// 手机在房间里的 peer id："p" + 5 个字符。
 pub fn new_peer_id() -> String {
     let mut buf = [0u8; 4];
-        rand::thread_rng().fill_bytes(&mut buf);
+        rand::rng().fill_bytes(&mut buf);
     let n = u32::from_be_bytes(buf);
     let mut out = String::from("p");
     for i in 0..5 {
@@ -132,6 +132,7 @@ pub fn constant_time_equal(a: &str, b: &str) -> bool {
 }
 
 /// 出示的凭据要与「当前或上一个时间窗」的期望值之一相同。两个都比。
+#[allow(dead_code)] // 与 core.js 对齐的辅助（云端双凭据形态用）
 fn credential_matches(presented: &str, expected: [&str; 2]) -> bool {
     if presented.is_empty() {
         return false;
