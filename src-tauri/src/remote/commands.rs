@@ -255,7 +255,9 @@ mod tests {
 // 码 / 令牌每次启动重新生成（重启即失效）。云端形态（试用站点）的 service key
 // 存在设置里，不进 git / 日志；这里给配置入口。
 
-use super::host::{spawn_host, HostConfig, HostHandle, HostStatus, TurnConfig};
+use super::host::{
+    spawn_host, CloudSignalConfig, HostConfig, HostHandle, HostStatus, TurnConfig,
+};
 use super::signal_core::{constant_time_equal, new_host_credential, new_room_id, ticket_for};
 use std::sync::atomic::{AtomicU16, Ordering as AtomicOrdering};
 use tokio::sync::Mutex as AsyncMutex;
@@ -265,8 +267,12 @@ struct HostRuntime {
     lan_handle: tokio::task::JoinHandle<()>,
     lan_port: u16,
     room: String,
-    token: String,
     name: String,
+    /// 云端信令（None = 未配服务密钥，只挂 LAN）。
+    cloud: Option<CloudSignalConfig>,
+    /// 当前生效的 TURN 中继（UI 只回显 URL；凭据不进 IPC/日志）。
+    turn_url: String,
+    turn_active: bool,
 }
 
 static HOST_RUNTIME: OnceLock<AsyncMutex<Option<HostRuntime>>> = OnceLock::new();
@@ -324,8 +330,7 @@ pub async fn remote_host_start(app: AppHandle) -> Result<HostStatus, String> {
     let credential = new_host_credential();
     // 一份 Pairing 三处共用：宿主 SRP 密码、QR 链接令牌、LAN 票据。
     let pairing = super::pairing::Pairing::new();
-    let token = pairing.token().to_string();
-    let ticket = ticket_for(&token);
+    let ticket = ticket_for(pairing.token());
     let ticket_slot = Arc::new(std::sync::RwLock::new(ticket.clone()));
     let name = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
@@ -368,13 +373,21 @@ pub async fn remote_host_start(app: AppHandle) -> Result<HostStatus, String> {
     let injector_path = std::env::var("PIXIE_REMOTE_INJECTOR")
         .ok()
         .map(PathBuf::from);
-    let turn = std::env::var("PIXIE_REMOTE_TURN_URL")
-        .ok()
-        .map(|url| TurnConfig {
-            urls: vec![url],
-            username: std::env::var("PIXIE_REMOTE_TURN_USER").unwrap_or_default(),
-            credential: std::env::var("PIXIE_REMOTE_TURN_PASSWORD").unwrap_or_default(),
-        });
+    let turn = resolve_turn(&app);
+    if let Some(t) = &turn {
+        // 中继 URL 可以进日志（无凭据）；用户名/密码绝不打印
+        log::info!("[remote] TURN 中继：{}", t.urls.join(","));
+    }
+    let turn_url = turn
+        .as_ref()
+        .and_then(|t| t.urls.first().cloned())
+        .unwrap_or_default();
+    let turn_active = turn.is_some();
+    let cloud = resolve_cloud(&app, &room, &name);
+    if cloud.is_some() {
+        // 不打印密钥/完整地址：只说挂了云端
+        log::info!("[remote] 云端信令已启用（公网站点，凭据由服务密钥派生）");
+    }
 
     let cfg = HostConfig {
         room: room.clone(),
@@ -383,6 +396,7 @@ pub async fn remote_host_start(app: AppHandle) -> Result<HostStatus, String> {
         control: true,
         turn,
         signal_url,
+        cloud_signal: cloud.clone(),
         display: display_geom(&app),
         pairing,
         ticket_slot: Some(ticket_slot),
@@ -399,8 +413,10 @@ pub async fn remote_host_start(app: AppHandle) -> Result<HostStatus, String> {
         lan_handle,
         lan_port,
         room,
-        token,
         name,
+        cloud,
+        turn_url,
+        turn_active,
     };
     let status = runtime.handle.status.borrow().clone();
     *guard = Some(runtime);
@@ -445,8 +461,105 @@ pub async fn remote_host_set_control(on: bool) -> Result<HostStatus, String> {
     Ok(host_status_snapshot(&guard))
 }
 
+/// 公网信令站点基址（可用设置/PIXIE_REMOTE_CLOUD_URL 覆盖）。
+const DEFAULT_CLOUD_BASE: &str = "https://p2ps.1forgen.site";
+
+/// 免费公共 TURN（Jami 社区中继，公开凭据 ring/ring）：默认给宿主配上，
+/// 受限网络（本机 WKWebView 出站单向 UDP 这类）也能 relay 建连。这是公共
+/// 服务凭据，不是本地秘密，允许进代码/文档。可被设置或环境变量覆盖。
+const DEFAULT_TURN: (&str, &str, &str) = ("turn:turn.jami.net:3478", "ring", "ring");
+
+/// 设置里的远程办公覆盖（config.json 的 `remote_office` blob，前端拥有 schema）。
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct RemoteOfficeSettings {
+    turn_url: String,
+    turn_user: String,
+    turn_password: String,
+    cloud_url: String,
+    signal_key: String,
+}
+
+/// 从 app 数据目录的 config.json 读远程办公设置；缺失/损坏按未设置处理。
+fn remote_office_settings(app: &AppHandle) -> RemoteOfficeSettings {
+    let content = match crate::read_local_data_file_if_exists(app, crate::APP_CONFIG_FILE, "config")
+    {
+        Ok(Some(c)) => c,
+        _ => return RemoteOfficeSettings::default(),
+    };
+    serde_json::from_str::<serde_json::Value>(&content)
+        .ok()
+        .and_then(|v| v.get("remote_office").cloned())
+        .and_then(|blob| serde_json::from_value(blob).ok())
+        .unwrap_or_default()
+}
+
+/// TURN 生效值：环境变量（非空）> 设置 > 内置默认公共中继；环境变量显式
+/// 空串 = 关闭（冒烟/测试用）。设置里的空串 = 显式关（UI 可清空）。
+/// 注意设置里 turn_url 为空但其余字段有意义是不可能出现的状态——UI 保存时
+/// URL 与凭据一起写。
+fn resolve_turn(app: &AppHandle) -> Option<TurnConfig> {
+    if let Ok(u) = std::env::var("PIXIE_REMOTE_TURN_URL") {
+        if u.trim().is_empty() {
+            return None;
+        }
+        return Some(TurnConfig {
+            urls: vec![u],
+            username: std::env::var("PIXIE_REMOTE_TURN_USER").unwrap_or_default(),
+            credential: std::env::var("PIXIE_REMOTE_TURN_PASSWORD").unwrap_or_default(),
+        });
+    }
+    let s = remote_office_settings(app);
+    let url = s.turn_url.trim().to_string();
+    if url.is_empty() {
+        return Some(TurnConfig {
+            urls: vec![DEFAULT_TURN.0.to_string()],
+            username: DEFAULT_TURN.1.to_string(),
+            credential: DEFAULT_TURN.2.to_string(),
+        });
+    }
+    Some(TurnConfig {
+        urls: vec![url],
+        username: s.turn_user,
+        credential: s.turn_password,
+    })
+}
+
+/// 云端信令生效值：环境变量 > 设置；站点缺省公网站点，服务密钥缺省无（只挂 LAN）。
+fn resolve_cloud(app: &AppHandle, room: &str, name: &str) -> Option<CloudSignalConfig> {
+    let env_key = std::env::var("PIXIE_REMOTE_SIGNAL_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let s = remote_office_settings(app);
+    let key = env_key.or_else(|| {
+        let k = s.signal_key.trim().to_string();
+        (!k.is_empty()).then_some(k)
+    })?;
+    if key.len() < 16 {
+        log::warn!("[remote] 云端信令服务密钥太短（至少 16 字符），忽略");
+        return None;
+    }
+    let base = std::env::var("PIXIE_REMOTE_CLOUD_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let b = s.cloud_url.trim().trim_end_matches('/').to_string();
+            (!b.is_empty()).then_some(b)
+        })
+        .unwrap_or_else(|| DEFAULT_CLOUD_BASE.to_string());
+    Some(CloudSignalConfig {
+        base,
+        room: room.to_string(),
+        name: name.to_string(),
+        service_key: key,
+    })
+}
+
 /// 配对信息：UI 面板展示 + 二维码 SVG。URL 形态与 p2p-screen 一致：
-/// http://<LAN-IP>:<port>/pair?r=<room>&k=<token>&n=<name>
+/// LAN  http://<LAN-IP>:<port>/pair?r=<room>&k=<token>&n=<name>
+/// 云端 https://<base>/pair?r=<room>&g=<guest>&k=<token>&n=<name>（g 管信令准入、k 管配对）
 #[tauri::command]
 pub async fn remote_host_pair_info() -> Result<serde_json::Value, String> {
     let guard = host_runtime().lock().await;
@@ -454,13 +567,15 @@ pub async fn remote_host_pair_info() -> Result<serde_json::Value, String> {
         return Err("宿主未启动".into());
     };
     let status = rt.handle.status.borrow().clone();
+    // 令牌取会话内的现值（rotate 后旧令牌立即失效，URL 必须跟着变）
+    let token = status.token.clone();
     let ip = lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
     let url = format!(
         "http://{}:{}/pair?r={}&k={}&n={}",
         ip,
         rt.lan_port,
         rt.room,
-        rt.token,
+        token,
         urlencode(&rt.name),
     );
     let qr_svg = qrcode::QrCode::new(url.as_bytes())
@@ -472,16 +587,37 @@ pub async fn remote_host_pair_info() -> Result<serde_json::Value, String> {
                 .build()
         })
         .map_err(|e: qrcode::types::QrError| e.to_string())?;
+    // 公网配对链接 + 二维码（站点固定的话链接可以直接发给别人）
+    let mut cloud_qr_svg = None;
+    let cloud_pair_url = rt.cloud.as_ref().map(|c| {
+        let u = c.pair_url(&token);
+        if let Ok(code) = qrcode::QrCode::new(u.as_bytes()) {
+            cloud_qr_svg = Some(
+                code.render::<qrcode::render::svg::Color>()
+                    .dark_color(qrcode::render::svg::Color("#000000"))
+                    .light_color(qrcode::render::svg::Color("#ffffff"))
+                    .quiet_zone(true)
+                    .build(),
+            );
+        }
+        u
+    });
     Ok(serde_json::json!({
         "running": status.running,
         "room": status.room,
         "codeLabel": status.code_label,
         "signal": status.signal,
+        "cloud": status.cloud,
         "control": true,
         "peers": status.peers,
         "pairUrl": url,
         "qrSvg": qr_svg,
+        "cloudPairUrl": cloud_pair_url,
+        "cloudQrSvg": cloud_qr_svg,
         "lanPort": rt.lan_port,
+        // 当前生效的 TURN 中继（仅 URL，凭据绝不出现在这里）
+        "turnUrl": rt.turn_url,
+        "turnActive": rt.turn_active,
     }))
 }
 

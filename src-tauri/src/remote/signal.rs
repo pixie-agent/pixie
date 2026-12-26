@@ -12,31 +12,38 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::remote::signal_core::{handle_client_message, message_too_big, PeerSummary, RateState};
 
-/// 信令 → 宿主会话的事件。
+/// 信令 → 宿主会话的事件。src 标记来自哪条信令（"lan" / "cloud"）：同一房间可能
+/// 同时挂在两条信令上，两边的 peer id 独立分配，事件到会话层后按 src 加前缀区分。
 #[derive(Debug)]
 pub enum SignalEvent {
     Welcome {
+        src: &'static str,
         id: String,
         peers: Vec<PeerSummary>,
     },
     Joined {
+        src: &'static str,
         peer: PeerSummary,
     },
     Left {
+        src: &'static str,
         id: String,
     },
     /// 服务端转发来的带 from 的消息（answer / candidate / bye）。
     Message {
+        src: &'static str,
         from: String,
         msg: Value,
     },
     /// 服务端的 error 消息。
     ServerError {
+        src: &'static str,
         code: String,
         message: String,
     },
     /// 连接关闭（带服务端 close code；0 = 本地发起）。
     Closed {
+        src: &'static str,
         code: u16,
     },
 }
@@ -63,24 +70,41 @@ impl SignalClient {
     }
 }
 
-/// 起一个信令客户端任务。url 已带全部查询参数。
-pub fn spawn_signal_client(url: String, events: mpsc::Sender<SignalEvent>) -> SignalClient {
+/// 起一个信令客户端任务。url 已带全部查询参数。src 是这条信令的标签（"lan"/"cloud"）。
+pub fn spawn_signal_client(
+    url: String,
+    src: &'static str,
+    events: mpsc::Sender<SignalEvent>,
+) -> SignalClient {
+    spawn_signal_client_with(Box::new(move || url.clone()), src, events)
+}
+
+/// 同上，但每次（重）连接时重新取地址：云端凭据按 30 天时间窗派生，跨窗
+/// 重连必须换新 `h`（p2p-screen host.js refreshCredentials 的语义）。
+pub fn spawn_signal_client_with(
+    url_fn: Box<dyn Fn() -> String + Send>,
+    src: &'static str,
+    events: mpsc::Sender<SignalEvent>,
+) -> SignalClient {
     let (tx, rx) = mpsc::channel::<SignalCmd>(256);
-    tokio::spawn(signal_loop(url, rx, events));
+    tokio::spawn(signal_loop(url_fn, src, rx, events));
     SignalClient { tx }
 }
 
 async fn signal_loop(
-    url: String,
+    url_fn: Box<dyn Fn() -> String + Send>,
+    src: &'static str,
     mut cmd_rx: mpsc::Receiver<SignalCmd>,
     events: mpsc::Sender<SignalEvent>,
 ) {
     loop {
-        match run_connection(&url, &mut cmd_rx, &events).await {
+        match run_connection(&url_fn(), src, &mut cmd_rx, &events).await {
             Ok(()) => return, // Stop 命令
             Err(closed_code) => {
                 // 服务端主动关闭：上报，然后重连（宿主位置被占时也重试）
-                let _ = events.send(SignalEvent::Closed { code: closed_code }).await;
+                let _ = events
+                    .send(SignalEvent::Closed { src, code: closed_code })
+                    .await;
             }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -90,6 +114,7 @@ async fn signal_loop(
 /// 一条连接的生命周期。返回 Ok 表示主动停止；返回 Err(code) 表示连接被关闭。
 async fn run_connection(
     url: &str,
+    src: &'static str,
     cmd_rx: &mut mpsc::Receiver<SignalCmd>,
     events: &mpsc::Sender<SignalEvent>,
 ) -> Result<(), u16> {
@@ -144,28 +169,38 @@ async fn run_connection(
                                 a.iter().filter_map(peer_from_value).collect::<Vec<_>>()
                             }).unwrap_or_default();
                             let id = v.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                            let _ = events.send(SignalEvent::Welcome { id, peers }).await;
+                            let _ = events
+                                .send(SignalEvent::Welcome { src, id, peers })
+                                .await;
                         }
                         Some("joined") => {
                             if let Some(peer) = v.get("peer").and_then(peer_from_value) {
-                                let _ = events.send(SignalEvent::Joined { peer }).await;
+                                let _ = events.send(SignalEvent::Joined { src, peer }).await;
                             }
                         }
                         Some("left") => {
                             let id = v.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                            let _ = events.send(SignalEvent::Left { id }).await;
+                            let _ = events.send(SignalEvent::Left { src, id }).await;
                         }
                         Some("error") => {
                             let code = v.get("code").and_then(Value::as_str).unwrap_or("").to_string();
                             let message = v.get("message").and_then(Value::as_str).unwrap_or("").to_string();
-                            let _ = events.send(SignalEvent::ServerError { code, message }).await;
+                            let _ = events
+                                .send(SignalEvent::ServerError { src, code, message })
+                                .await;
                         }
                         Some("pong") => {}
                         _ => {
                             // 带 from 的转发消息交给 handle_client_message 校验过的路径之外：
                             // 服务端已保证 from 存在
                             if let Some(from) = v.get("from").and_then(Value::as_str) {
-                                let _ = events.send(SignalEvent::Message { from: from.to_string(), msg: v }).await;
+                                let _ = events
+                                    .send(SignalEvent::Message {
+                                        src,
+                                        from: from.to_string(),
+                                        msg: v,
+                                    })
+                                    .await;
                             }
                         }
                     }
@@ -211,7 +246,7 @@ fn sanitize_url(url: &str) -> String {
                     q.split('&')
                         .filter_map(|kv| {
                             let (k, v) = kv.split_once('=')?;
-                            let v = if k == "h" { "<redacted>" } else { v };
+                            let v = if k == "h" || k == "g" || k == "k" { "<redacted>" } else { v };
                             Some(format!("{k}={v}"))
                         })
                         .collect::<Vec<_>>()

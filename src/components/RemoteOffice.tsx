@@ -14,6 +14,8 @@ interface HostStatus {
   room: string;
   codeLabel: string;
   signal: string;
+  /** 云端信令状态（"" = 未启用；connecting/online/conflict/stopped） */
+  cloud: string;
   control: boolean;
   peers: HostPeer[];
 }
@@ -22,6 +24,9 @@ interface PairInfo extends HostStatus {
   token: string;
   pairUrl: string;
   qrSvg: string;
+  /** 公网配对链接（云端信令启用时才有；含 g=准入凭据 + k=配对令牌） */
+  cloudPairUrl: string | null;
+  cloudQrSvg: string | null;
   lanPort: number;
 }
 
@@ -30,6 +35,7 @@ const IDLE: HostStatus = {
   room: "",
   codeLabel: "",
   signal: "",
+  cloud: "",
   control: true,
   peers: [],
 };
@@ -45,9 +51,11 @@ export default function RemoteOffice() {
   const [status, setStatus] = useState<HostStatus>(IDLE);
   const [pairUrl, setPairUrl] = useState("");
   const [qrSvg, setQrSvg] = useState("");
+  const [cloudPairUrl, setCloudPairUrl] = useState("");
+  const [cloudQrSvg, setCloudQrSvg] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"lan" | "cloud" | "">("");
   const [joinUrl, setJoinUrl] = useState("");
   const [joinError, setJoinError] = useState<string | null>(null);
   const mountedRef = useRef(true);
@@ -61,11 +69,14 @@ export default function RemoteOffice() {
         room: info.room,
         codeLabel: info.codeLabel,
         signal: info.signal,
+        cloud: info.cloud ?? "",
         control: info.control,
         peers: info.peers ?? [],
       });
       setPairUrl(info.pairUrl ?? "");
       setQrSvg(info.qrSvg ?? "");
+      setCloudPairUrl(info.cloudPairUrl ?? "");
+      setCloudQrSvg(info.cloudQrSvg ?? "");
       setError(null);
     } catch (e) {
       if (mountedRef.current) setError(String(e));
@@ -128,12 +139,13 @@ export default function RemoteOffice() {
     }
   };
 
-  const copyPairUrl = async () => {
-    if (!pairUrl) return;
+  const copyLink = async (which: "lan" | "cloud") => {
+    const url = which === "lan" ? pairUrl : cloudPairUrl;
+    if (!url) return;
     try {
-      await navigator.clipboard.writeText(pairUrl);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      await navigator.clipboard.writeText(url);
+      setCopied(which);
+      setTimeout(() => setCopied(""), 1500);
     } catch {
       // 剪贴板被安全策略挡住时退化为不提示
     }
@@ -150,7 +162,10 @@ export default function RemoteOffice() {
   };
 
   const running = status.running;
-  const online = running && status.signal === "online";
+  const lanOnline = running && status.signal === "online";
+  const cloudOnline = running && status.cloud === "online";
+  const online = running && (lanOnline || cloudOnline);
+  const hasCloud = running && status.cloud !== "";
 
   return (
     <section data-testid="remote-office">
@@ -177,22 +192,45 @@ export default function RemoteOffice() {
             </button>
           </div>
           <p className="text-xs text-[var(--text-secondary)]">
-            {running
-              ? online
-                ? t("remoteOffice.hostOnline")
-                : t("remoteOffice.hostConnecting")
-              : t("remoteOffice.hostIdle")}
+            {running ? (
+              online ? (
+                lanOnline && cloudOnline
+                  ? t("remoteOffice.hostOnlineCloud")
+                  : cloudOnline
+                    ? t("remoteOffice.hostOnline")
+                    : t("remoteOffice.hostOnlineLanOnly")
+              )
+              : t("remoteOffice.hostConnecting")
+            ) : (
+              t("remoteOffice.hostIdle")
+            )}
+            {hasCloud && (
+              <span
+                className={`ml-2 inline-block px-1.5 py-0.5 rounded text-[10px] align-middle ${
+                  cloudOnline
+                    ? "bg-[var(--accent)]/20 text-[var(--text-primary)]"
+                    : "bg-[var(--bg-tertiary)] text-[var(--text-secondary)]"
+                }`}
+              >
+                {t("remoteOffice.cloudBadge")}
+              </span>
+            )}
           </p>
 
           {running && (
             <div className="mt-3 flex gap-4 items-start">
-              {/* 配对码 + 二维码 */}
+              {/* 配对码 + 二维码（云端启用时公网码优先：它同时含 g/k，两端都能用） */}
               <div className="shrink-0">
+                <p className="text-[10px] uppercase tracking-wide text-[var(--text-secondary)] mb-1">
+                  {cloudQrSvg ? t("remoteOffice.qrCloud") : t("remoteOffice.qrLocal")}
+                </p>
                 <div className="bg-white rounded-lg p-2 w-[132px] h-[132px] flex items-center justify-center">
-                  {qrSvg ? (
+                  {cloudQrSvg || qrSvg ? (
                     <div
                       className="w-[116px] h-[116px] [&>svg]:w-full [&>svg]:h-full"
-                      dangerouslySetInnerHTML={{ __html: qrSvg }}
+                      dangerouslySetInnerHTML={{
+                        __html: cloudQrSvg || qrSvg,
+                      }}
                     />
                   ) : (
                     <div className="text-xs text-gray-400">{t("common.loading")}</div>
@@ -208,6 +246,24 @@ export default function RemoteOffice() {
                     {status.codeLabel || "—"}
                   </p>
                 </div>
+                {cloudPairUrl && (
+                  <div className="min-w-0">
+                    <p className="text-[10px] uppercase tracking-wide text-[var(--text-secondary)] mb-0.5">
+                      {t("remoteOffice.cloudLink")}
+                    </p>
+                    <p className="text-[11px] text-[var(--text-secondary)] font-mono break-all truncate">
+                      {cloudPairUrl}
+                    </p>
+                    <button
+                      onClick={() => void copyLink("cloud")}
+                      className="mt-1 px-2 py-1 rounded-md bg-[var(--bg-tertiary)] hover:bg-[var(--accent)]/20 text-[11px] text-[var(--text-primary)] transition-colors"
+                    >
+                      {copied === "cloud"
+                        ? t("remoteOffice.copied")
+                        : t("remoteOffice.copyLink")}
+                    </button>
+                  </div>
+                )}
                 <div className="min-w-0">
                   <p className="text-[10px] uppercase tracking-wide text-[var(--text-secondary)] mb-0.5">
                     {t("remoteOffice.pairLink")}
@@ -216,10 +272,12 @@ export default function RemoteOffice() {
                     {pairUrl || "—"}
                   </p>
                   <button
-                    onClick={copyPairUrl}
+                    onClick={() => void copyLink("lan")}
                     className="mt-1 px-2 py-1 rounded-md bg-[var(--bg-tertiary)] hover:bg-[var(--accent)]/20 text-[11px] text-[var(--text-primary)] transition-colors"
                   >
-                    {copied ? t("remoteOffice.copied") : t("remoteOffice.copyLink")}
+                    {copied === "lan"
+                      ? t("remoteOffice.copied")
+                      : t("remoteOffice.copyLink")}
                   </button>
                 </div>
               </div>

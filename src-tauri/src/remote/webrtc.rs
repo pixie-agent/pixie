@@ -12,6 +12,8 @@ use webrtc::api::{APIBuilder, API};
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::data_channel::RTCDataChannel;
+use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType;
+use webrtc::ice_transport::ice_gathering_state::RTCIceGatheringState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::configuration::RTCConfiguration;
@@ -70,12 +72,33 @@ pub struct PeerWorker {
     pc: Arc<RTCPeerConnection>,
     video: Arc<TrackLocalStaticSample>,
     input: Option<Arc<RTCDataChannel>>,
+    /// gather 期间见到 relay 候选置位（TURN 分配成功的唯一证据）。
+    relay_seen: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PeerWorker {
     /// 视频轨句柄：视频泵任务用它写帧。
     pub fn video(&self) -> Arc<TrackLocalStaticSample> {
         self.video.clone()
+    }
+
+    /// 等 ICE 收集完成（最多 `ms` 毫秒），返回期间是否见到 relay 候选。
+    /// 免费公共 TURN 偶发分配失败：收集完成却没有 relay 候选 = 分配失败。
+    pub async fn has_relay_after_gather(&self, ms: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        let started = std::time::Instant::now();
+        loop {
+            if self.relay_seen.load(Ordering::Relaxed) {
+                return true;
+            }
+            if self.pc.ice_gathering_state() == RTCIceGatheringState::Complete {
+                return self.relay_seen.load(Ordering::Relaxed);
+            }
+            if started.elapsed() >= Duration::from_millis(ms) {
+                return self.relay_seen.load(Ordering::Relaxed);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
 
@@ -197,12 +220,19 @@ pub async fn create_peer(
     );
 
     // trickle ICE：候选逐条转发给手机（协议 3.2）。webrtc-rs 的回调是同步闭包：try_send，通道满就丢。
+    let relay_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ev = events.clone();
+    let relay_flag = relay_seen.clone();
     pc.on_ice_candidate(Box::new(
         move |c: Option<webrtc::ice_transport::ice_candidate::RTCIceCandidate>| {
             let ev = ev.clone();
+            let relay_flag = relay_flag.clone();
             Box::pin(async move {
                 if let Some(c) = c {
+                    if c.typ == RTCIceCandidateType::Relay {
+                        // TURN 分配成功的证据（has_relay_after_gather 读它）
+                        relay_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     log::info!(
                         "[remote] local candidate: {} {} {}:{} ({} ...)",
                         c.typ,
@@ -289,6 +319,7 @@ pub async fn create_peer(
         pc,
         video,
         input: Some(input),
+        relay_seen,
     })
 }
 
@@ -389,6 +420,7 @@ pub async fn create_peer_answerer(
             pc,
             video,
             input: None,
+            relay_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         },
         AnswererDc { inner: dc_slot },
     ))

@@ -114,6 +114,7 @@ async fn host_e2e_body() {
         },
         pairing,
         ticket_slot: None,
+        cloud_signal: None,
         clipboard: false, // 红线：测试不碰系统剪贴板
         clipboard_push: false,
         files: true,
@@ -127,7 +128,7 @@ async fn host_e2e_body() {
     let (cli_ev_tx, mut cli_ev_rx) = mpsc::channel(128);
     let phone_url =
         format!("ws://127.0.0.1:{port}/signal?r={room}&role=phone&t={ticket}&v=2&name=e2e-cli");
-    let client = spawn_signal_client(phone_url, cli_ev_tx);
+    let client = spawn_signal_client(phone_url, "lan", cli_ev_tx);
 
     // welcome 里必须有宿主 "h"
     let mut saw_host = false;

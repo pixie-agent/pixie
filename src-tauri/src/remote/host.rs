@@ -44,8 +44,10 @@ pub struct HostStatus {
     pub code_label: String,
     /// 配对令牌（二维码内容的一部分；只经 IPC 给本地 UI，不进日志）。
     pub token: String,
-    /// connecting / online / conflict / stopped
+    /// connecting / online / conflict / stopped（LAN 信令）
     pub signal: String,
+    /// 云端信令状态（"" = 未启用云端）
+    pub cloud: String,
     pub peers: Vec<PeerStatus>,
 }
 
@@ -66,6 +68,71 @@ pub struct TurnConfig {
     pub credential: String,
 }
 
+/// 云端信令（与 LAN 信令并行；不互斥）。凭据都由 service key 派生
+/// （signal_core，附录 B 的语义），service key 本身不出现在任何 URL、
+/// 日志或配对链接里——派生方向是单向的。
+#[derive(Clone)]
+pub struct CloudSignalConfig {
+    /// 站点 https 基址（如 https://p2ps.1forgen.site；配对/控制页也在这上面）。
+    pub base: String,
+    pub room: String,
+    pub name: String,
+    /// 服务密钥 SIGNAL_KEY：只用于本地派生，来自环境/本地配置，不进 git/日志。
+    pub service_key: String,
+}
+
+impl CloudSignalConfig {
+    /// 信令 wss 地址：每次调用都用当前时间窗重新派生 `h`（跨窗重连换新凭据）。
+    fn signal_url(&self) -> String {
+        let window = super::signal_core::time_window(unix_ms());
+        let h = super::signal_core::derive_host_credential(&self.service_key, &self.room, window);
+        format!(
+            "{}/signal?r={}&role=host&h={}&v=2&name={}",
+            ws_base(&self.base),
+            self.room,
+            h,
+            urlencode_cfg(&self.name),
+        )
+    }
+
+    /// 当前时间窗的访客凭据（配对链接的 `g`；链接可公开分发）。
+    pub fn guest_credential(&self) -> String {
+        let window = super::signal_core::time_window(unix_ms());
+        super::signal_core::derive_guest_credential(&self.service_key, &self.room, window)
+    }
+
+    /// 公网配对链接：`g` 管信令准入（持票），`k` 管 DC 配对（SRP 密码）。
+    /// 查看页两种凭据都在时的行为：用 g 连信令、用 k 配对（p2p-screen 同语义）。
+    pub fn pair_url(&self, token: &str) -> String {
+        format!(
+            "{}/pair?r={}&g={}&k={}&n={}",
+            self.base.trim_end_matches('/'),
+            self.room,
+            self.guest_credential(),
+            token,
+            urlencode_cfg(&self.name),
+        )
+    }
+}
+
+/// https 基址 → ws 基址（p2p-screen signalUrlOf：http→ws、https→wss；路径由调用方拼）。
+fn ws_base(base: &str) -> String {
+    base.trim_end_matches('/').replacen("http", "ws", 1)
+}
+
+fn urlencode_cfg(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct HostConfig {
     pub room: String,
@@ -74,8 +141,10 @@ pub struct HostConfig {
     pub name: String,
     pub control: bool,
     pub turn: Option<TurnConfig>,
-    /// 已带全部查询参数的信令 URL。
+    /// 已带全部查询参数的信令 URL（LAN）。
     pub signal_url: String,
+    /// 云端信令（Some = 同时挂云端，公网配对链接可用）。
+    pub cloud_signal: Option<CloudSignalConfig>,
     pub display: DisplayGeom,
     /// 配对码/令牌（调用方持有同一份，令 QR 链接与 SRP 密码一致——否则
     /// 信令层过的票据和 DC 层配对的密码来自两次随机，永远对不上）。
@@ -349,6 +418,22 @@ fn ice_servers_value(servers: &[RTCIceServer]) -> Vec<Value> {
         .collect()
 }
 
+/// 设备内部 id 的来源前缀：同一房间同时挂在 LAN 与云端两条信令上，两边的
+/// peer id 独立分配，会话层用 `{src}:{peer_id}` 区分（发往信令前拆掉前缀）。
+pub const SRC_LAN: &str = "lan";
+pub const SRC_CLOUD: &str = "cloud";
+
+/// `lan:p_xx` → (LAN, `p_xx`)；无前缀的历史 id 视为 LAN。
+fn split_device_id(id: &str) -> (&'static str, &str) {
+    if let Some(rest) = id.strip_prefix(SRC_CLOUD).and_then(|r| r.strip_prefix(':')) {
+        (SRC_CLOUD, rest)
+    } else if let Some(rest) = id.strip_prefix(SRC_LAN).and_then(|r| r.strip_prefix(':')) {
+        (SRC_LAN, rest)
+    } else {
+        (SRC_LAN, id)
+    }
+}
+
 /// 起一个宿主会话。
 pub fn spawn_host(cfg: HostConfig) -> Result<HostHandle, String> {
     let api = rt::global_api()?;
@@ -363,7 +448,15 @@ pub fn spawn_host(cfg: HostConfig) -> Result<HostHandle, String> {
 
     let pairing = cfg.pairing.clone();
     let (sig_ev_tx, sig_ev_rx) = mpsc::channel(256);
-    let signal = super::signal::spawn_signal_client(cfg.signal_url.clone(), sig_ev_tx);
+    let signal = super::signal::spawn_signal_client(cfg.signal_url.clone(), SRC_LAN, sig_ev_tx.clone());
+    let cloud = cfg.cloud_signal.as_ref().map(|c| {
+        let c = c.clone();
+        super::signal::spawn_signal_client_with(
+            Box::new(move || c.signal_url()),
+            SRC_CLOUD,
+            sig_ev_tx.clone(),
+        )
+    });
 
     let (router, inject_rx, ack_tx, router_ev_rx) = spawn_router(Arc::new(unix_ms));
     let (injector, injector_ev_rx) =
@@ -386,11 +479,17 @@ pub fn spawn_host(cfg: HostConfig) -> Result<HostHandle, String> {
 
     let (shared_peer_tx, shared_peer_rx) = mpsc::channel::<(String, PeerEvent)>(512);
 
+    let cloud_state = if cfg.cloud_signal.is_some() {
+        "connecting".into()
+    } else {
+        String::new()
+    };
     let session = HostSession {
         cfg,
         api,
         pairing,
         signal,
+        cloud,
         devices: HashMap::new(),
         router,
         inject_rx,
@@ -408,6 +507,7 @@ pub fn spawn_host(cfg: HostConfig) -> Result<HostHandle, String> {
         clip_tx,
         clip_tick: tokio::time::interval(Duration::from_secs(1)),
         signal_state: "connecting".into(),
+        cloud_state,
     };
     session.publish_status();
     tokio::spawn(session.run());
@@ -422,7 +522,10 @@ struct HostSession {
     cfg: HostConfig,
     api: API,
     pairing: Pairing,
+    /// LAN 信令客户端。
     signal: SignalClient,
+    /// 云端信令客户端（None = 未启用云端）。
+    cloud: Option<SignalClient>,
     devices: HashMap<String, Device>,
     router: RouterHandle,
     inject_rx: mpsc::Receiver<(u64, Op)>,
@@ -439,7 +542,10 @@ struct HostSession {
     shared_peer_rx: mpsc::Receiver<(String, PeerEvent)>,
     clip_tx: Option<mpsc::Sender<ClipReq>>,
     clip_tick: tokio::time::Interval,
+    /// LAN 信令状态。
     signal_state: String,
+    /// 云端信令状态（"" = 未启用）。
+    cloud_state: String,
 }
 
 impl HostSession {
@@ -471,6 +577,7 @@ impl HostSession {
             code_label: self.pairing.code_label(),
             token: self.pairing.token().to_string(),
             signal: self.signal_state.clone(),
+            cloud: self.cloud_state.clone(),
             peers,
         });
     }
@@ -547,10 +654,24 @@ impl HostSession {
         }
     }
 
+    /// 向一台设备发信令消息。`to` 是带来源前缀的内部设备 id；拆掉前缀后
+    /// 路由到对应的信令客户端（云端设备走云端信令，其余走 LAN）。
     fn signal_send(&self, to: &str, mut msg: Value) {
-        msg["to"] = json!(to);
-        let signal = self.signal.clone();
-        tokio::spawn(async move { signal.send(msg).await });
+        let (src, peer) = split_device_id(to);
+        msg["to"] = json!(peer);
+        match src {
+            SRC_CLOUD => {
+                if let Some(cloud) = self.cloud.clone() {
+                    tokio::spawn(async move { cloud.send(msg).await });
+                } else {
+                    log::warn!("[remote] 云端信令未启用，丢弃一条发往 {to} 的消息");
+                }
+            }
+            _ => {
+                let signal = self.signal.clone();
+                tokio::spawn(async move { signal.send(msg).await });
+            }
+        }
     }
 
     async fn run(mut self) {
@@ -658,38 +779,71 @@ impl HostSession {
 
     async fn on_signal_event(&mut self, ev: SignalEvent) {
         match ev {
-            SignalEvent::Welcome { peers, .. } => {
-                self.signal_state = "online".into();
-                self.note("signal", "信令已连接");
+            SignalEvent::Welcome { src, peers, .. } => {
+                let label = if src == SRC_CLOUD {
+                    self.cloud_state = "online".into();
+                    "云端信令已连接"
+                } else {
+                    self.signal_state = "online".into();
+                    "局域网信令已连接"
+                };
+                self.note("signal", label);
                 for peer in peers {
                     if peer.id != super::signal_core::HOST_ID {
-                        self.add_device(peer).await;
+                        let mut p = peer;
+                        p.id = format!("{src}:{}", p.id);
+                        self.add_device(p).await;
                     }
                 }
                 self.publish_status();
             }
-            SignalEvent::Joined { peer } => self.add_device(peer).await,
-            SignalEvent::Left { id } => {
+            SignalEvent::Joined { src, mut peer } => {
+                peer.id = format!("{src}:{}", peer.id);
+                self.add_device(peer).await;
+            }
+            SignalEvent::Left { src, id } => {
+                let id = format!("{src}:{id}");
                 if self.devices.contains_key(&id) {
                     self.end_device(&id, "").await;
                 }
             }
-            SignalEvent::Message { from, msg } => self.on_signal_message(&from, msg).await,
-            SignalEvent::ServerError { code, message } => {
-                self.note("signal", &format!("信令错误：{code} {message}"));
+            SignalEvent::Message { src, from, msg } => {
+                let from = format!("{src}:{from}");
+                self.on_signal_message(&from, msg).await;
             }
-            SignalEvent::Closed { code } => {
-                self.signal_state = if code == 4001 {
+            SignalEvent::ServerError { src, code, message } => {
+                let where_ = if src == SRC_CLOUD { "云端信令" } else { "信令" };
+                self.note("signal", &format!("{where_}错误：{code} {message}"));
+            }
+            SignalEvent::Closed { src, code } => {
+                // 只断这条信令上的设备：另一条（LAN 或云端）不受影响
+                let state = if code == 4001 {
                     "conflict".into()
                 } else {
                     "connecting".into()
                 };
-                if code == 4001 {
-                    self.note("signal", "信令：宿主位置被占用（另一个宿主在同一个房间）");
-                } else if code != 0 {
-                    self.note("signal", &format!("信令断开（code {code}），两秒后重连"));
+                let (where_, is_cloud) = if src == SRC_CLOUD {
+                    ("云端信令", true)
+                } else {
+                    ("信令", false)
+                };
+                if is_cloud {
+                    self.cloud_state = state;
+                } else {
+                    self.signal_state = state;
                 }
-                let ids: Vec<String> = self.devices.keys().cloned().collect();
+                if code == 4001 {
+                    self.note("signal", &format!("{where_}：宿主位置被占用（另一个宿主在同一个房间）"));
+                } else if code != 0 {
+                    self.note("signal", &format!("{where_}断开（code {code}），两秒后重连"));
+                }
+                let prefix = format!("{src}:");
+                let ids: Vec<String> = self
+                    .devices
+                    .keys()
+                    .filter(|k| k.starts_with(&prefix))
+                    .cloned()
+                    .collect();
                 for id in ids {
                     self.end_device(&id, "").await;
                 }
@@ -822,10 +976,35 @@ impl HostSession {
         let ice = self.ice_servers(ticketed);
         match rt::create_peer(&self.api, ice.clone(), evs).await {
             Ok(mut worker) => {
-                let track = worker.video();
+                let mut track = worker.video();
                 let mut dev = Device::new(id.clone(), peer.name.clone(), ticketed, pair_conn);
                 // 先建 offer（拿到指纹后再登记连接超时）
-                match worker.make_offer().await {
+                let mut offer_result = worker.make_offer().await;
+                // 免费公共 TURN 偶发分配失败：收集完成却没有 relay 候选。此时
+                // offer 还没发出去，重建一次 PeerConnection（= 重开一次分配）
+                // 不违反协议 v2 的一次 offer 约束。只重试一次；仍失败就继续
+                //（srflx/host 直连路径仍在，有票连接只是少了 relay 兜底）。
+                if offer_result.is_ok() && ice.iter().any(|s| s.urls.iter().any(|u| u.starts_with("turn")))
+                    && !worker.has_relay_after_gather(3000).await
+                {
+                    self.note(
+                        "device",
+                        "TURN 中继候选缺席（分配可能失败），重建连接重试一次",
+                    );
+                    worker.close().await;
+                    let evs = spawn_peer_forwarder(id.clone(), self.shared_peer_tx.clone());
+                    match rt::create_peer(&self.api, ice.clone(), evs).await {
+                        Ok(mut w2) => {
+                            offer_result = w2.make_offer().await;
+                            track = w2.video();
+                            worker = w2;
+                        }
+                        Err(e) => {
+                            log::warn!("[remote] TURN 重试重建失败：{e}");
+                        }
+                    }
+                }
+                match offer_result {
                     Ok(sdp) => {
                         if std::env::var("PIXIE_REMOTE_SDP_DUMP").is_ok() {
                             // 排障钩子：宿主 offer 落盘，便于对照协商参数。
@@ -1593,7 +1772,11 @@ impl HostSession {
         self.router.release_all().await;
         self.injector.shutdown().await;
         self.signal.stop().await;
+        if let Some(cloud) = &self.cloud {
+            cloud.stop().await;
+        }
         self.signal_state = "stopped".into();
+        self.cloud_state = "stopped".into();
         let _ = self.status_tx.send(HostStatus {
             running: false,
             ..self.status_tx.borrow().clone()
@@ -1607,6 +1790,7 @@ impl HostSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote::signal_core;
 
     fn make_device(
         id: &str,
@@ -1696,5 +1880,86 @@ mod tests {
     fn display_name_falls_back_to_id() {
         let d = make_device("pxyz99", false, false, None);
         assert_eq!(d.display_name(), "手机 xyz99");
+    }
+
+    #[test]
+    fn ws_base_scheme_conversion() {
+        assert_eq!(
+            ws_base("https://p2ps.1forgen.site"),
+            "wss://p2ps.1forgen.site"
+        );
+        assert_eq!(ws_base("http://192.168.1.3:18990"), "ws://192.168.1.3:18990");
+        assert_eq!(ws_base("https://p2ps.1forgen.site/"), "wss://p2ps.1forgen.site");
+    }
+
+    #[test]
+    fn cloud_signal_url_shape_and_fresh_credentials() {
+        let cfg = CloudSignalConfig {
+            base: "https://p2ps.1forgen.site".into(),
+            room: "apsyusct5qfaxmnd".into(),
+            name: "MacBook Pro".into(),
+            service_key: "test-service-key-0123456789".into(),
+        };
+        let url = cfg.signal_url();
+        let u = url::Url::parse(&url).expect("parse");
+        assert_eq!(u.scheme(), "wss");
+        assert_eq!(u.host_str(), Some("p2ps.1forgen.site"));
+        assert_eq!(u.path(), "/signal");
+        let q: std::collections::HashMap<String, String> = u
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(q.get("r").map(String::as_str), Some("apsyusct5qfaxmnd"));
+        assert_eq!(q.get("role").map(String::as_str), Some("host"));
+        assert_eq!(q.get("v").map(String::as_str), Some("2"));
+        assert_eq!(q.get("name").map(String::as_str), Some("MacBook Pro")); // query_pairs 已解码
+        // h 与「当前时间窗 + 同一密钥」独立派生的值一致
+        let window = signal_core::time_window(unix_ms());
+        let expected_h = signal_core::derive_host_credential(
+            "test-service-key-0123456789",
+            "apsyusct5qfaxmnd",
+            window,
+        );
+        assert_eq!(q.get("h").map(String::as_str), Some(expected_h.as_str()));
+        assert_eq!(q.get("h").map(|s| s.len()), Some(43));
+        assert!(!url.contains("test-service-key"), "service key 决不能出现在 URL 里");
+    }
+
+    #[test]
+    fn cloud_pair_url_has_guest_and_token() {
+        let cfg = CloudSignalConfig {
+            base: "https://p2ps.1forgen.site".into(),
+            room: "apsyusct5qfaxmnd".into(),
+            name: "MacBook Pro".into(),
+            service_key: "test-service-key-0123456789".into(),
+        };
+        let url = cfg.pair_url("AbCdEfGhIjKlMnOpQrStUv");
+        let u = url::Url::parse(&url).expect("parse");
+        assert_eq!(u.scheme(), "https");
+        assert_eq!(u.path(), "/pair");
+        let q: std::collections::HashMap<String, String> = u
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(q.get("r").map(String::as_str), Some("apsyusct5qfaxmnd"));
+        assert_eq!(q.get("k").map(String::as_str), Some("AbCdEfGhIjKlMnOpQrStUv"));
+        let window = signal_core::time_window(unix_ms());
+        let expected_g = signal_core::derive_guest_credential(
+            "test-service-key-0123456789",
+            "apsyusct5qfaxmnd",
+            window,
+        );
+        assert_eq!(q.get("g").map(String::as_str), Some(expected_g.as_str()));
+        assert_eq!(q.get("g").map(|s| s.len()), Some(16));
+        assert!(!url.contains("test-service-key"), "service key 决不能出现在配对链接里");
+    }
+
+    #[test]
+    fn split_device_id_routes_by_prefix() {
+        assert_eq!(split_device_id("cloud:pab12"), ("cloud", "pab12"));
+        assert_eq!(split_device_id("lan:pab12"), ("lan", "pab12"));
+        assert_eq!(split_device_id("pab12"), ("lan", "pab12"));
+        // 前缀恰好是普通 peer id 的一部分时不能误切
+        assert_eq!(split_device_id("cloudy"), ("lan", "cloudy"));
     }
 }

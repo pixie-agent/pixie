@@ -46,6 +46,11 @@ pub fn open_remote_view(app: &AppHandle, url: &str) -> Result<(), String> {
     builder
         .build()
         .map_err(|e| format!("failed to open remote view window: {e}"))?;
+    // 新窗口置前：查看页的输入排空走 requestAnimationFrame，被遮挡的窗口里
+    // rAF 暂停，排队的输入永远发不出去（冒烟时 moves 一直 0 的原因）。
+    if let Some(win) = app.get_webview_window(WINDOW_LABEL) {
+        let _ = win.set_focus();
+    }
     Ok(())
 }
 
@@ -101,7 +106,7 @@ fn init_script(m0: bool) -> String {
   const report = (o) => {
     try {
       const line = Object.assign({ t: Date.now(), url: location.href }, o);
-      if (['ice', 'local-cands', 'video', 'page-status', 'vstat', 'input'].includes(o.kind)) delete line.url; // 日志插件截断：短报告不带 url
+      if (['ice', 'local-cands', 'video', 'page-status', 'vstat', 'input', 'm0-move'].includes(o.kind)) delete line.url; // 日志插件截断：短报告不带 url
       invoke('plugin:remote-bridge|remote_m0_report', { line: JSON.stringify(line) });
     } catch (e) { ipcDead = true; document.title = 'M0-IPC-ERR ' + String(e && e.message || e).slice(0, 160); }
   };
@@ -109,6 +114,20 @@ fn init_script(m0: bool) -> String {
     .catch((e) => { ipcDead = true; document.title = 'M0-IPC-REJ ' + String(e && e.message || e).slice(0, 160); });
   if (ipcDead) return;
   report({ kind: 'page-load' });
+  // rAF 回退：被遮挡/不可见的窗口里 WKWebView 暂停 requestAnimationFrame，
+  // view.js 的输入排空（schedule→rAF→flush）会永远挂着——合成事件被页面收下了
+  //（window 监听器确认触发）却永远发不出去。包一层：原生 rAF 250ms 没跑就用
+  // setTimeout 兜底（只在 M0 调试脚本里有；release 构建不注入这段）。
+  try {
+    const nativeRAF = window.requestAnimationFrame.bind(window);
+    window.requestAnimationFrame = (cb) => {
+      let ran = false;
+      const wrapped = (t) => { ran = true; cb(t); };
+      const id = nativeRAF(wrapped);
+      setTimeout(() => { if (!ran) { ran = true; try { cb(performance.now()); } catch (e) {} } }, 250);
+      return id;
+    };
+  } catch (e) { report({ kind: 'raf-wrap-error', message: String(e && e.message).slice(0, 100) }); }
   // ICE 诊断（排障用）：包一层 RTCPeerConnection，setLocalDescription 后统计本地 SDP 里的候选类型，
   // 周期上报里带 iceConnectionState / connectionState / 候选计数。
   try {
@@ -140,6 +159,9 @@ fn init_script(m0: bool) -> String {
     }
   } catch (e) { report({ kind: 'pc-wrap-error', message: String(e) }); }
   window.addEventListener('error', (e) => report({ kind: 'page-error', message: String(e.message || '').slice(0, 200) }));
+  // 合成事件探针：window 上能收到 mousemove 吗（与页面自己的监听互不干扰）
+  window.__m0probe = 0;
+  window.addEventListener('mousemove', () => { window.__m0probe += 1; });
   let moves = 0;
   const timer = setInterval(() => {
     const v = document.querySelector('video');
@@ -166,18 +188,43 @@ fn init_script(m0: bool) -> String {
     }
     try {
       const st = window.__view && window.__view.state();
-      if (st && st.counters) report({ kind: 'input', c: JSON.stringify(st.counters) });
+      if (st && st.counters) report({ kind: 'input', c: JSON.stringify(st.counters),
+        gate: { paired: st.paired, inputOpen: st.inputOpen, viewOnly: st.viewOnly, control: st.control, dropped: st.droppedInputs, raf: (typeof requestAnimationFrame === 'function') ? 1 : 0 } });
     } catch (e) {}
-    if (v && v.videoWidth > 0 && moves < 3) {
-      moves += 1;
-      const r = v.getBoundingClientRect();
-      const x = r.left + r.width * (0.4 + 0.1 * moves);
-      const y = r.top + r.height / 2;
-      for (const target of [v, document]) {
-        target.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, movementX: 4, buttons: 0 }));
-        target.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, view: window, pointerType: 'mouse', clientX: x, clientY: y, movementX: 4, buttons: 0, isPrimary: true }));
+    try {
+      const st = window.__view && window.__view.state();
+      const cnt = st && st.counters;
+      const ok = cnt && (cnt.moves > 0 || cnt.buttons > 0);
+      if (v && v.videoWidth > 0 && moves < 8 && !ok) {
+        moves += 1;
+        const r = v.getBoundingClientRect();
+        const x = r.left + r.width * 0.5;
+        const y = r.top + r.height / 2;
+        const opts = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, movementX: 4, buttons: 0 };
+        let err = '';
+        for (const target of [v, document, window]) {
+          try { target.dispatchEvent(new MouseEvent('mousemove', opts)); } catch (e2) { err += 'M:' + String(e2 && e2.message).slice(0, 60); }
+          try { target.dispatchEvent(new PointerEvent('pointermove', Object.assign({ pointerType: 'mouse', isPrimary: true }, opts))); } catch (e2) { err += 'P:' + String(e2 && e2.message).slice(0, 60); }
+        }
+        // 公网站点上的 view.js 是旧版：悬停（没按键）不发移动。从第 2 次尝试起
+        // 追加一次合成按下+抬起（DEV_SAFE 下注入器是 dry-run，事件构造但不投递，
+        // 对系统无任何真实点击），让 DC 输入出口在两种页面版本上都得到验证。
+        let clicked = false;
+        if (moves >= 2) {
+          try {
+            v.dispatchEvent(new MouseEvent('mousedown', Object.assign({}, opts, { button: 0, buttons: 1, detail: 1 })));
+            clicked = true;
+            setTimeout(() => {
+              try {
+                v.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, opts, { button: 0, buttons: 0 })));
+              } catch (e3) {}
+            }, 120);
+          } catch (e2) { err += 'D:' + String(e2 && e2.message).slice(0, 60); }
+        }
+        report({ kind: 'm0-move', x: Math.round(x), y: Math.round(y), n: moves, probe: window.__m0probe, rw: Math.round(r.width), inside: (x >= r.left && x <= r.right), err, clicked: clicked,
+          vis: document.visibilityState, focus: document.hasFocus() });
       }
-    }
+    } catch (e) {}
   }, 3000);
 })();
 "#;
@@ -211,17 +258,28 @@ pub fn host_autostart_from_env(app: &AppHandle) {
                 return;
             }
         };
-        let pair = info
-            .get("pairUrl")
+        // 云端信令启用时直接开公网控制页（页面连自己 origin 的 wss 信令，g 准入
+        // + k 配对）；没启用才走同机 LAN 回路（127.0.0.1 一定通，capability 放行）。
+        let cloud = info
+            .get("cloudPairUrl")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        if pair.is_empty() {
-            log::error!("[remote] autostart: empty pair url");
-            return;
-        }
-        // 同机回路走 127.0.0.1（回环一定通；capability 只放行回环 + 明确地址）
-        let view = super::view::self_hosted_view_url(&pair);
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let view = match cloud {
+            Some(u) => super::view::pair_to_view_url(&u),
+            None => {
+                let pair = info
+                    .get("pairUrl")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if pair.is_empty() {
+                    log::error!("[remote] autostart: empty pair url");
+                    return;
+                }
+                super::view::self_hosted_view_url(&pair)
+            }
+        };
         // 配对地址含令牌，日志里只说开了窗口、不打印地址
         log::info!("[remote] autostart: opening own controller window");
         if let Err(e) = open_remote_view(&handle, &view) {

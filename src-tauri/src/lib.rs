@@ -80,6 +80,12 @@ pub struct AppConfig {
     /// serialization when absent so a stale `null` never round-trips.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_agents: Option<serde_json::Value>,
+    /// 远程办公设置（TURN 中继覆盖 + 云端信令站点/服务密钥）。Frontend-owned
+    /// schema（`{ turn_url, turn_user, turn_password, cloud_url, signal_key }`），
+    /// 存为不透明 blob 原样 round-trip。`signal_key` 是派生凭据的本地秘密：
+    /// 不进 git / 文档 / 日志。空字段 = 用内置默认（免费公共 TURN / 公网信令站点）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_office: Option<serde_json::Value>,
 }
 
 /// Serde default for `AppConfig::rich_render` — the feature ships enabled.
