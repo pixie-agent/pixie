@@ -48,6 +48,9 @@ pub struct HostStatus {
     pub signal: String,
     /// 云端信令状态（"" = 未启用云端）
     pub cloud: String,
+    /// 是否允许对方控制（鼠标/键盘）。供设置页状态显示与开关用；
+    /// 之前没报给 UI，pair_info 写死 true，导致「关掉后回不来」。
+    pub control: bool,
     pub peers: Vec<PeerStatus>,
 }
 
@@ -441,6 +444,7 @@ pub fn spawn_host(cfg: HostConfig) -> Result<HostHandle, String> {
         running: true,
         room: cfg.room.clone(),
         signal: "connecting".into(),
+        control: cfg.control,
         ..Default::default()
     });
     let (event_tx, event_rx) = mpsc::channel(256);
@@ -579,6 +583,7 @@ impl HostSession {
             token: self.pairing.token().to_string(),
             signal: self.signal_state.clone(),
             cloud: self.cloud_state.clone(),
+            control: self.cfg.control,
             peers,
         });
     }
@@ -709,6 +714,7 @@ impl HostSession {
                         self.cfg.control = on;
                         self.router.set_control(on).await;
                         self.note("info", &format!("远程控制已{}", if on { "开启" } else { "暂停" }));
+                        self.publish_status();
                         self.broadcast_host_state().await;
                     }
                 },

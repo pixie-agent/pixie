@@ -632,7 +632,7 @@ pub async fn remote_host_pair_info() -> Result<serde_json::Value, String> {
         "codeLabel": status.code_label,
         "signal": status.signal,
         "cloud": status.cloud,
-        "control": true,
+        "control": status.control,
         "peers": status.peers,
         "pairUrl": url,
         "qrSvg": qr_svg,
