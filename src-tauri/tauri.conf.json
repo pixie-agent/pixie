@@ -6,8 +6,8 @@
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeDevCommand": "pnpm dev",
-    "beforeBuildCommand": "pnpm build"
+    "beforeDevCommand": "bash scripts/build-injector.sh && pnpm dev",
+    "beforeBuildCommand": "bash scripts/build-injector.sh && pnpm build"
   },
   "app": {
     "macOSPrivateApi": true,
@@ -39,6 +39,7 @@
     "active": true,
     "targets": "all",
     "createUpdaterArtifacts": true,
+    "externalBin": ["binaries/p2ps-injector"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

@@ -16,6 +16,24 @@ fn dev_safe() -> bool {
     std::env::var("PIXIE_REMOTE_DEV_SAFE").is_ok()
 }
 
+/// 注入器 sidecar 的默认路径：`PIXIE_REMOTE_INJECTOR` 显式指定优先；否则取
+/// 主程序同目录下的 `p2ps-injector`（tauri externalBin 的落盘位置——开发时在
+/// target/debug/，打包后在 .app/Contents/MacOS/）。找不到返回 None。
+fn default_injector_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("PIXIE_REMOTE_INJECTOR") {
+        if !p.trim().is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let sidecar = exe.parent()?.join(if cfg!(windows) {
+        "p2ps-injector.exe"
+    } else {
+        "p2ps-injector"
+    });
+    sidecar.is_file().then_some(sidecar)
+}
+
 // ── 剪贴板 ────────────────────────────────────────────────────────────────
 
 #[tauri::command]
@@ -368,9 +386,11 @@ pub async fn remote_host_start(app: AppHandle) -> Result<HostStatus, String> {
 
     // 验收红线：PIXIE_REMOTE_DEV_SAFE=1 时剪贴板一律关闭、注入一律 dry-run。
     let safe = dev_safe();
-    let injector_path = std::env::var("PIXIE_REMOTE_INJECTOR")
-        .ok()
-        .map(PathBuf::from);
+    // 注入器路径：环境变量优先，否则用打进包里的 sidecar（tauri externalBin 把
+    // binaries/p2ps-injector-<triple> 放到主程序同目录，见 scripts/build-injector.sh）。
+    // 都没有 = 输入注入不可用（协议里回 no injector）。生产默认真注入，
+    // DEV_SAFE=1 时 injector_dry_run 只构造事件不投递。
+    let injector_path = default_injector_path();
     let turn = resolve_turn(&app);
     if let Some(t) = &turn {
         // 中继 URL 可以进日志（无凭据）；用户名/密码绝不打印
