@@ -145,7 +145,9 @@ mod tests {
     #[test]
     fn self_hosted_link_uses_loopback() {
         assert_eq!(
-            self_hosted_view_url("http://192.168.1.7:18990/pair?r=apsyusct5qfaxmnd&k=AbCdEfGhIjKlMnOpQrStUv"),
+            self_hosted_view_url(
+                "http://192.168.1.7:18990/pair?r=apsyusct5qfaxmnd&k=AbCdEfGhIjKlMnOpQrStUv"
+            ),
             "http://127.0.0.1:18990/view?r=apsyusct5qfaxmnd&k=AbCdEfGhIjKlMnOpQrStUv"
         );
     }
@@ -167,6 +169,9 @@ mod tests {
             pair_to_view_url("http://127.0.0.1:18990/view?r=x&k=y"),
             "http://127.0.0.1:18990/view?r=x&k=y"
         );
-        assert_eq!(pair_to_view_url("http://127.0.0.1:18990/"), "http://127.0.0.1:18990/");
+        assert_eq!(
+            pair_to_view_url("http://127.0.0.1:18990/"),
+            "http://127.0.0.1:18990/"
+        );
     }
 }

@@ -591,7 +591,7 @@ mod tests {
         assert_eq!(e.code, "no-host");
         assert_eq!(e.close_code, CLOSE_NO_HOST);
         // 宿主：第二个进不来
-        let e = admit_peer(&[host.clone()], "host", false).unwrap_err();
+        let e = admit_peer(std::slice::from_ref(&host), "host", false).unwrap_err();
         assert_eq!(e.close_code, CLOSE_HOST_EXISTS);
         // 无票手机最多 4 个
         let phones: Vec<PeerSummary> = (0..4)

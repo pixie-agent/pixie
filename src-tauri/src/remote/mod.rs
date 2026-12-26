@@ -25,6 +25,8 @@
 
 pub mod clipboard;
 pub mod commands;
+#[cfg(test)]
+pub mod e2e;
 pub mod encoder;
 pub mod filex;
 pub mod host;

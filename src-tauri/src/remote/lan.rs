@@ -76,10 +76,12 @@ pub fn spawn_lan_server(cfg: LanConfig) -> (tokio::task::JoinHandle<()>, mpsc::R
             let port = cfg.want_port.saturating_add(delta);
             match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
                 Ok(l) => {
+                    // want_port=0 时内核分配临时端口：上报实际端口
+                    let actual = l.local_addr().map(|a| a.port()).unwrap_or(port);
                     bound = Some(l);
                     state
                         .bound_port
-                        .store(port, std::sync::atomic::Ordering::SeqCst);
+                        .store(actual, std::sync::atomic::Ordering::SeqCst);
                     break;
                 }
                 Err(_) => continue,

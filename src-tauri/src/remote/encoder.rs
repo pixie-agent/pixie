@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate};
 use openh264::formats::YUVSource;
+use tokio::sync::mpsc;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
 /// 一帧 YUV420 图案（实现 openh264 的 YUVSource）。
@@ -118,7 +119,9 @@ impl PatternSource {
 pub type TrackTable = Arc<Mutex<HashMap<String, Arc<TrackLocalStaticSample>>>>;
 
 /// 起视频泵：按 fps 生成/编码一帧，写给表里的每条轨。
-/// 编码器初始化失败（理论不该发生）就空转，只记日志。
+/// 生成+编码是阻塞活（openh264 同步压缩，一帧 720p 十几毫秒）：放专用
+/// 阻塞线程，不占 tokio worker——这个 runtime 还跑着 agent IPC 和 WebRTC。
+/// 编码帧经通道交给异步写轨任务；接收端消失（宿主停）时线程退出。
 pub fn spawn_video_pump(
     tracks: TrackTable,
     width: u32,
@@ -126,7 +129,9 @@ pub fn spawn_video_pump(
     fps: u32,
     use_screen: bool,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(4);
+    let frame_ms = Duration::from_millis((1000 / fps.max(1) as u64).max(1));
+    std::thread::spawn(move || {
         let mut encoder = match new_encoder() {
             Ok(e) => Some(e),
             Err(e) => {
@@ -150,12 +155,8 @@ pub fn spawn_video_pump(
         };
         let pattern = PatternSource::new(width, height);
         let started = Instant::now();
-        let mut tick =
-            tokio::time::interval(Duration::from_millis((1000 / fps.max(1) as u64).max(1)));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let duration = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
         loop {
-            tick.tick().await;
+            std::thread::sleep(frame_ms);
             let Some(enc) = encoder.as_mut() else {
                 continue;
             };
@@ -168,7 +169,6 @@ pub fn spawn_video_pump(
                 Some(_) => unreachable!(),
                 None => pattern.frame_at_ms(started.elapsed().as_millis() as u64),
             };
-            // 编码结果（借用编码器，不跨 await）先收进 Vec
             let data = match enc.encode(&yuv) {
                 Ok(stream) => stream.to_vec(),
                 Err(_) => {
@@ -179,6 +179,14 @@ pub fn spawn_video_pump(
             if data.is_empty() {
                 continue;
             }
+            if frame_tx.blocking_send(data).is_err() {
+                return; // 写轨任务没了：宿主已停
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let duration = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
+        while let Some(data) = frame_rx.recv().await {
             let snapshot: Vec<Arc<TrackLocalStaticSample>> = tracks
                 .lock()
                 .map(|t| t.values().cloned().collect())

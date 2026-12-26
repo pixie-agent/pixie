@@ -615,6 +615,13 @@ pub fn validate(v: &Value) -> ValidateOutcome {
                 index: index as u32,
             })
         }
+        "bye" => ValidateOutcome::Known(DcMessage::Bye {
+            reason: obj
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(|r| clean_label(r, 64))
+                .unwrap_or_default(),
+        }),
         _ => ValidateOutcome::Unknown,
     }
 }
@@ -627,14 +634,17 @@ fn truncate_str(v: Option<&Value>, max: usize) -> String {
         .collect()
 }
 
+fn b64url_charset_ok(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn srp_public_valid(s: &str) -> bool {
-    s.len() == 342
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    s.len() == 342 && b64url_charset_ok(s)
 }
 
 fn srp_proof_valid(s: &str) -> bool {
-    srp_public_valid(s) && s.len() == 43
+    s.len() == 43 && b64url_charset_ok(s)
 }
 
 // ── SDP 里的 DTLS 指纹（第 4 节）─────────────────────────────────────────

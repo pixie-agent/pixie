@@ -42,6 +42,7 @@ pub enum PeerCmd {
 }
 
 /// PeerConnection 回给宿主的事件。
+#[derive(Debug)]
 pub enum PeerEvent {
     Offer {
         sdp: String,
@@ -148,9 +149,15 @@ pub async fn create_peer(
             let ev = ev.clone();
             Box::pin(async move {
                 if let Some(c) = c {
-                    log::info!("[remote] local candidate: {} {} {}:{} ({} ...)",
-                        c.typ, c.protocol, c.address, c.port,
-                        &c.to_json().map(|i| i.candidate).unwrap_or_default()[..40.min(c.to_json().map(|i| i.candidate).unwrap_or_default().len())]);
+                    log::info!(
+                        "[remote] local candidate: {} {} {}:{} ({} ...)",
+                        c.typ,
+                        c.protocol,
+                        c.address,
+                        c.port,
+                        &c.to_json().map(|i| i.candidate).unwrap_or_default()
+                            [..40.min(c.to_json().map(|i| i.candidate).unwrap_or_default().len())]
+                    );
                     if let Ok(init) = c.to_json() {
                         let _ = ev.try_send(PeerEvent::Candidate {
                             candidate: init.candidate,
@@ -231,7 +238,164 @@ pub async fn create_peer(
     })
 }
 
+/// 控制端（answerer）侧的 PeerConnection：不建 DataChannel（由对端的 offer
+/// 带过来，on_data_channel 回调接管），不外发视频轨（收流）。其余与宿主一致。
+pub async fn create_peer_answerer(
+    api: &API,
+    ice_servers: Vec<RTCIceServer>,
+    events: mpsc::Sender<PeerEvent>,
+) -> Result<(PeerWorker, AnswererDc), String> {
+    let config = RTCConfiguration {
+        ice_servers,
+        ..Default::default()
+    };
+    let pc = Arc::new(
+        api.new_peer_connection(config)
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+
+    let ev = events.clone();
+    pc.on_ice_candidate(Box::new(
+        move |c: Option<webrtc::ice_transport::ice_candidate::RTCIceCandidate>| {
+            let ev = ev.clone();
+            Box::pin(async move {
+                if let Some(c) = c {
+                    if let Ok(init) = c.to_json() {
+                        let _ = ev.try_send(PeerEvent::Candidate {
+                            candidate: init.candidate,
+                            sdp_mid: init.sdp_mid,
+                            sdp_mline_index: init.sdp_mline_index,
+                        });
+                    }
+                }
+            })
+        },
+    ));
+
+    let ev2 = events.clone();
+    pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
+        let ev = ev2.clone();
+        Box::pin(async move {
+            let _ = ev.try_send(PeerEvent::ConnectionState {
+                state: s.to_string(),
+            });
+        })
+    }));
+
+    // 对端（宿主）建的 DataChannel 在这里出现
+    let dc_slot: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+    let ev3 = events.clone();
+    let slot_for_cb = dc_slot.clone();
+    pc.on_data_channel(Box::new(
+        move |dc: Arc<webrtc::data_channel::RTCDataChannel>| {
+            let ev = ev3.clone();
+            let slot = slot_for_cb.clone();
+            Box::pin(async move {
+                if dc.label() == INPUT_CHANNEL {
+                    let ev_open = ev.clone();
+                    let ev_msg = ev.clone();
+                    let ev_sig = ev.clone();
+                    dc.on_open(Box::new(move || {
+                        let ev = ev_open.clone();
+                        Box::pin(async move {
+                            let _ = ev.try_send(PeerEvent::DcOpen);
+                        })
+                    }));
+                    dc.on_message(Box::new(move |msg: DataChannelMessage| {
+                        let ev = ev_msg.clone();
+                        Box::pin(async move {
+                            if msg.is_string {
+                                if let Ok(text) = String::from_utf8(msg.data.to_vec()) {
+                                    let _ = ev.try_send(PeerEvent::DcMessage { text });
+                                }
+                            }
+                        })
+                    }));
+                    *slot.lock().await = Some(dc);
+                    let _ = ev_sig.try_send(PeerEvent::DcOpen); // on_open 有时不触发，双保险
+                }
+            })
+        },
+    ));
+
+    // 收流轨占位（不 add_track：answer 的方向由远端 offer 决定）
+    let video = Arc::new(TrackLocalStaticSample::new(
+        RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_H264.to_owned(),
+            ..Default::default()
+        },
+        "video".to_owned(),
+        "pixie-viewer".to_owned(),
+    ));
+
+    Ok((
+        PeerWorker {
+            pc,
+            video,
+            input: None,
+        },
+        AnswererDc { inner: dc_slot },
+    ))
+}
+
+/// 控制端侧的 DataChannel 发送句柄：宿主建的 "input" 通道在 on_data_channel
+/// 里出现并打开后才能发（PeerWorker 自身的 input 在 answerer 侧始终是 None）。
+#[derive(Clone)]
+pub struct AnswererDc {
+    inner: Arc<tokio::sync::Mutex<Option<Arc<RTCDataChannel>>>>,
+}
+
+impl AnswererDc {
+    /// 等通道出现并打开（最多 timeout），然后发一条文本帧。
+    pub async fn send_text(&self, text: &str, timeout: Duration) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let guard = self.inner.lock().await;
+            if let Some(dc) = guard.as_ref() {
+                if dc.ready_state() == RTCDataChannelState::Open {
+                    return dc
+                        .send_text(text.to_string())
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                }
+            }
+            drop(guard);
+            if tokio::time::Instant::now() >= deadline {
+                return Err("input channel not open".to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
 impl PeerWorker {
+    /// 控制端：set 远端 offer、建并 set 本地 answer，返回 answer SDP（含指纹）。
+    pub async fn answer_offer(&mut self, offer_sdp: String) -> Result<String, String> {
+        let mut offer = RTCSessionDescription::default();
+        offer.sdp_type = RTCSdpType::Offer;
+        offer.sdp = offer_sdp;
+        self.pc
+            .set_remote_description(offer)
+            .await
+            .map_err(|e| e.to_string())?;
+        let answer = self
+            .pc
+            .create_answer(None)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut local = RTCSessionDescription::default();
+        local.sdp_type = RTCSdpType::Answer;
+        local.sdp = answer.sdp.clone();
+        self.pc
+            .set_local_description(local)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(answer.sdp)
+    }
+
     /// 生成 offer 并开始收集候选（trickle）。
     pub async fn make_offer(&mut self) -> Result<String, String> {
         let offer = self
@@ -326,4 +490,3 @@ impl PeerWorker {
 pub fn dtls_fingerprint_of(sdp: &str) -> Option<String> {
     crate::remote::protocol::dtls_fingerprint(sdp)
 }
-

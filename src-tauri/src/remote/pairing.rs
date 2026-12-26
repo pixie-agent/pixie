@@ -110,6 +110,7 @@ pub enum ConfirmResult {
     Ignored,
 }
 
+#[derive(Clone)]
 pub struct Pairing {
     code: String,
     token: String,
@@ -463,7 +464,7 @@ mod tests {
             }
         }
         // 第 6 次 pair-start：locked + bye(pair-lockout)
-        let (a, a_pub) = phone_start(None);
+        let (_a, a_pub) = phone_start(None);
         let a_b64 = srp::base64url_encode(&srp::to_bytes(&a_pub, srp::PAD_BYTES).unwrap());
         match p.start(&mut conn, "code", &a_b64) {
             StartResult::Failed {
@@ -528,7 +529,7 @@ mod tests {
 
     #[test]
     fn code_label_groups_digits() {
-        let mut p = Pairing::new();
+        let p = Pairing::new();
         let code = p.code().to_string();
         assert_eq!(code.len(), 6);
         assert_eq!(p.code_label(), format!("{} {}", &code[..3], &code[3..]));

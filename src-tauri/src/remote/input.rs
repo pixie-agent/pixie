@@ -1313,9 +1313,6 @@ mod tests {
         fn new() -> Self {
             Self(Arc::new(AtomicU64::new(1_000_000)))
         }
-        fn now(&self) -> u64 {
-            self.0.load(Ordering::SeqCst)
-        }
         fn advance(&self, ms: u64) {
             self.0.fetch_add(ms, Ordering::SeqCst);
         }
@@ -1574,12 +1571,11 @@ mod tests {
             "{ops:?}"
         );
         // 设备被忘掉
-        assert!(t.r.devices.get("p1").is_none());
+        assert!(!t.r.devices.contains_key("p1"));
     }
 
     fn self_drain(t: &mut TestRouter, ops: &mut Vec<Op>) {
-        loop {
-            let Some(task) = t.r.next_task() else { break };
+        while let Some(task) = t.r.next_task() {
             ops.push(task.op.clone());
             t.r.inflight = Some((u64::MAX, task));
             finish_inject(&mut t.r, u64::MAX, Ok(()));
@@ -1655,8 +1651,7 @@ mod tests {
         t.r.flush_sync();
         let mut ops = Vec::new();
         // 第一次注入全部失败
-        loop {
-            let Some(task) = t.r.next_task() else { break };
+        while let Some(task) = t.r.next_task() {
             ops.push(task.op.clone());
             t.r.inflight = Some((u64::MAX, task));
             finish_inject(&mut t.r, u64::MAX, Err("boom".into()));
@@ -1668,8 +1663,7 @@ mod tests {
         t.clock.advance(RELEASE_RETRY_MS + 1);
         t.r.watchdog_tick();
         let before = ops.len();
-        loop {
-            let Some(task) = t.r.next_task() else { break };
+        while let Some(task) = t.r.next_task() {
             ops.push(task.op.clone());
             t.r.inflight = Some((u64::MAX, task));
             finish_inject(&mut t.r, u64::MAX, Ok(()));

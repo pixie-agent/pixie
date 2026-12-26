@@ -77,6 +77,12 @@ pub struct HostConfig {
     /// 已带全部查询参数的信令 URL。
     pub signal_url: String,
     pub display: DisplayGeom,
+    /// 配对码/令牌（调用方持有同一份，令 QR 链接与 SRP 密码一致——否则
+    /// 信令层过的票据和 DC 层配对的密码来自两次随机，永远对不上）。
+    pub pairing: Pairing,
+    /// LAN 票据的共享槽位：rotate 时会话侧更新它，LAN 网关的校验闭包读它，
+    /// 这样换码后旧票据失效、新票据可用。
+    pub ticket_slot: Option<Arc<std::sync::RwLock<String>>>,
     /// 剪贴板扩展是否可用（验收测试要关：红线是不动系统剪贴板）。
     pub clipboard: bool,
     /// 是否接受 hello 里的 clipboardPush 请求（9.5）。
@@ -355,7 +361,7 @@ pub fn spawn_host(cfg: HostConfig) -> Result<HostHandle, String> {
     let (event_tx, event_rx) = mpsc::channel(256);
     let (cmd_tx, cmd_rx) = mpsc::channel::<HostCmd>(16);
 
-    let pairing = Pairing::new();
+    let pairing = cfg.pairing.clone();
     let (sig_ev_tx, sig_ev_rx) = mpsc::channel(256);
     let signal = super::signal::spawn_signal_client(cfg.signal_url.clone(), sig_ev_tx);
 
@@ -567,6 +573,12 @@ impl HostSession {
                     None | Some(HostCmd::Stop) => break,
                     Some(HostCmd::RotateSecret) => {
                         self.pairing.reset();
+                        if let Some(slot) = &self.cfg.ticket_slot {
+                            let t = super::signal_core::ticket_for(self.pairing.token());
+                            if let Ok(mut w) = slot.write() {
+                                *w = t;
+                            }
+                        }
                         self.note("info", "配对码与令牌已更换，旧的立即失效");
                         self.event(HostEvent::CodeChanged { label: self.pairing.code_label() });
                         self.publish_status();
@@ -1647,7 +1659,7 @@ mod tests {
         a.pair_started_at_ms = Some(unix_ms());
         devices.insert("paaaa1".into(), a);
         // 保护期外、更早
-        let mut b = make_device(
+        let b = make_device(
             "pbbbb2",
             false,
             false,

@@ -322,8 +322,11 @@ pub async fn remote_host_start(app: AppHandle) -> Result<HostStatus, String> {
     }
     let room = new_room_id();
     let credential = new_host_credential();
-    let token = super::pairing::Pairing::new().token().to_string();
+    // 一份 Pairing 三处共用：宿主 SRP 密码、QR 链接令牌、LAN 票据。
+    let pairing = super::pairing::Pairing::new();
+    let token = pairing.token().to_string();
     let ticket = ticket_for(&token);
+    let ticket_slot = Arc::new(std::sync::RwLock::new(ticket.clone()));
     let name = std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "Pixie Host".to_string());
@@ -338,8 +341,11 @@ pub async fn remote_host_start(app: AppHandle) -> Result<HostStatus, String> {
         host_name: name.clone(),
         want_port,
         verify_ticket: {
-            let t = ticket.clone();
-            Arc::new(move |presented: &str| constant_time_equal(presented, &t))
+            let slot = ticket_slot.clone();
+            Arc::new(move |presented: &str| {
+                let current = slot.read().map(|w| w.clone()).unwrap_or_default();
+                constant_time_equal(presented, &current)
+            })
         },
     });
     let lan_port = port_rx.recv().await.unwrap_or(0);
@@ -378,6 +384,8 @@ pub async fn remote_host_start(app: AppHandle) -> Result<HostStatus, String> {
         turn,
         signal_url,
         display: display_geom(&app),
+        pairing,
+        ticket_slot: Some(ticket_slot),
         clipboard: !safe,
         clipboard_push: !safe,
         files: true,
