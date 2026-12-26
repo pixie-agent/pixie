@@ -15,7 +15,6 @@
 //!   500ms 看门狗按 1s 间隔补发；辅助进程重启后按账本补发 release-held。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
@@ -1065,7 +1064,7 @@ fn finish_inject(r: &mut Router, id: u64, result: Result<(), String>) {
                 if !gone {
                     if let Some(s) = r.devices.get_mut(&device) {
                         s.retry.push(RetryItem {
-                            op: Self_release_op_for(*map, key),
+                            op: self_release_op_for(*map, key),
                             map: *map,
                             key: key.clone(),
                             entry: *entry,
@@ -1080,14 +1079,14 @@ fn finish_inject(r: &mut Router, id: u64, result: Result<(), String>) {
 }
 
 /// 与 Router::release_op_for 相同的映射（自由函数版，给回执处理用）。
-fn Self_release_op_for(map: MapKind, key: &str) -> Op {
+fn self_release_op_for(map: MapKind, key: &str) -> Op {
     Router::release_op_for(map, key)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-        use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     /// 测试用时钟：手动推进的毫秒计数。
     struct Clock(Arc<AtomicU64>);

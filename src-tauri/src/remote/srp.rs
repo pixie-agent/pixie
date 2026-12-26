@@ -6,7 +6,7 @@
 // 混进会话密钥（channel binding），中间人转发证明对不上。
 
 use num_bigint::BigUint;
-use num_traits::{One, Zero};
+use num_traits::Zero;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
@@ -102,7 +102,7 @@ fn verifier(n: &BigUint, g: u32, salt: &[u8], identity: &str, password: &str) ->
 }
 
 /// u = H(PAD(A) | PAD(B))
-fn scramble(n: &BigUint, a: &BigUint, b: &BigUint) -> BigUint {
+fn scramble(_n: &BigUint, a: &BigUint, b: &BigUint) -> BigUint {
     let pa = to_bytes(a, PAD_BYTES).expect("A fits");
     let pb = to_bytes(b, PAD_BYTES).expect("B fits");
     from_bytes(&sha256(&[&pa, &pb]))
@@ -115,7 +115,7 @@ fn valid_public(n: &BigUint, value: &BigUint) -> bool {
 /// 宿主：S = (A · v^u)^b mod N
 fn server_secret(
     n: &BigUint,
-    g: u32,
+    _g: u32,
     v: &BigUint,
     b: &BigUint,
     b_pub: &BigUint,
@@ -148,7 +148,7 @@ fn client_secret(
 }
 
 /// K = H(PAD(S) | binding)
-fn session_key(n: &BigUint, s: &BigUint, binding: &[u8]) -> [u8; 32] {
+fn session_key(_n: &BigUint, s: &BigUint, binding: &[u8]) -> [u8; 32] {
     let mut buf = to_bytes(s, PAD_BYTES).expect("S fits");
     buf.extend_from_slice(binding);
     sha256(&[&buf])

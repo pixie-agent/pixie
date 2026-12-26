@@ -4,8 +4,7 @@
 //
 // Rust 侧的实现比 JS 简单：字符串本来就是 UTF-8，不存在落单代理项，JSON 解析时已排除。
 
-use serde::ser::SerializeMap;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 use serde_json::Value;
 
 pub const PROTOCOL: u32 = 2;

@@ -1,1 +1,198 @@
-//! Placeholder during scaffolding; filled in by the remote-office build-out.
+//! 信令 WebSocket 客户端（p2p-screen `src/main/signal-server.js` 客户端侧的 Rust 版）。
+//!
+//! 连 `ws(s)://…/signal?r=<房间>&role=host&h=<凭据>&v=2&name=<名称>`，断线自动重连；
+//! 出站限速 100 条/秒；空闲时每 30 秒发一次 ping（服务端 120 秒没动静会踢人）。
+
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+use crate::remote::signal_core::{handle_client_message, message_too_big, RateState, PeerSummary};
+
+/// 信令 → 宿主会话的事件。
+#[derive(Debug)]
+pub enum SignalEvent {
+    Welcome { id: String, peers: Vec<PeerSummary> },
+    Joined { peer: PeerSummary },
+    Left { id: String },
+    /// 服务端转发来的带 from 的消息（answer / candidate / bye）。
+    Message { from: String, msg: Value },
+    /// 服务端的 error 消息。
+    ServerError { code: String, message: String },
+    /// 连接关闭（带服务端 close code；0 = 本地发起）。
+    Closed { code: u16 },
+}
+
+pub enum SignalCmd {
+    Send(Value),
+    /// 关闭并不再重连。
+    Stop,
+}
+
+#[derive(Clone)]
+pub struct SignalClient {
+    tx: mpsc::Sender<SignalCmd>,
+}
+
+impl SignalClient {
+    pub async fn send(&self, msg: Value) {
+        let _ = self.tx.send(SignalCmd::Send(msg)).await;
+    }
+
+    /// 关闭连接且不再重连（宿主停止时用）。
+    pub async fn stop(&self) {
+        let _ = self.tx.send(SignalCmd::Stop).await;
+    }
+}
+
+/// 起一个信令客户端任务。url 已带全部查询参数。
+pub fn spawn_signal_client(url: String, events: mpsc::Sender<SignalEvent>) -> SignalClient {
+    let (tx, rx) = mpsc::channel::<SignalCmd>(256);
+    tokio::spawn(signal_loop(url, rx, events));
+    SignalClient { tx }
+}
+
+async fn signal_loop(url: String, mut cmd_rx: mpsc::Receiver<SignalCmd>, events: mpsc::Sender<SignalEvent>) {
+    loop {
+        match run_connection(&url, &mut cmd_rx, &events).await {
+            Ok(()) => return, // Stop 命令
+            Err(closed_code) => {
+                // 服务端主动关闭：上报，然后重连（宿主位置被占时也重试）
+                let _ = events.send(SignalEvent::Closed { code: closed_code }).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// 一条连接的生命周期。返回 Ok 表示主动停止；返回 Err(code) 表示连接被关闭。
+async fn run_connection(
+    url: &str,
+    cmd_rx: &mut mpsc::Receiver<SignalCmd>,
+    events: &mpsc::Sender<SignalEvent>,
+) -> Result<(), u16> {
+    let (ws, _resp) = connect_async(url).await.map_err(|_| 0u16)?;
+    log::info!("[remote] 信令已连接：{}", sanitize_url(url));
+    let (mut sink, mut stream) = ws.split();
+    let mut rate = RateState::default();
+    let mut last_seen = std::time::Instant::now();
+    let mut ping = tokio::time::interval(Duration::from_secs(30));
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    // welcome 之前先等第一条服务端消息
+    loop {
+        tokio::select! {
+            _ = ping.tick() => {
+                // 空闲保活
+                if last_seen.elapsed() > Duration::from_secs(25) {
+                    let _ = sink.send(Message::Text(r#"{"type":"ping"}"#.into())).await;
+                }
+                if last_seen.elapsed() > Duration::from_secs(130) {
+                    return Err(crate::remote::signal_core::CLOSE_IDLE);
+                }
+            }
+            cmd = cmd_rx.recv() => match cmd {
+                None | Some(SignalCmd::Stop) => {
+                    let _ = sink.send(Message::Close(None)).await;
+                    return Ok(());
+                }
+                Some(SignalCmd::Send(msg)) => {
+                    let now = now_ms();
+                    if !rate.allow(now, crate::remote::signal_core::RATE_MESSAGES_PER_SECOND, crate::remote::signal_core::RATE_WINDOW_MS) {
+                        log::warn!("[remote] 信令出站限速触发，丢弃一条消息");
+                        continue;
+                    }
+                    let text = msg.to_string();
+                    if message_too_big(&text) {
+                        log::warn!("[remote] 信令消息超过 64KiB，丢弃");
+                        continue;
+                    }
+                    last_seen = std::time::Instant::now();
+                    let _ = sink.send(Message::Text(text.into())).await;
+                }
+            },
+            msg = stream.next() => match msg {
+                None | Some(Err(_)) => return Err(0),
+                Some(Ok(Message::Text(text))) => {
+                    last_seen = std::time::Instant::now();
+                    let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+                    match v.get("type").and_then(Value::as_str) {
+                        Some("welcome") => {
+                            let peers = v.get("peers").and_then(Value::as_array).map(|a| {
+                                a.iter().map(peer_from_value).flatten().collect::<Vec<_>>()
+                            }).unwrap_or_default();
+                            let id = v.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                            let _ = events.send(SignalEvent::Welcome { id, peers }).await;
+                        }
+                        Some("joined") => {
+                            if let Some(peer) = v.get("peer").and_then(peer_from_value) {
+                                let _ = events.send(SignalEvent::Joined { peer }).await;
+                            }
+                        }
+                        Some("left") => {
+                            let id = v.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                            let _ = events.send(SignalEvent::Left { id }).await;
+                        }
+                        Some("error") => {
+                            let code = v.get("code").and_then(Value::as_str).unwrap_or("").to_string();
+                            let message = v.get("message").and_then(Value::as_str).unwrap_or("").to_string();
+                            let _ = events.send(SignalEvent::ServerError { code, message }).await;
+                        }
+                        Some("pong") => {}
+                        _ => {
+                            // 带 from 的转发消息交给 handle_client_message 校验过的路径之外：
+                            // 服务端已保证 from 存在
+                            if let Some(from) = v.get("from").and_then(Value::as_str) {
+                                let _ = events.send(SignalEvent::Message { from: from.to_string(), msg: v }).await;
+                            }
+                        }
+                    }
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    return Err(frame.map(|f| u16::from(f.code)).unwrap_or(0));
+                }
+                Some(Ok(_)) => {}
+            },
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn peer_from_value(v: &Value) -> Option<PeerSummary> {
+    Some(PeerSummary {
+        id: v.get("id").and_then(Value::as_str)?.to_string(),
+        name: v.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+        ticket: v.get("ticket").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+/// 日志用：隐去凭据参数。
+fn sanitize_url(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(u) => {
+            let mut u = u;
+            let _ = u.set_query(None);
+            let params: Vec<String> = url.split('?').nth(1).map(|q| {
+                q.split('&').filter_map(|kv| {
+                    let (k, v) = kv.split_once('=')?;
+                    let v = if k == "h" { "<redacted>" } else { v };
+                    Some(format!("{k}={v}"))
+                }).collect::<Vec<_>>()
+            }).unwrap_or_default();
+            if params.is_empty() { u.to_string() } else { format!("{}?{}", u, params.join("&")) }
+        }
+        Err(_) => "<url>".to_string(),
+    }
+}
+
+/// 处理一条服务端转发的房间消息（宿主视角）：转发规则来自 signal_core。
+/// 这个函数只给 lan.rs 的房间侧用（服务端动作）；客户端收到什么就发什么。
+pub fn server_action_for(peers: &[PeerSummary], from: &str, msg: &Value) -> crate::remote::signal_core::ServerAction {
+    handle_client_message(peers, from, msg)
+}
