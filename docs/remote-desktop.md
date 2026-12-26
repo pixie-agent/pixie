@@ -339,7 +339,7 @@ p2p-screen v2 经独立安全审查后的设计（宿主凭据、SRP 配对、DT
 
 ---
 
-## 11. 实现状态与验证记录（2026-12-27，M2 第一轮交付）
+## 11. 实现状态与验证记录（2026-12-27，M2 第二轮交付）
 
 ### 11.1 已落地（ Pixie 桌面，分支 `white1or1black/pixie-remote`）
 
@@ -373,15 +373,28 @@ ICE 能连之后，同机冒烟连环抓出 **5 个真问题**（每一个都会
 
 配套排障工具（保留，全部 dev-only）：M0 注入脚本里加了 `local-cands`/`ice-state`/`gather-done`/`vstat`(getStats bytesReceived/framesDecoded)/`input`(页面发送计数) 上报与 RTCPeerConnection 包装；宿主侧 `PIXIE_REMOTE_SDP_DUMP=1` 把双向 SDP 落盘。区分「包没到」与「包不可解码」靠的就是 vstat 的 bytes 与 frames 两个数。
 
-### 11.4 诚实清单：已验 / 未验
+### 11.4 第二轮补齐的四块硬缺口（2026-12-27 上午，commit 3fbce28 / ae65166 / 注入器一轮）
 
-已验证：协议与配对全链路（Rust↔Rust e2e，含通道绑定 m2 校验）；输入路由与限流回执；LAN 信令房间/票据/候选转发；内嵌 /view 资产与 CSP 与 p2p-screen 逐字节一致；pair→view 链接转换；**WKWebView 控制端 ↔ 本机 Rust 宿主全链路（经 Jami TURN 中继）：配对、实时 1080p 视频解码、输入出站（见 11.3）**；视频轨占位画面路径（e2e 里轨道建立）。
+1. **云端信令（宿主默认挂公网）**：`HostConfig.cloud_signal` 存在时宿主同时开 LAN + 云端两条信令（同一房间/凭据体系），设备 id 用 `lan:` / `cloud:` 前缀路由回各自的信令通道；30 天窗口轮换时 URL 工厂重算 host 凭据（对齐 p2p-screen `refreshCredentials` 语义）。默认云基址 `https://p2ps.1forgen.site`，serviceKey 从 `PIXIE_REMOTE_SIGNAL_KEY` 或设置页（`config.json` 的 `remote_office` blob）读；配对页/二维码默认给**公网码**（`/pair?r=&g=&k=&n=`，`g` 进信令票据、`k` 走 DC 层 SRP），LAN 码并列展示。日志一律脱敏（h/g/k → `<redacted>`），serviceKey 不进 git/docs/日志。
+2. **免费 TURN 默认 + 设置可见**：`turn:turn.jami.net:3478`（公开凭据）作为代码级默认——环境变量 > 设置 > 默认的三级解析（`resolve_turn`），设置页可改可清空；中继候选缺席（免费公共 TURN 分配偶发失败）时自动重建 PeerConnection 重试一次（offer 未发，协议干净）。凭据不进日志。
+3. **真采屏（capture.rs 从 40 行 Err 桩换成真 ScreenCaptureKit）**：SCShareableContent 主显 → SCContentFilter(整屏) → SCScreenshotManager 截图轮询（config 宽高即输出尺寸，SCK 负责缩放）→ BGRA 位图 → I420 → 既有 openh264 泵。权限闸 `CGPreflightScreenCaptureAccess()` 只查不弹窗：未授权 / Darwin<23 / 截图超时逐帧退回测试图案；macOS<14 由 build.rs `-weak_framework ScreenCaptureKit` 保证启动不崩。`PIXIE_REMOTE_USE_SCREEN=1/0` 强制开关（默认生产开、`DEV_SAFE=1` 关走图案）。
+4. **注入器进包**：p2ps-injector Swift 源 vendor 进 `src-tauri/native/injector/`（fecfcddb，未改），`scripts/build-injector.sh`（swiftc -O）挂进 beforeDev/beforeBuildCommand，`bundle.externalBin` 落到 .app/Contents/MacOS；运行时路径解析 `PIXIE_REMOTE_INJECTOR` > 主程序同目录 sidecar > 无。生产默认真注入，`DEV_SAFE=1` 时 `--dry-run`。
+
+### 11.5 诚实清单：已验 / 未验
+
+已验证：
+- 协议与配对全链路（Rust↔Rust e2e，含通道绑定 m2 校验）；输入路由与限流回执；LAN 信令房间/票据/候选转发；内嵌 /view 资产与 CSP 与 p2p-screen 仓库副本逐字节一致；pair→view 链接转换；
+- **WKWebView 控制端 ↔ 本机 Rust 宿主全链路（经 Jami TURN 中继，LAN 与云端两种信令都真跑过）**：公开配对链接入房、SRP 令牌配对、实时 1080p 视频解码、输入出站（11.3 + 云端冒烟证据，M0 上报逐条可查）；
+- **真采屏像素级验证**（`examples/sck_verify.rs`，非截图目测）：红色无边框窗开窗/移动 → 三帧像素统计，红指纹 I420 Y≈76.8/U≈86.2/V≈254.5 与理论值(76/85/255)吻合，窗口移动后旧位置还原为桌面像素、新位置出现红指纹，尺寸精确（1920×1080 点 → 960×540）；单元测试在有权限机器上跑真采集；
+- **真采屏完整链路复跑**（`PIXIE_REMOTE_USE_SCREEN=1` + 云端信令冒烟，2026-12-27 06:11）：宿主日志「ScreenCaptureKit 真采屏就绪（1920x1080）」→ 公开配对页配对（已配对徽标）→ 观看端解码 vstat `in≈5.2MB pk≈4.7k fr≈294` → 截屏里观看窗口呈现桌面**无限镜像**（真实屏幕内容，测试图案不可能出现该画面），证据 `$TMPDIR/pixie-fullchain-real-capture.png`；
+- **真注入最小验证**（仅鼠标位移，不点击不按键）：真 p2ps-injector（非 dry-run）moveRel +3px → 独立进程（CGEventGetLocation）读光标 1100,765→1103,765 精确 +3；回移 -3px 精确还原；进程干净退出。
 
 未验证（环境或红线限制，逐条如实）：
 - WKWebView 与宿主的**直连**（不经 TURN）路径：WARP 在跑，对 webview 的本地 UDP 是单向的（11.3 证据链）。关 WARP/加白名单后 LAN 直连应当可用——环境属共享机器，本次不动 WARP；
-- SCK 真实屏幕采集与真实屏幕 H.264 路径（屏幕录制授权弹窗红线，现用测试图案；真实采集代码在 `capture.rs`，未跑过）；
-- 注入器对真实系统事件的投递（不点辅助功能弹窗；`--dry-run` 模式已验协议与进程桥，页面出站输入已验到 DC 层）；
+- 注入器对**点击/键盘/文本**的真实投递、看门狗强制释放、焦点跟踪（红线：不点辅助功能弹窗、不打字；`--dry-run` 协议桥与真 moveRel 已验）；
 - 剪贴板 9.1/9.5 真实读写（系统剪贴板红线，DEV_SAFE 禁用）；
 - 文件 9.4 发送方向的选择文件对话框路径（落盘/拉取的协议层已验）；
-- 云端信令（`p2ps.1forgen.site`）模式、Windows 宿主、Pixie APP（Android）端；
+- Windows 宿主、Pixie APP（Android）端；
 - 画质自动阶梯（quality 扩展只验了协议往返）；PLI/FIR 应答（现靠周期 IDR 兜底，没做按需关键帧）。
+
+**线上页面版本偏移（注意）**：`p2ps.1forgen.site` 当前部署的 `view/view.js` 是**旧版**——其 mousemove 处理开头 `if (!pressed.size) return;`（悬停移动不发送），与本仓库 `src-tauri/view_assets/` 的新版副本（2026-12-26，悬停也发）有 ~416 行差异；`viewer.rs` 头部「与线上逐字节相同」的说法指**本仓库副本 vs p2p-screen 仓库**，对线上站点已不成立。控制端验收里鼠标移动是用合成按下（mousedown+mouseup）过的，两种页面版本都兼容；真实手机端不受影响（APP 端自己实现输入）。

@@ -2,6 +2,8 @@
 // `public/view.*`、`src/shared/*`、`signaling/core.js` **逐字节相同**的拷贝
 // （view_assets/ 目录，PROTOCOL.md 兼容性的客户端基线）。宿主侧不改动页面：
 // 它连自己所在 origin 的 /signal，配对与安全检查与手机 App 相同。
+// 注意：这个「逐字节相同」指与 p2p-screen **仓库**的基线；p2ps.1forgen.site
+// 线上部署的是旧版 view.js（悬停移动不上报），差异见 docs/remote-desktop.md §11。
 //
 // 资产表与 p2p-screen `src/shared/view-core.js` 的 VIEW_FILES 一张表对齐：
 // 同样的对外路径、同样的 Content-Type、同样的 CSP（VIEW_CSP）。
