@@ -1103,6 +1103,7 @@
     "copied": "已复制",
     "controlOn": "允许对方控制：开",
     "controlOff": "允许对方控制：关",
+    "controlPaused": "已暂停远程控制：对方能看到画面但不能操作。点上面的按钮重新允许。",
     "rotateCode": "更换配对码",
     "controllerSection": "连接到电脑（本机控制）",
     "joinPlaceholder": "粘贴另一台电脑的配对链接（http://…/pair?r=…）",

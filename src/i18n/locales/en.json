@@ -1103,6 +1103,7 @@
     "copied": "Copied",
     "controlOn": "Allow control: on",
     "controlOff": "Allow control: off",
+    "controlPaused": "Remote control is paused: the other device can see the screen but cannot control it. Click the button above to allow again.",
     "rotateCode": "New pairing code",
     "controllerSection": "Connect to a computer (this computer controls)",
     "joinPlaceholder": "Paste the other computer's pairing link (http://…/pair?r=…)",

@@ -337,6 +337,10 @@ export default function RemoteOffice() {
           </div>
         )}
 
+        {running && !status.control && (
+          <p className="text-xs text-amber-500">{t("remoteOffice.controlPaused")}</p>
+        )}
+
         {/* ── 控制端：连接到电脑 ──────────────────────────────── */}
         <div className="pt-3 border-t border-[var(--border-color)]">
           <p className="text-xs font-medium text-[var(--text-primary)] mb-2">

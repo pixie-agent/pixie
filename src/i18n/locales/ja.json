@@ -1103,6 +1103,7 @@
     "copied": "コピーしました",
     "controlOn": "相手による操作を許可：オン",
     "controlOff": "相手による操作を許可：オフ",
+    "controlPaused": "リモート操作を一時停止中：相手は画面を見られますが操作できません。上のボタンで再開できます。",
     "rotateCode": "ペアリングコードを再生成",
     "controllerSection": "PC に接続（この PC が操作する側）",
     "joinPlaceholder": "相手の PC のペアリングリンクを貼り付け（http://…/pair?r=…）",
