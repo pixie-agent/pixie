@@ -39,7 +39,6 @@
     "active": true,
     "targets": "all",
     "createUpdaterArtifacts": true,
-    "externalBin": ["binaries/p2ps-injector"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
