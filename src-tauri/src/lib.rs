@@ -11035,6 +11035,10 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            // 远程办公（M0 验收/冒烟开发钩子）：设了 PIXIE_REMOTE_VIEW_URL
+            // 就自动开控制端查看窗口。
+            remote::viewer::auto_open_from_env(app.handle());
+
             Ok(())
         })
         .manage(AppState {
@@ -11049,7 +11053,11 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             // Close button hides to tray instead of quitting, so scheduled tasks keep firing.
+            // 远程查看窗口例外：关掉 = 断开这条远程会话，不该藏进托盘。
             if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == remote::viewer::WINDOW_LABEL {
+                    return;
+                }
                 api.prevent_close();
                 let _ = window.hide();
             }
@@ -11062,6 +11070,14 @@ pub fn run() {
             open_external,
             open_html_in_browser,
             reveal_in_file_manager,
+            remote::commands::remote_clipboard_read,
+            remote::commands::remote_clipboard_write,
+            remote::commands::remote_downloads_path,
+            remote::commands::remote_file_begin,
+            remote::commands::remote_file_data,
+            remote::commands::remote_file_end,
+            remote::commands::remote_file_fail,
+            remote::commands::remote_m0_report,
             list_skills,
             plugin_marketplace_list,
             plugin_available,
