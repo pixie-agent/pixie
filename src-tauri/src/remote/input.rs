@@ -19,7 +19,9 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
 
-use super::protocol::{DisplayGeom, DcMessage, HostMessage, RATE_BURST, RATE_PER_SECOND, QUEUE_LIMIT, IDLE_RELEASE_MS};
+use super::protocol::{
+    DcMessage, DisplayGeom, HostMessage, IDLE_RELEASE_MS, QUEUE_LIMIT, RATE_BURST, RATE_PER_SECOND,
+};
 
 const WATCHDOG_INTERVAL_MS: u64 = 500;
 const RELEASE_RETRY_MS: u64 = 1000;
@@ -34,9 +36,18 @@ pub enum Op {
     #[serde(rename = "wheel")]
     Wheel { dx: f64, dy: f64, mods: Vec<String> },
     #[serde(rename = "button")]
-    Button { button: String, down: bool, count: u32, mods: Vec<String> },
+    Button {
+        button: String,
+        down: bool,
+        count: u32,
+        mods: Vec<String>,
+    },
     #[serde(rename = "key")]
-    Key { key: String, down: bool, mods: Vec<String> },
+    Key {
+        key: String,
+        down: bool,
+        mods: Vec<String>,
+    },
     #[serde(rename = "modifier")]
     Modifier { m: String, down: bool },
     #[serde(rename = "text")]
@@ -45,7 +56,11 @@ pub enum Op {
     Release,
     /// 按账本强制松开指定的键（辅助进程重启后用；普通的松开会被新进程忽略）。
     #[serde(rename = "releaseKeys")]
-    ReleaseHeld { keys: Vec<String>, buttons: Vec<String>, modifiers: Vec<String> },
+    ReleaseHeld {
+        keys: Vec<String>,
+        buttons: Vec<String>,
+        modifiers: Vec<String>,
+    },
 }
 
 fn op_type(op: &Op) -> &'static str {
@@ -75,7 +90,9 @@ fn is_release_op(op: &Op) -> bool {
 fn is_release_msg(msg: &DcMessage) -> bool {
     match msg {
         DcMessage::Release => true,
-        DcMessage::Button { down, .. } | DcMessage::Key { down, .. } | DcMessage::Modifier { down, .. } => !down,
+        DcMessage::Button { down, .. }
+        | DcMessage::Key { down, .. }
+        | DcMessage::Modifier { down, .. } => !down,
         _ => false,
     }
 }
@@ -107,12 +124,18 @@ struct TokenBucket {
 
 impl TokenBucket {
     fn new(rate: u32, burst: u32) -> Self {
-        Self { rate: rate as f64, burst: burst as f64, tokens: burst as f64, updated: None }
+        Self {
+            rate: rate as f64,
+            burst: burst as f64,
+            tokens: burst as f64,
+            updated: None,
+        }
     }
 
     fn allow(&mut self, now: u64) -> bool {
         if let Some(updated) = self.updated {
-            self.tokens = (self.tokens + (now.saturating_sub(updated) as f64 / 1000.0) * self.rate).min(self.burst);
+            self.tokens = (self.tokens + (now.saturating_sub(updated) as f64 / 1000.0) * self.rate)
+                .min(self.burst);
         }
         self.updated = Some(now);
         if self.tokens >= 1.0 {
@@ -196,31 +219,67 @@ struct Task {
 /// 路由对外的事件（宿主拿去记日志/统计）。
 #[derive(Debug)]
 pub enum RouterEvent {
-    Op { device: String, op: Op },
-    Drop { device: String, op: Op, reason: String },
-    Release { device: Option<String>, reason: String, ops: usize },
-    InjectError { device: Option<String>, error: String },
-    HelperUnavailable { error: String },
+    Op {
+        device: String,
+        op: Op,
+    },
+    Drop {
+        device: String,
+        op: Op,
+        reason: String,
+    },
+    Release {
+        device: Option<String>,
+        reason: String,
+        ops: usize,
+    },
+    InjectError {
+        device: Option<String>,
+        error: String,
+    },
+    HelperUnavailable {
+        error: String,
+    },
 }
 
 /// 发给路由任务的命令。
 pub enum RouterCmd {
-    Attach { id: String },
-    Detach { id: String, reason: String },
-    Touch { id: String },
-    SetControl { enabled: bool },
-    SetDisplay { geom: DisplayGeom },
+    Attach {
+        id: String,
+    },
+    Detach {
+        id: String,
+        reason: String,
+    },
+    Touch {
+        id: String,
+    },
+    SetControl {
+        enabled: bool,
+    },
+    SetDisplay {
+        geom: DisplayGeom,
+    },
     /// 处理一条已配对设备发来的消息；回给设备的通知经 oneshot 送回。
-    Handle { id: String, msg: DcMessage, reply: oneshot::Sender<Vec<HostMessage>> },
+    Handle {
+        id: String,
+        msg: DcMessage,
+        reply: oneshot::Sender<Vec<HostMessage>>,
+    },
     /// 立即发出合并队列里的操作，并等所有已排队的操作完成。
-    Flush { reply: oneshot::Sender<()> },
+    Flush {
+        reply: oneshot::Sender<()>,
+    },
     /// 宿主退出：丢弃未发出的移动、清账本，让辅助进程松开一切。
     ReleaseAll,
     /// 辅助进程自己已经全部松开（看门狗/stdin 关闭/信号）：清账本不再补发。
     Forget,
     /// 辅助进程崩溃后换了新进程：按账本补发 release-held。
     Resync,
-    Stats { id: String, reply: oneshot::Sender<Option<DeviceStats>> },
+    Stats {
+        id: String,
+        reply: oneshot::Sender<Option<DeviceStats>>,
+    },
     Shutdown,
 }
 
@@ -242,7 +301,13 @@ impl RouterHandle {
         let _ = self.tx.send(RouterCmd::Attach { id: id.into() }).await;
     }
     pub async fn detach(&self, id: impl Into<String>, reason: impl Into<String>) {
-        let _ = self.tx.send(RouterCmd::Detach { id: id.into(), reason: reason.into() }).await;
+        let _ = self
+            .tx
+            .send(RouterCmd::Detach {
+                id: id.into(),
+                reason: reason.into(),
+            })
+            .await;
     }
     pub async fn touch(&self, id: impl Into<String>) {
         let _ = self.tx.send(RouterCmd::Touch { id: id.into() }).await;
@@ -256,7 +321,16 @@ impl RouterHandle {
     /// 处理一条已配对设备发来的消息；回给设备的错误/pong 经返回值送出。
     pub async fn handle(&self, id: impl Into<String>, msg: DcMessage) -> Vec<HostMessage> {
         let (tx, rx) = oneshot::channel();
-        if self.tx.send(RouterCmd::Handle { id: id.into(), msg, reply: tx }).await.is_err() {
+        if self
+            .tx
+            .send(RouterCmd::Handle {
+                id: id.into(),
+                msg,
+                reply: tx,
+            })
+            .await
+            .is_err()
+        {
             return Vec::new();
         }
         rx.await.unwrap_or_default()
@@ -277,7 +351,13 @@ impl RouterHandle {
     }
     pub async fn stats(&self, id: impl Into<String>) -> Option<DeviceStats> {
         let (tx, rx) = oneshot::channel();
-        let _ = self.tx.send(RouterCmd::Stats { id: id.into(), reply: tx }).await;
+        let _ = self
+            .tx
+            .send(RouterCmd::Stats {
+                id: id.into(),
+                reply: tx,
+            })
+            .await;
         rx.await.ok().flatten()
     }
 }
@@ -346,7 +426,10 @@ impl Router {
     }
 
     fn forget_if_idle(&mut self, id: &str) {
-        let drop = self.devices.get(id).is_some_and(|s| s.gone && s.queued == 0 && !s.held.any());
+        let drop = self
+            .devices
+            .get(id)
+            .is_some_and(|s| s.gone && s.queued == 0 && !s.held.any());
         if drop {
             self.devices.remove(id);
         }
@@ -358,11 +441,21 @@ impl Router {
             .and_then(|id| self.devices.get(id))
             .map(|s| s.epoch)
             .unwrap_or(self.epoch);
-        Task { op, device, epoch, release, counted: false, hook: None, resync: false }
+        Task {
+            op,
+            device,
+            epoch,
+            release,
+            counted: false,
+            hook: None,
+            resync: false,
+        }
     }
 
     fn count_queued(&mut self, task: &mut Task) {
-        let Some(id) = task.device.as_ref() else { return };
+        let Some(id) = task.device.as_ref() else {
+            return;
+        };
         if let Some(s) = self.devices.get_mut(id) {
             s.queued += 1;
             task.counted = true;
@@ -446,13 +539,30 @@ impl Router {
 
     fn release_op_for(map: MapKind, key: &str) -> Op {
         match map {
-            MapKind::Keys => Op::Key { key: key.to_string(), down: false, mods: Vec::new() },
-            MapKind::Buttons => Op::Button { button: key.to_string(), down: false, count: 1, mods: Vec::new() },
-            MapKind::Mods => Op::Modifier { m: key.to_string(), down: false },
+            MapKind::Keys => Op::Key {
+                key: key.to_string(),
+                down: false,
+                mods: Vec::new(),
+            },
+            MapKind::Buttons => Op::Button {
+                button: key.to_string(),
+                down: false,
+                count: 1,
+                mods: Vec::new(),
+            },
+            MapKind::Mods => Op::Modifier {
+                m: key.to_string(),
+                down: false,
+            },
         }
     }
 
-    fn release_hooks(&mut self, id: &str, map: MapKind, key: &str) -> Option<(MapKind, String, EntryId)> {
+    fn release_hooks(
+        &mut self,
+        id: &str,
+        map: MapKind,
+        key: &str,
+    ) -> Option<(MapKind, String, EntryId)> {
         let state = self.devices.get(id)?;
         let entry = match map {
             MapKind::Keys => state.held.keys.get(key).map(|(_, e)| *e)?,
@@ -518,7 +628,11 @@ impl Router {
             modifiers,
         };
         if !state.resync_pending {
-            self.emit(RouterEvent::Release { device: Some(id.to_string()), reason: reason.to_string(), ops: 1 });
+            self.emit(RouterEvent::Release {
+                device: Some(id.to_string()),
+                reason: reason.to_string(),
+                ops: 1,
+            });
         }
         let mut task = self.new_task(op, Some(id.to_string()), true);
         task.resync = true;
@@ -536,7 +650,11 @@ impl Router {
             if let Some(s) = self.devices.get_mut(id) {
                 s.releasing = true;
             }
-            self.emit(RouterEvent::Release { device: Some(id.to_string()), reason: reason.to_string(), ops: tasks.len() });
+            self.emit(RouterEvent::Release {
+                device: Some(id.to_string()),
+                reason: reason.to_string(),
+                ops: tasks.len(),
+            });
         }
         let mut batch = self.take_pending();
         batch.extend(tasks);
@@ -556,34 +674,42 @@ impl Router {
             old.gone = true;
         }
         let now = self.now_ms();
-        self.devices.insert(id.clone(), DeviceState {
-            id,
-            epoch: self.epoch,
-            held: Held::default(),
-            retry: Vec::new(),
-            resync_pending: false,
-            bucket: TokenBucket::new(RATE_PER_SECOND, RATE_BURST),
-            last_seen_ms: now,
-            rate_notified: false,
-            queue_notified: false,
-            stale: false,
-            gone: false,
-            releasing: false,
-            retry_at_ms: 0,
-            queued: 0,
-            dropped: 0,
-            handled: 0,
-        });
+        self.devices.insert(
+            id.clone(),
+            DeviceState {
+                id,
+                epoch: self.epoch,
+                held: Held::default(),
+                retry: Vec::new(),
+                resync_pending: false,
+                bucket: TokenBucket::new(RATE_PER_SECOND, RATE_BURST),
+                last_seen_ms: now,
+                rate_notified: false,
+                queue_notified: false,
+                stale: false,
+                gone: false,
+                releasing: false,
+                retry_at_ms: 0,
+                queued: 0,
+                dropped: 0,
+                handled: 0,
+            },
+        );
     }
 
     fn detach(&mut self, id: &str, reason: &str) {
-        let Some(state) = self.devices.get_mut(id) else { return };
+        let Some(state) = self.devices.get_mut(id) else {
+            return;
+        };
         if state.gone {
             return;
         }
         state.gone = true;
         self.release_device(id, reason, true);
-        let idle = self.devices.get(id).is_some_and(|s| s.queued == 0 && !s.held.any());
+        let idle = self
+            .devices
+            .get(id)
+            .is_some_and(|s| s.queued == 0 && !s.held.any());
         if idle {
             self.devices.remove(id);
         }
@@ -619,7 +745,11 @@ impl Router {
         for id in gone {
             self.devices.remove(&id);
         }
-        self.emit(RouterEvent::Release { device: None, reason: "host".to_string(), ops: usize::MAX });
+        self.emit(RouterEvent::Release {
+            device: None,
+            reason: "host".to_string(),
+            ops: usize::MAX,
+        });
         let task = self.new_task(Op::Release, None, true);
         self.enqueue(vec![task], true);
     }
@@ -656,7 +786,9 @@ impl Router {
     /// 返回需要回给这台设备的消息。
     fn handle(&mut self, id: &str, msg: DcMessage) -> Vec<HostMessage> {
         let t = self.now_ms();
-        let Some(state) = self.devices.get_mut(id) else { return Vec::new() };
+        let Some(state) = self.devices.get_mut(id) else {
+            return Vec::new();
+        };
         if state.gone {
             return Vec::new();
         }
@@ -672,7 +804,10 @@ impl Router {
                 state.dropped += 1;
                 if !state.queue_notified {
                     state.queue_notified = true;
-                    return vec![HostMessage::error("rate-limited", "too many queued operations")];
+                    return vec![HostMessage::error(
+                        "rate-limited",
+                        "too many queued operations",
+                    )];
                 }
                 return Vec::new();
             }
@@ -682,7 +817,10 @@ impl Router {
                     state.dropped += 1;
                     if !state.rate_notified {
                         state.rate_notified = true;
-                        return vec![HostMessage::error("rate-limited", "too many move/wheel messages")];
+                        return vec![HostMessage::error(
+                            "rate-limited",
+                            "too many move/wheel messages",
+                        )];
                     }
                     return Vec::new();
                 }
@@ -702,18 +840,49 @@ impl Router {
                 self.push(Op::MoveRel { dx, dy }, Some(id.to_string()), None);
             }
             DcMessage::Wheel { dx, dy, phase: _ } => {
-                self.push(Op::Wheel { dx, dy, mods: Vec::new() }, Some(id.to_string()), None);
+                self.push(
+                    Op::Wheel {
+                        dx,
+                        dy,
+                        mods: Vec::new(),
+                    },
+                    Some(id.to_string()),
+                    None,
+                );
             }
-            DcMessage::Button { button, down, count, mods } => {
+            DcMessage::Button {
+                button,
+                down,
+                count,
+                mods,
+            } => {
                 if down {
                     let entry = self.next_entry_id();
                     if let Some(s) = self.devices.get_mut(id) {
                         s.held.buttons.insert(button.clone(), entry);
                     }
-                    self.push(Op::Button { button, down, count, mods }, Some(id.to_string()), None);
+                    self.push(
+                        Op::Button {
+                            button,
+                            down,
+                            count,
+                            mods,
+                        },
+                        Some(id.to_string()),
+                        None,
+                    );
                 } else {
                     let hook = self.release_hooks(id, MapKind::Buttons, &button);
-                    self.push(Op::Button { button, down, count: 1, mods }, Some(id.to_string()), hook);
+                    self.push(
+                        Op::Button {
+                            button,
+                            down,
+                            count: 1,
+                            mods,
+                        },
+                        Some(id.to_string()),
+                        hook,
+                    );
                 }
             }
             DcMessage::Key { key, down, mods } => {
@@ -775,7 +944,14 @@ impl Router {
         for id in ids {
             let (retry_at, resync_pending, gone, retry_len, has_held, last_seen) = {
                 let s = &self.devices[&id];
-                (s.retry_at_ms, s.resync_pending, s.gone, s.retry.len(), s.held.any(), s.last_seen_ms)
+                (
+                    s.retry_at_ms,
+                    s.resync_pending,
+                    s.gone,
+                    s.retry.len(),
+                    s.held.any(),
+                    s.last_seen_ms,
+                )
             };
             if t < retry_at {
                 continue;
@@ -800,9 +976,17 @@ impl Router {
                 let mut tasks = Vec::new();
                 for item in items {
                     let same = match item.map {
-                        MapKind::Keys => self.devices[&id].held.keys.get(&item.key).map(|(_, e)| *e) == Some(item.entry),
-                        MapKind::Buttons => self.devices[&id].held.buttons.get(&item.key).copied() == Some(item.entry),
-                        MapKind::Mods => self.devices[&id].held.mods.get(&item.key).copied() == Some(item.entry),
+                        MapKind::Keys => {
+                            self.devices[&id].held.keys.get(&item.key).map(|(_, e)| *e)
+                                == Some(item.entry)
+                        }
+                        MapKind::Buttons => {
+                            self.devices[&id].held.buttons.get(&item.key).copied()
+                                == Some(item.entry)
+                        }
+                        MapKind::Mods => {
+                            self.devices[&id].held.mods.get(&item.key).copied() == Some(item.entry)
+                        }
                     };
                     if !same {
                         continue;
@@ -862,14 +1046,10 @@ impl Router {
                 continue;
             }
             if self.current.is_empty() {
-                match self.batches.pop_front() {
-                    Some(b) => {
-                        self.current = b.into();
-                        self.in_urgent = false;
-                        continue;
-                    }
-                    None => return None,
-                }
+                let b = self.batches.pop_front()?;
+                self.current = b.into();
+                self.in_urgent = false;
+                continue;
             }
             // 弹出下一条任务
             let mut task = self.current.pop_front().unwrap();
@@ -886,14 +1066,21 @@ impl Router {
                 if let Some(reason) = self.stale_reason(&task) {
                     let op = task.op.clone();
                     let device = task.device.clone().unwrap_or_default();
-                    self.emit(RouterEvent::Drop { device, op, reason: reason.to_string() });
+                    self.emit(RouterEvent::Drop {
+                        device,
+                        op,
+                        reason: reason.to_string(),
+                    });
                     let id = task.device.clone().unwrap_or_default();
                     self.forget_if_idle(&id);
                     continue;
                 }
             }
             let device = task.device.clone();
-            self.emit(RouterEvent::Op { device: device.unwrap_or_default(), op: task.op.clone() });
+            self.emit(RouterEvent::Op {
+                device: device.unwrap_or_default(),
+                op: task.op.clone(),
+            });
             return Some(task);
         }
     }
@@ -920,7 +1107,12 @@ async fn router_loop(
     mut ack_rx: mpsc::Receiver<(u64, Result<(), String>)>,
     events: mpsc::Sender<RouterEvent>,
 ) {
-    let display = DisplayGeom { x: 0, y: 0, width: 1, height: 1 };
+    let display = DisplayGeom {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
     let mut r = Router {
         now,
         display,
@@ -939,7 +1131,8 @@ async fn router_loop(
         in_urgent: false,
         inflight: None,
     };
-    let mut watchdog = tokio::time::interval(std::time::Duration::from_millis(WATCHDOG_INTERVAL_MS));
+    let mut watchdog =
+        tokio::time::interval(std::time::Duration::from_millis(WATCHDOG_INTERVAL_MS));
     watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
@@ -1006,7 +1199,9 @@ async fn router_loop(
 
 /// 一条注入操作有了结果：跑 done/failed 钩子、失败计数、忘掉空闲设备，然后继续泵。
 fn finish_inject(r: &mut Router, id: u64, result: Result<(), String>) {
-    let Some((inflight_id, task)) = r.inflight.take() else { return };
+    let Some((inflight_id, task)) = r.inflight.take() else {
+        return;
+    };
     if inflight_id != id && id != u64::MAX {
         // 不是当前任务的回执（理论不会发生）：忽略
         r.inflight = Some((inflight_id, task));
@@ -1022,9 +1217,27 @@ fn finish_inject(r: &mut Router, id: u64, result: Result<(), String>) {
                 // 这一条等对应的「松开」成功交给辅助进程之后才划掉；
                 // 期间同一个键又被按下过（条目换成了新的）就不划。
                 let same = match map {
-                    MapKind::Keys => r.devices.get(&device).and_then(|s| s.held.keys.get(key)).map(|(_, e)| *e) == Some(*entry),
-                    MapKind::Buttons => r.devices.get(&device).and_then(|s| s.held.buttons.get(key)).copied() == Some(*entry),
-                    MapKind::Mods => r.devices.get(&device).and_then(|s| s.held.mods.get(key)).copied() == Some(*entry),
+                    MapKind::Keys => {
+                        r.devices
+                            .get(&device)
+                            .and_then(|s| s.held.keys.get(key))
+                            .map(|(_, e)| *e)
+                            == Some(*entry)
+                    }
+                    MapKind::Buttons => {
+                        r.devices
+                            .get(&device)
+                            .and_then(|s| s.held.buttons.get(key))
+                            .copied()
+                            == Some(*entry)
+                    }
+                    MapKind::Mods => {
+                        r.devices
+                            .get(&device)
+                            .and_then(|s| s.held.mods.get(key))
+                            .copied()
+                            == Some(*entry)
+                    }
                 };
                 if same {
                     if let Some(s) = r.devices.get_mut(&device) {
@@ -1041,7 +1254,7 @@ fn finish_inject(r: &mut Router, id: u64, result: Result<(), String>) {
                         }
                     }
                 }
-                let empty = r.devices.get(&device).is_none_or(|s| !s.held.any());
+                let empty = r.devices.get(&device).map_or(true, |s| !s.held.any());
                 if empty {
                     if let Some(s) = r.devices.get_mut(&device) {
                         s.releasing = false;
@@ -1052,7 +1265,10 @@ fn finish_inject(r: &mut Router, id: u64, result: Result<(), String>) {
         Err(err) => {
             r.failure_count += 1;
             let dev = task.device.clone();
-            r.emit(RouterEvent::InjectError { device: dev, error: err.clone() });
+            r.emit(RouterEvent::InjectError {
+                device: dev,
+                error: err.clone(),
+            });
             if r.failure_count >= 3 {
                 // 辅助进程连续出错：状态已不可信，交给上层处理（重启辅助进程并全局释放）。
                 r.emit(RouterEvent::HelperUnavailable { error: err.clone() });
@@ -1063,7 +1279,7 @@ fn finish_inject(r: &mut Router, id: u64, result: Result<(), String>) {
                     s.resync_pending = true;
                 }
             } else if let Some((map, key, entry)) = &task.hook {
-                let gone = r.devices.get(&device).is_none_or(|s| s.gone);
+                let gone = r.devices.get(&device).map_or(true, |s| s.gone);
                 if !gone {
                     if let Some(s) = r.devices.get_mut(&device) {
                         s.retry.push(RetryItem {
@@ -1123,7 +1339,12 @@ mod tests {
             Self {
                 r: Router {
                     now: clock.f(),
-                    display: DisplayGeom { x: 0, y: 0, width: 1920, height: 1080 },
+                    display: DisplayGeom {
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
                     control: true,
                     epoch: 0,
                     devices: HashMap::new(),
@@ -1157,7 +1378,9 @@ mod tests {
             loop {
                 // 先冲合并队列（模拟 flush 定时器）
                 self.r.flush_sync();
-                let Some(task) = self.r.next_task() else { break };
+                let Some(task) = self.r.next_task() else {
+                    break;
+                };
                 ops.push(task.op.clone());
                 self.r.inflight = Some((u64::MAX, task));
                 finish_inject(&mut self.r, u64::MAX, Ok(())); // 成功回执
@@ -1170,10 +1393,19 @@ mod tests {
         DcMessage::Move { x, y }
     }
     fn msg_button(button: &str, down: bool) -> DcMessage {
-        DcMessage::Button { button: button.to_string(), down, count: 1, mods: Vec::new() }
+        DcMessage::Button {
+            button: button.to_string(),
+            down,
+            count: 1,
+            mods: Vec::new(),
+        }
     }
     fn msg_key(key: &str, down: bool, mods: Vec<&str>) -> DcMessage {
-        DcMessage::Key { key: key.to_string(), down, mods: mods.into_iter().map(String::from).collect() }
+        DcMessage::Key {
+            key: key.to_string(),
+            down,
+            mods: mods.into_iter().map(String::from).collect(),
+        }
     }
 
     #[test]
@@ -1196,12 +1428,33 @@ mod tests {
         t.attach("p1");
         t.handle("p1", DcMessage::MoveRel { dx: 5.0, dy: -2.0 });
         t.handle("p1", DcMessage::MoveRel { dx: 3.0, dy: 1.0 });
-        t.handle("p1", DcMessage::Wheel { dx: 0.0, dy: -12.0, phase: "begin".into() });
-        t.handle("p1", DcMessage::Wheel { dx: 0.0, dy: -6.0, phase: "changed".into() });
+        t.handle(
+            "p1",
+            DcMessage::Wheel {
+                dx: 0.0,
+                dy: -12.0,
+                phase: "begin".into(),
+            },
+        );
+        t.handle(
+            "p1",
+            DcMessage::Wheel {
+                dx: 0.0,
+                dy: -6.0,
+                phase: "changed".into(),
+            },
+        );
         let ops = t.drain_all();
         assert_eq!(ops.len(), 2, "{ops:?}");
         assert_eq!(ops[0], Op::MoveRel { dx: 8.0, dy: -1.0 });
-        assert_eq!(ops[1], Op::Wheel { dx: 0.0, dy: -18.0, mods: vec![] });
+        assert_eq!(
+            ops[1],
+            Op::Wheel {
+                dx: 0.0,
+                dy: -18.0,
+                mods: vec![]
+            }
+        );
     }
 
     #[test]
@@ -1214,7 +1467,15 @@ mod tests {
         let ops = t.drain_all();
         // move(10) → button down → move(20)：三个都在，绝不重排
         assert_eq!(ops.len(), 3, "{ops:?}");
-        assert_eq!(ops[1], Op::Button { button: "left".into(), down: true, count: 1, mods: vec![] });
+        assert_eq!(
+            ops[1],
+            Op::Button {
+                button: "left".into(),
+                down: true,
+                count: 1,
+                mods: vec![]
+            }
+        );
     }
 
     #[test]
@@ -1256,7 +1517,9 @@ mod tests {
         let replies = t.handle("p1", msg_key("a", true, vec![]));
         assert!(replies.is_empty(), "{replies:?}");
         let ops = t.drain_all();
-        assert!(ops.iter().any(|op| matches!(op, Op::Key { key, down: true, .. } if key == "a")));
+        assert!(ops
+            .iter()
+            .any(|op| matches!(op, Op::Key { key, down: true, .. } if key == "a")));
     }
 
     #[test]
@@ -1280,7 +1543,9 @@ mod tests {
         let replies = t.handle("p1", msg_button("left", false));
         assert!(replies.is_empty(), "松开类不受队列上限约束：{replies:?}");
         let ops = t.drain_all();
-        assert!(ops.iter().any(|op| matches!(op, Op::Button { button, down: false, .. } if button == "left")));
+        assert!(ops
+            .iter()
+            .any(|op| matches!(op, Op::Button { button, down: false, .. } if button == "left")));
     }
 
     #[test]
@@ -1299,8 +1564,15 @@ mod tests {
             }
         }
         // 排队的 move 作废（detached），按住的 shift 被紧急松开
-        assert!(ops.iter().all(|op| !matches!(op, Op::Move { .. })), "{ops:?}");
-        assert!(ops.iter().any(|op| matches!(op, Op::Key { key, down: false, .. } if key == "shift")), "{ops:?}");
+        assert!(
+            ops.iter().all(|op| !matches!(op, Op::Move { .. })),
+            "{ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, Op::Key { key, down: false, .. } if key == "shift")),
+            "{ops:?}"
+        );
         // 设备被忘掉
         assert!(t.r.devices.get("p1").is_none());
     }
@@ -1328,7 +1600,10 @@ mod tests {
                 break;
             }
         }
-        assert!(ops.iter().all(|op| !matches!(op, Op::Move { .. })), "{ops:?}");
+        assert!(
+            ops.iter().all(|op| !matches!(op, Op::Move { .. })),
+            "{ops:?}"
+        );
         // 暂停期间非松开类直接丢弃
         t.handle("p1", msg_move(0.5, 0.5));
         t.r.flush_sync();
@@ -1340,7 +1615,11 @@ mod tests {
         t.r.flush_sync();
         self_drain(&mut t, &mut ops);
         let (x, _) = crate::remote::protocol::to_display_point(0.7, 0.7, &t.r.display);
-        assert!(ops.iter().any(|op| matches!(op, Op::Move { x: px, .. } if *px == x)), "{ops:?}");
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, Op::Move { x: px, .. } if *px == x)),
+            "{ops:?}"
+        );
     }
 
     #[test]
@@ -1351,13 +1630,16 @@ mod tests {
         t.r.flush_sync();
         let mut ops = Vec::new();
         self_drain(&mut t, &mut ops);
-        assert!(ops.iter().any(|op| matches!(op, Op::Key { key, down: true, .. } if key == "a")));
+        assert!(ops
+            .iter()
+            .any(|op| matches!(op, Op::Key { key, down: true, .. } if key == "a")));
         // 10 秒没消息 → 看门狗松开
         t.clock.advance(IDLE_RELEASE_MS + 1);
         t.r.watchdog_tick();
         self_drain(&mut t, &mut ops);
         assert!(
-            ops.iter().any(|op| matches!(op, Op::Key { key, down: false, .. } if key == "a")),
+            ops.iter()
+                .any(|op| matches!(op, Op::Key { key, down: false, .. } if key == "a")),
             "静默后应松开按住的键：{ops:?}"
         );
         // 账本清了
@@ -1393,7 +1675,12 @@ mod tests {
             finish_inject(&mut t.r, u64::MAX, Ok(()));
         }
         assert!(ops.len() > before, "看门狗应补发松开：{ops:?}");
-        assert!(ops[before..].iter().all(|op| matches!(op, Op::Button { down: false, .. })), "{ops:?}");
+        assert!(
+            ops[before..]
+                .iter()
+                .all(|op| matches!(op, Op::Button { down: false, .. })),
+            "{ops:?}"
+        );
         assert!(!t.r.has_held("p1"), "补发成功后账本清空");
     }
 
@@ -1402,7 +1689,13 @@ mod tests {
         let mut t = TestRouter::new();
         t.attach("p1");
         t.handle("p1", msg_key("a", true, vec!["shift"]));
-        t.handle("p1", DcMessage::Modifier { mod_: "ctrl".into(), down: true });
+        t.handle(
+            "p1",
+            DcMessage::Modifier {
+                mod_: "ctrl".into(),
+                down: true,
+            },
+        );
         t.r.flush_sync();
         let mut ops = Vec::new();
         self_drain(&mut t, &mut ops);
@@ -1412,11 +1705,19 @@ mod tests {
         self_drain(&mut t, &mut ops);
         assert_eq!(ops.len(), before + 1, "{ops:?}");
         match &ops[before] {
-            Op::ReleaseHeld { keys, buttons, modifiers } => {
+            Op::ReleaseHeld {
+                keys,
+                buttons,
+                modifiers,
+            } => {
                 assert_eq!(keys, &vec!["a".to_string()]);
                 assert!(buttons.is_empty());
                 // 修饰键并集：账本里的 ctrl + 按下 a 时的 shift
-                assert!(modifiers.contains(&"ctrl".to_string()) && modifiers.contains(&"shift".to_string()), "{modifiers:?}");
+                assert!(
+                    modifiers.contains(&"ctrl".to_string())
+                        && modifiers.contains(&"shift".to_string()),
+                    "{modifiers:?}"
+                );
             }
             other => panic!("期望 release-held，得到 {other:?}"),
         }
@@ -1426,7 +1727,12 @@ mod tests {
 
     #[test]
     fn to_display_point_clamps() {
-        let geom = DisplayGeom { x: 100, y: 50, width: 800, height: 600 };
+        let geom = DisplayGeom {
+            x: 100,
+            y: 50,
+            width: 800,
+            height: 600,
+        };
         let (x, y) = crate::remote::protocol::to_display_point(-5.0, 2.0, &geom);
         // x=-5 clamp 到 0 → 100；y=2 clamp 到 1 → 50+600，再被 min 压到 50+599
         assert_eq!((x, y), (100, 50 + 599));

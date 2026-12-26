@@ -77,7 +77,9 @@ pub fn base64url_encode(bytes: &[u8]) -> String {
 
 pub fn base64url_decode(s: &str) -> Result<Vec<u8>, String> {
     use base64::Engine as _;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).map_err(|e| e.to_string())
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(s)
+        .map_err(|e| e.to_string())
 }
 
 // ── 通用核心 ──────────────────────────────────────────────────────────────
@@ -302,7 +304,10 @@ mod tests {
 
         // 验证子一致
         let v = host_verifier(salt_b64, password).unwrap();
-        assert_eq!(base64url_encode(&to_bytes(&v, PAD_BYTES).unwrap()), verifier_b64);
+        assert_eq!(
+            base64url_encode(&to_bytes(&v, PAD_BYTES).unwrap()),
+            verifier_b64
+        );
 
         // 用向量里的 A、B 复现双方的证明
         let n = group_n();

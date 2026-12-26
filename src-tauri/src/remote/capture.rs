@@ -32,6 +32,9 @@ mod tests {
     #[test]
     fn screen_capture_is_honestly_disabled() {
         let r = super::ScreenCapture::new(640, 360);
-        assert!(r.is_err(), "SCK must stay disabled until the permission dialog can be accepted");
+        assert!(
+            r.is_err(),
+            "SCK must stay disabled until the permission dialog can be accepted"
+        );
     }
 }

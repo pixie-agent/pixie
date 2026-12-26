@@ -51,7 +51,10 @@ pub struct PatternSource {
 
 impl PatternSource {
     pub fn new(width: u32, height: u32) -> Self {
-        Self { width: width as usize, height: height as usize }
+        Self {
+            width: width as usize,
+            height: height as usize,
+        }
     }
 
     /// `ms` 是启动以来经过的毫秒数：方块按整秒跳格、秒内平滑滑动。
@@ -72,7 +75,11 @@ impl PatternSource {
             for col in 0..w {
                 let val = if in_box_y && col >= bx && col < bx + box_w {
                     // 白块 + 黑条纹（每 16 像素一道；数条纹 = 数秒数）
-                    if ((col + row) / 16) % 2 == 0 { 235 } else { 60 }
+                    if ((col + row) / 16) % 2 == 0 {
+                        235
+                    } else {
+                        60
+                    }
                 } else {
                     let base = (col * 255 / w.max(1)) as u32 + (row * 64 / h.max(1)) as u32;
                     let breath = ((sec % 4) * 20) as u32;
@@ -97,7 +104,13 @@ impl PatternSource {
                 }
             }
         }
-        PatternFrame { width: w, height: h, y, u, v }
+        PatternFrame {
+            width: w,
+            height: h,
+            y,
+            u,
+            v,
+        }
     }
 }
 
@@ -137,17 +150,20 @@ pub fn spawn_video_pump(
         };
         let pattern = PatternSource::new(width, height);
         let started = Instant::now();
-        let mut tick = tokio::time::interval(Duration::from_millis((1000 / fps.max(1) as u64).max(1)));
+        let mut tick =
+            tokio::time::interval(Duration::from_millis((1000 / fps.max(1) as u64).max(1)));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let duration = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
         loop {
             tick.tick().await;
-            let Some(enc) = encoder.as_mut() else { continue };
+            let Some(enc) = encoder.as_mut() else {
+                continue;
+            };
             let yuv = match screen {
                 #[cfg(target_os = "macos")]
-                Some(ref sc) => {
-                    sc.next_frame().unwrap_or_else(|| pattern.frame_at_ms(started.elapsed().as_millis() as u64))
-                }
+                Some(ref sc) => sc
+                    .next_frame()
+                    .unwrap_or_else(|| pattern.frame_at_ms(started.elapsed().as_millis() as u64)),
                 #[cfg(not(target_os = "macos"))]
                 Some(_) => unreachable!(),
                 None => pattern.frame_at_ms(started.elapsed().as_millis() as u64),
@@ -163,8 +179,10 @@ pub fn spawn_video_pump(
             if data.is_empty() {
                 continue;
             }
-            let snapshot: Vec<Arc<TrackLocalStaticSample>> =
-                tracks.lock().map(|t| t.values().cloned().collect()).unwrap_or_default();
+            let snapshot: Vec<Arc<TrackLocalStaticSample>> = tracks
+                .lock()
+                .map(|t| t.values().cloned().collect())
+                .unwrap_or_default();
             for track in snapshot {
                 let sample = webrtc::media::Sample {
                     data: data.clone().into(),
@@ -186,7 +204,8 @@ fn new_encoder() -> Result<Encoder, String> {
     let config = EncoderConfig::new()
         .bitrate(BitRate::from_bps(1_500_000))
         .max_frame_rate(FrameRate::from_hz(15.0));
-    Encoder::with_api_config(openh264::OpenH264API::from_source(), config).map_err(|e| e.to_string())
+    Encoder::with_api_config(openh264::OpenH264API::from_source(), config)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

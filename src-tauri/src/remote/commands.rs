@@ -9,7 +9,7 @@ use base64::Engine as _;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Manager};
 
 fn dev_safe() -> bool {
@@ -98,9 +98,7 @@ fn downloads_dir(app: &AppHandle) -> Result<PathBuf, String> {
             return Ok(p);
         }
     }
-    app.path()
-        .download_dir()
-        .map_err(|e| e.to_string())
+    app.path().download_dir().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -129,7 +127,15 @@ pub async fn remote_file_begin(
     file_saves()
         .lock()
         .map_err(|_| "file map poisoned")?
-        .insert(id, FileSave { path, file, written: 0, declared_size: size });
+        .insert(
+            id,
+            FileSave {
+                path,
+                file,
+                written: 0,
+                declared_size: size,
+            },
+        );
     Ok(())
 }
 
@@ -139,7 +145,9 @@ pub async fn remote_file_data(id: String, data_b64: String) -> Result<(), String
         .decode(data_b64.as_bytes())
         .map_err(|e| format!("bad base64: {e}"))?;
     let mut map = file_saves().lock().map_err(|_| "file map poisoned")?;
-    let save = map.get_mut(&id).ok_or_else(|| "unknown file id".to_string())?;
+    let save = map
+        .get_mut(&id)
+        .ok_or_else(|| "unknown file id".to_string())?;
     // 9.4：单文件 2 GiB 上限
     if save.written + data.len() as u64 > 2 * 1024 * 1024 * 1024 {
         return Err("file too large".into());
@@ -152,7 +160,9 @@ pub async fn remote_file_data(id: String, data_b64: String) -> Result<(), String
 #[tauri::command]
 pub async fn remote_file_end(app: AppHandle, id: String) -> Result<String, String> {
     let mut map = file_saves().lock().map_err(|_| "file map poisoned")?;
-    let save = map.remove(&id).ok_or_else(|| "unknown file id".to_string())?;
+    let save = map
+        .remove(&id)
+        .ok_or_else(|| "unknown file id".to_string())?;
     drop(map);
     let mut file = save.file;
     file.flush().map_err(|e| e.to_string())?;
@@ -206,13 +216,20 @@ pub async fn remote_file_fail(id: String, reason: String) -> Result<(), String> 
 
 #[tauri::command]
 pub async fn remote_m0_report(line: String) -> Result<(), String> {
-    log::warn!("[remote] m0 report reached rust: {}", &line[..line.len().min(80)]);
+    log::warn!(
+        "[remote] m0 report reached rust: {}",
+        &line[..line.len().min(80)]
+    );
     if !super::viewer::m0_report_allowed() {
         return Ok(()); // 生产：静默忽略
     }
     let mut path = std::env::temp_dir();
     path.push("pixie-m0-report.jsonl");
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| e.to_string())?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
     writeln!(f, "{line}").map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -230,4 +247,245 @@ mod tests {
         assert_eq!(sanitize_file_name("..."), "file");
         assert_eq!(sanitize_file_name(&"x".repeat(300)).len(), 180);
     }
+}
+
+// ── 宿主会话（远程办公）──────────────────────────────────────────────────
+//
+// LAN 形态：本机起 LAN 信令服务器 + 以宿主身份连上去。房间号 / 凭据 / 配对
+// 码 / 令牌每次启动重新生成（重启即失效）。云端形态（试用站点）的 service key
+// 存在设置里，不进 git / 日志；这里给配置入口。
+
+use super::host::{spawn_host, HostConfig, HostHandle, HostStatus, TurnConfig};
+use super::signal_core::{constant_time_equal, new_host_credential, new_room_id, ticket_for};
+use std::sync::atomic::{AtomicU16, Ordering as AtomicOrdering};
+use tokio::sync::Mutex as AsyncMutex;
+
+struct HostRuntime {
+    handle: HostHandle,
+    lan_handle: tokio::task::JoinHandle<()>,
+    lan_port: u16,
+    room: String,
+    token: String,
+    name: String,
+}
+
+static HOST_RUNTIME: OnceLock<AsyncMutex<Option<HostRuntime>>> = OnceLock::new();
+
+fn host_runtime() -> &'static AsyncMutex<Option<HostRuntime>> {
+    HOST_RUNTIME.get_or_init(|| AsyncMutex::new(None))
+}
+
+static LAST_LAN_PORT: AtomicU16 = AtomicU16::new(0);
+
+fn host_status_snapshot(rt: &Option<HostRuntime>) -> HostStatus {
+    match rt {
+        Some(r) => r.handle.status.borrow().clone(),
+        None => HostStatus::default(),
+    }
+}
+
+/// 主显示器的几何（物理像素），拿不到就退回 1920×1080。
+fn display_geom(app: &AppHandle) -> crate::remote::protocol::DisplayGeom {
+    let monitor = app.primary_monitor().ok().flatten();
+    match monitor {
+        Some(m) => {
+            let s = m.size();
+            let pos = m.position();
+            crate::remote::protocol::DisplayGeom {
+                x: pos.x as i64,
+                y: pos.y as i64,
+                width: s.width.clamp(320, 1920),
+                height: s.height.clamp(240, 1080),
+            }
+        }
+        None => crate::remote::protocol::DisplayGeom {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+    }
+}
+
+/// 本机的局域网 IP（不发包：UDP connect 只选路由）。
+fn lan_ip() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("223.5.5.5:80").ok()?; // 阿里 DNS：国内路由普遍可达；仅用于选源地址
+    Some(sock.local_addr().ok()?.ip().to_string())
+}
+
+#[tauri::command]
+pub async fn remote_host_start(app: AppHandle) -> Result<HostStatus, String> {
+    let mut guard = host_runtime().lock().await;
+    if let Some(rt) = guard.as_ref() {
+        return Ok(rt.handle.status.borrow().clone());
+    }
+    let room = new_room_id();
+    let credential = new_host_credential();
+    let token = super::pairing::Pairing::new().token().to_string();
+    let ticket = ticket_for(&token);
+    let name = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "Pixie Host".to_string());
+
+    let want_port: u16 = std::env::var("PIXIE_REMOTE_LAN_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(18990);
+    let (lan_handle, mut port_rx) = super::lan::spawn_lan_server(super::lan::LanConfig {
+        room: room.clone(),
+        host_credential: credential.clone(),
+        host_name: name.clone(),
+        want_port,
+        verify_ticket: {
+            let t = ticket.clone();
+            Arc::new(move |presented: &str| constant_time_equal(presented, &t))
+        },
+    });
+    let lan_port = port_rx.recv().await.unwrap_or(0);
+    if lan_port == 0 {
+        return Err("LAN 信令端口绑定失败（18990 起都被占）".into());
+    }
+    LAST_LAN_PORT.store(lan_port, AtomicOrdering::SeqCst);
+
+    // 信令 URL：连本机的 LAN 房间（宿主角色）。日志里绝不打印带凭据的完整 URL。
+    let signal_url = format!(
+        "ws://127.0.0.1:{}/signal?r={}&role=host&h={}&v=2&name={}",
+        lan_port,
+        room,
+        credential,
+        urlencode(&name),
+    );
+
+    // 验收红线：PIXIE_REMOTE_DEV_SAFE=1 时剪贴板一律关闭、注入一律 dry-run。
+    let safe = dev_safe();
+    let injector_path = std::env::var("PIXIE_REMOTE_INJECTOR")
+        .ok()
+        .map(PathBuf::from);
+    let turn = std::env::var("PIXIE_REMOTE_TURN_URL")
+        .ok()
+        .map(|url| TurnConfig {
+            urls: vec![url],
+            username: std::env::var("PIXIE_REMOTE_TURN_USER").unwrap_or_default(),
+            credential: std::env::var("PIXIE_REMOTE_TURN_PASSWORD").unwrap_or_default(),
+        });
+
+    let cfg = HostConfig {
+        room: room.clone(),
+        credential,
+        name: name.clone(),
+        control: true,
+        turn,
+        signal_url,
+        display: display_geom(&app),
+        clipboard: !safe,
+        clipboard_push: !safe,
+        files: true,
+        use_screen: false, // SCK 需要屏幕录制授权弹窗：本验收不点弹窗，用测试图案
+        injector_path,
+        injector_dry_run: safe,
+    };
+    let handle = spawn_host(cfg)?;
+    let runtime = HostRuntime {
+        handle,
+        lan_handle,
+        lan_port,
+        room,
+        token,
+        name,
+    };
+    let status = runtime.handle.status.borrow().clone();
+    *guard = Some(runtime);
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn remote_host_stop() -> Result<(), String> {
+    let mut guard = host_runtime().lock().await;
+    if let Some(rt) = guard.take() {
+        let _ = rt.handle.tx.send(super::host::HostCmd::Stop).await;
+        rt.lan_handle.abort();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn remote_host_status() -> Result<HostStatus, String> {
+    let guard = host_runtime().lock().await;
+    Ok(host_status_snapshot(&guard))
+}
+
+#[tauri::command]
+pub async fn remote_host_rotate_code() -> Result<HostStatus, String> {
+    let guard = host_runtime().lock().await;
+    if let Some(rt) = guard.as_ref() {
+        let _ = rt.handle.tx.send(super::host::HostCmd::RotateSecret).await;
+    }
+    Ok(host_status_snapshot(&guard))
+}
+
+#[tauri::command]
+pub async fn remote_host_set_control(on: bool) -> Result<HostStatus, String> {
+    let guard = host_runtime().lock().await;
+    if let Some(rt) = guard.as_ref() {
+        let _ = rt
+            .handle
+            .tx
+            .send(super::host::HostCmd::SetControl(on))
+            .await;
+    }
+    Ok(host_status_snapshot(&guard))
+}
+
+/// 配对信息：UI 面板展示 + 二维码 SVG。URL 形态与 p2p-screen 一致：
+/// http://<LAN-IP>:<port>/pair?r=<room>&k=<token>&n=<name>
+#[tauri::command]
+pub async fn remote_host_pair_info() -> Result<serde_json::Value, String> {
+    let guard = host_runtime().lock().await;
+    let Some(rt) = guard.as_ref() else {
+        return Err("宿主未启动".into());
+    };
+    let status = rt.handle.status.borrow().clone();
+    let ip = lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
+    let url = format!(
+        "http://{}:{}/pair?r={}&k={}&n={}",
+        ip,
+        rt.lan_port,
+        rt.room,
+        rt.token,
+        urlencode(&rt.name),
+    );
+    let qr_svg = qrcode::QrCode::new(url.as_bytes())
+        .map(|code| {
+            code.render::<qrcode::render::svg::Color>()
+                .dark_color(qrcode::render::svg::Color("#000000"))
+                .light_color(qrcode::render::svg::Color("#ffffff"))
+                .quiet_zone(true)
+                .build()
+        })
+        .map_err(|e: qrcode::types::QrError| e.to_string())?;
+    Ok(serde_json::json!({
+        "running": status.running,
+        "room": status.room,
+        "codeLabel": status.code_label,
+        "signal": status.signal,
+        "control": true,
+        "peers": status.peers,
+        "pairUrl": url,
+        "qrSvg": qr_svg,
+        "lanPort": rt.lan_port,
+    }))
+}
+
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }

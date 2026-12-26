@@ -192,8 +192,16 @@ impl Device {
     }
 
     fn display_name(&self) -> String {
-        let hello_name = self.hello.as_ref().map(|h| h.name.clone()).unwrap_or_default();
-        let name = if hello_name.is_empty() { self.name.clone() } else { hello_name };
+        let hello_name = self
+            .hello
+            .as_ref()
+            .map(|h| h.name.clone())
+            .unwrap_or_default();
+        let name = if hello_name.is_empty() {
+            self.name.clone()
+        } else {
+            hello_name
+        };
         if name.is_empty() {
             format!("手机 {}", self.id.strip_prefix('p').unwrap_or(&self.id))
         } else {
@@ -204,7 +212,10 @@ impl Device {
     /// hello 里声明过某个扩展吗。
     #[allow(dead_code)] // files（9.4）方向的闸门后续版本接上
     fn has_feature(&self, f: &str) -> bool {
-        self.hello.as_ref().map(|h| h.features.iter().any(|x| x == f)).unwrap_or(false)
+        self.hello
+            .as_ref()
+            .map(|h| h.features.iter().any(|x| x == f))
+            .unwrap_or(false)
     }
 }
 
@@ -217,11 +228,17 @@ fn unix_ms() -> u64 {
 
 /// 容量裁决（协议 6 节）：返回拒绝原因；空串 = 放行。
 fn admit_refusal(devices: &HashMap<String, Device>, ticketed: bool) -> &'static str {
-    let paired = devices.values().filter(|d| d.state == DeviceState::Paired).count();
+    let paired = devices
+        .values()
+        .filter(|d| d.state == DeviceState::Paired)
+        .count();
     if paired >= MAX_DEVICES {
         return "too-many-devices";
     }
-    let unpaired: Vec<&Device> = devices.values().filter(|d| d.state != DeviceState::Paired).collect();
+    let unpaired: Vec<&Device> = devices
+        .values()
+        .filter(|d| d.state != DeviceState::Paired)
+        .collect();
     if unpaired.len() >= MAX_UNPAIRED {
         return "too-many-devices";
     }
@@ -284,7 +301,10 @@ fn spawn_clipboard_agent() -> mpsc::Sender<ClipReq> {
                     if clip.is_none() {
                         clip = arboard::Clipboard::new().ok();
                     }
-                    let ok = clip.as_mut().map(|c| c.set_text(text.clone()).is_ok()).unwrap_or(false);
+                    let ok = clip
+                        .as_mut()
+                        .map(|c| c.set_text(text.clone()).is_ok())
+                        .unwrap_or(false);
                     let _ = reply.send(ok);
                 }
             }
@@ -339,19 +359,24 @@ pub fn spawn_host(cfg: HostConfig) -> Result<HostHandle, String> {
     let (sig_ev_tx, sig_ev_rx) = mpsc::channel(256);
     let signal = super::signal::spawn_signal_client(cfg.signal_url.clone(), sig_ev_tx);
 
-    let (router, inject_rx, ack_tx, router_ev_rx) = spawn_router(Arc::new(|| unix_ms()));
-    let (injector, injector_ev_rx) = super::injector::InjectorHandle::spawn(cfg.injector_path.clone(), cfg.injector_dry_run);
+    let (router, inject_rx, ack_tx, router_ev_rx) = spawn_router(Arc::new(unix_ms));
+    let (injector, injector_ev_rx) =
+        super::injector::InjectorHandle::spawn(cfg.injector_path.clone(), cfg.injector_dry_run);
 
     let tracks: super::encoder::TrackTable = Arc::new(Mutex::new(HashMap::new()));
     super::encoder::spawn_video_pump(
         tracks.clone(),
-        cfg.display.width.min(1920).max(320),
-        cfg.display.height.min(1080).max(240),
+        cfg.display.width.clamp(320, 1920),
+        cfg.display.height.clamp(240, 1080),
         15,
         cfg.use_screen,
     );
 
-    let clip_tx = if cfg.clipboard { Some(spawn_clipboard_agent()) } else { None };
+    let clip_tx = if cfg.clipboard {
+        Some(spawn_clipboard_agent())
+    } else {
+        None
+    };
 
     let (shared_peer_tx, shared_peer_rx) = mpsc::channel::<(String, PeerEvent)>(512);
 
@@ -380,7 +405,11 @@ pub fn spawn_host(cfg: HostConfig) -> Result<HostHandle, String> {
     };
     session.publish_status();
     tokio::spawn(session.run());
-    Ok(HostHandle { tx: cmd_tx, status: status_rx, events: event_rx })
+    Ok(HostHandle {
+        tx: cmd_tx,
+        status: status_rx,
+        events: event_rx,
+    })
 }
 
 struct HostSession {
@@ -414,14 +443,21 @@ impl HostSession {
 
     fn note(&self, level: &str, text: &str) {
         log::info!("[remote] {text}");
-        self.event(HostEvent::Log { level: level.into(), text: text.into() });
+        self.event(HostEvent::Log {
+            level: level.into(),
+            text: text.into(),
+        });
     }
 
     fn publish_status(&self) {
         let peers = self
             .devices
             .values()
-            .map(|d| PeerStatus { id: d.id.clone(), name: d.display_name(), state: d.state.as_str().into() })
+            .map(|d| PeerStatus {
+                id: d.id.clone(),
+                name: d.display_name(),
+                state: d.state.as_str().into(),
+            })
             .collect();
         let _ = self.status_tx.send(HostStatus {
             running: true,
@@ -447,7 +483,10 @@ impl HostSession {
     }
 
     fn video_size(&self) -> (u32, u32) {
-        (self.cfg.display.width.min(1920).max(320), self.cfg.display.height.min(1080).max(240))
+        (
+            self.cfg.display.width.clamp(320, 1920),
+            self.cfg.display.height.clamp(240, 1080),
+        )
     }
 
     fn host_description(&self) -> Value {
@@ -463,8 +502,10 @@ impl HostSession {
     }
 
     fn ice_servers(&self, ticketed: bool) -> Vec<RTCIceServer> {
-        let mut out =
-            vec![RTCIceServer { urls: vec!["stun:stun.l.google.com:19302".into()], ..Default::default() }];
+        let mut out = vec![RTCIceServer {
+            urls: vec!["stun:stun.l.google.com:19302".into()],
+            ..Default::default()
+        }];
         if ticketed {
             if let Some(turn) = &self.cfg.turn {
                 for url in &turn.urls {
@@ -472,7 +513,6 @@ impl HostSession {
                         urls: vec![url.clone()],
                         username: turn.username.clone(),
                         credential: turn.credential.clone(),
-                        ..Default::default()
                     });
                 }
             }
@@ -508,7 +548,10 @@ impl HostSession {
     }
 
     async fn run(mut self) {
-        self.note("info", &format!("远程办公宿主已启动（房间 {}，等待连接）", self.cfg.room));
+        self.note(
+            "info",
+            &format!("远程办公宿主已启动（房间 {}，等待连接）", self.cfg.room),
+        );
 
         loop {
             let next_deadline = self.next_deadline();
@@ -586,8 +629,16 @@ impl HostSession {
             })
             .collect();
         for (id, reason) in expired {
-            let name = self.devices.get(&id).map(|d| d.display_name()).unwrap_or_default();
-            let what = if reason == "ice-failed" { "建连超时" } else { "配对超时" };
+            let name = self
+                .devices
+                .get(&id)
+                .map(|d| d.display_name())
+                .unwrap_or_default();
+            let what = if reason == "ice-failed" {
+                "建连超时"
+            } else {
+                "配对超时"
+            };
             self.note("device", &format!("{name} {what}（{reason}）"));
             self.end_device(&id, reason).await;
         }
@@ -616,7 +667,11 @@ impl HostSession {
                 self.note("signal", &format!("信令错误：{code} {message}"));
             }
             SignalEvent::Closed { code } => {
-                self.signal_state = if code == 4001 { "conflict".into() } else { "connecting".into() };
+                self.signal_state = if code == 4001 {
+                    "conflict".into()
+                } else {
+                    "connecting".into()
+                };
                 if code == 4001 {
                     self.note("signal", "信令：宿主位置被占用（另一个宿主在同一个房间）");
                 } else if code != 0 {
@@ -635,7 +690,9 @@ impl HostSession {
         let id = from.to_string();
         match msg.get("type").and_then(Value::as_str) {
             Some("answer") => {
-                let Some(dev) = self.devices.get_mut(&id) else { return };
+                let Some(dev) = self.devices.get_mut(&id) else {
+                    return;
+                };
                 let sdp = msg.get("sdp").and_then(Value::as_str).map(String::from);
                 if dev.remote_set || !dev.offered || sdp.is_none() {
                     return; // v2 每个会话只有一次 answer
@@ -651,14 +708,23 @@ impl HostSession {
                 }
             }
             Some("candidate") => {
-                let Some(dev) = self.devices.get_mut(&id) else { return };
+                let Some(dev) = self.devices.get_mut(&id) else {
+                    return;
+                };
                 if dev.recv_candidates >= MAX_CANDIDATES || !protocol::valid_candidate(&msg) {
                     return;
                 }
                 dev.recv_candidates += 1;
-                let cand = msg.get("candidate").and_then(Value::as_str).unwrap_or("").to_string();
+                let cand = msg
+                    .get("candidate")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let mid = msg.get("sdpMid").and_then(Value::as_str).map(String::from);
-                let mline = msg.get("sdpMLineIndex").and_then(Value::as_u64).map(|v| v as u16);
+                let mline = msg
+                    .get("sdpMLineIndex")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u16);
                 let peer = dev.peer.clone();
                 if let Some(mut peer) = peer {
                     if let Err(e) = peer.add_remote_candidate(cand, mid, mline).await {
@@ -669,15 +735,28 @@ impl HostSession {
             Some("bye") => {
                 let reason = msg.get("reason").and_then(Value::as_str).unwrap_or("bye");
                 let dev = self.devices.get(&id);
-                let trusted =
-                    dev.map(|d| d.state == DeviceState::Paired || reason == "user-disconnect" || reason == "auth-failed").unwrap_or(false);
+                let trusted = dev
+                    .map(|d| {
+                        d.state == DeviceState::Paired
+                            || reason == "user-disconnect"
+                            || reason == "auth-failed"
+                    })
+                    .unwrap_or(false);
                 let shown = if trusted {
                     let clean = protocol::clean_label(reason, 64);
-                    if clean.is_empty() { "bye".to_string() } else { clean }
+                    if clean.is_empty() {
+                        "bye".to_string()
+                    } else {
+                        clean
+                    }
                 } else {
                     String::new()
                 };
-                let cause = if shown.is_empty() { "手机断开".to_string() } else { format!("手机断开（{shown}）") };
+                let cause = if shown.is_empty() {
+                    "手机断开".to_string()
+                } else {
+                    format!("手机断开（{shown}）")
+                };
                 self.note("device", &cause);
                 self.end_device(&id, "").await;
             }
@@ -695,15 +774,26 @@ impl HostSession {
         let mut refusal = admit_refusal(&self.devices, ticketed);
         if !refusal.is_empty() && !ticketed {
             if let Some(victim) = evict_unticketed_candidate(&self.devices) {
-                let name = self.devices.get(&victim).map(|d| d.display_name()).unwrap_or_default();
+                let name = self
+                    .devices
+                    .get(&victim)
+                    .map(|d| d.display_name())
+                    .unwrap_or_default();
                 self.note("device", &format!("{name} 被后来的连接取代（无票的未配对连接最多 {MAX_UNPAIRED_UNTICKETED} 个）"));
                 self.end_device(&victim, "replaced").await;
                 refusal = admit_refusal(&self.devices, ticketed);
             }
         }
         if !refusal.is_empty() {
-            let name = if peer.name.is_empty() { id.clone() } else { peer.name.clone() };
-            self.note("pair", &format!("已接入的设备已满，拒绝 {name}（{refusal}）"));
+            let name = if peer.name.is_empty() {
+                id.clone()
+            } else {
+                peer.name.clone()
+            };
+            self.note(
+                "pair",
+                &format!("已接入的设备已满，拒绝 {name}（{refusal}）"),
+            );
             self.signal_send(&id, json!({ "type": "bye", "reason": refusal }));
             return;
         }
@@ -732,17 +822,30 @@ impl HostSession {
                             t.insert(id.clone(), track); // 配对前也给占位画面
                         }
                         // config 一定在 offer 之前（同一个 WebSocket，顺序有保证）
-                        self.signal_send(&id, json!({
-                            "type": "config",
-                            "iceServers": ice_servers_value(&ice),
-                            "video": video_hint(),
-                        }));
+                        self.signal_send(
+                            &id,
+                            json!({
+                                "type": "config",
+                                "iceServers": ice_servers_value(&ice),
+                                "video": video_hint(),
+                            }),
+                        );
                         self.signal_send(&id, json!({ "type": "offer", "sdp": sdp }));
-                        self.note("device", &format!(
-                            "{} 通过信令接入{}",
-                            self.devices.get(&id).map(|d| d.display_name()).unwrap_or_else(|| id.clone()),
-                            if ticketed { "" } else { "（没有带票据）" },
-                        ));
+                        self.note(
+                            "device",
+                            &format!(
+                                "{} 通过信令接入{}",
+                                self.devices
+                                    .get(&id)
+                                    .map(|d| d.display_name())
+                                    .unwrap_or_else(|| id.clone()),
+                                if ticketed {
+                                    ""
+                                } else {
+                                    "（没有带票据）"
+                                },
+                            ),
+                        );
                         self.publish_status();
                     }
                     Err(e) => {
@@ -760,8 +863,14 @@ impl HostSession {
 
     async fn on_peer_event(&mut self, id: &str, ev: PeerEvent) {
         match ev {
-            PeerEvent::Candidate { candidate, sdp_mid, sdp_mline_index } => {
-                let Some(dev) = self.devices.get_mut(id) else { return };
+            PeerEvent::Candidate {
+                candidate,
+                sdp_mid,
+                sdp_mline_index,
+            } => {
+                let Some(dev) = self.devices.get_mut(id) else {
+                    return;
+                };
                 if dev.sent_candidates >= MAX_CANDIDATES {
                     return;
                 }
@@ -770,17 +879,23 @@ impl HostSession {
                     return;
                 }
                 dev.sent_candidates += 1;
-                self.signal_send(id, json!({
-                    "type": "candidate", "candidate": candidate,
-                    "sdpMid": sdp_mid, "sdpMLineIndex": sdp_mline_index,
-                }));
+                self.signal_send(
+                    id,
+                    json!({
+                        "type": "candidate", "candidate": candidate,
+                        "sdpMid": sdp_mid, "sdpMLineIndex": sdp_mline_index,
+                    }),
+                );
             }
             PeerEvent::DcOpen => {
-                let Some(dev) = self.devices.get_mut(id) else { return };
+                let Some(dev) = self.devices.get_mut(id) else {
+                    return;
+                };
                 dev.dc_open = true;
                 dev.state = DeviceState::Connected;
                 dev.connect_deadline = None;
-                dev.unpaired_deadline = Some(Instant::now() + Duration::from_millis(UNPAIRED_TIMEOUT_MS));
+                dev.unpaired_deadline =
+                    Some(Instant::now() + Duration::from_millis(UNPAIRED_TIMEOUT_MS));
                 let name = dev.display_name();
                 self.note("device", &format!("{name} 的数据通道已打开，等待配对"));
                 self.publish_status();
@@ -788,8 +903,15 @@ impl HostSession {
             PeerEvent::DcMessage { text } => self.on_dc_message(id, text).await,
             PeerEvent::ConnectionState { state } => {
                 if state == "failed" {
-                    let name = self.devices.get(id).map(|d| d.display_name()).unwrap_or_default();
-                    self.note("device", &format!("{name} 连接失败：NAT 穿透没有成功（ICE failed）"));
+                    let name = self
+                        .devices
+                        .get(id)
+                        .map(|d| d.display_name())
+                        .unwrap_or_default();
+                    self.note(
+                        "device",
+                        &format!("{name} 连接失败：NAT 穿透没有成功（ICE failed）"),
+                    );
                     self.end_device(id, "ice-failed").await;
                 }
             }
@@ -806,15 +928,26 @@ impl HostSession {
         if utf8_length(&text) > protocol::MAX_DC_BYTES {
             return; // 超长整条忽略（协议 5 节）
         }
-        let Ok(v) = serde_json::from_str::<Value>(&text) else { return };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            return;
+        };
         if !v.is_object() {
             return;
         }
         let msg = match protocol::validate(&v) {
             ValidateOutcome::Known(m) => m,
             ValidateOutcome::Unknown => {
-                if self.devices.get(id).map(|d| d.state == DeviceState::Paired).unwrap_or(false) {
-                    self.send_to(id, HostMessage::error("unsupported", "unknown message type")).await;
+                if self
+                    .devices
+                    .get(id)
+                    .map(|d| d.state == DeviceState::Paired)
+                    .unwrap_or(false)
+                {
+                    self.send_to(
+                        id,
+                        HostMessage::error("unsupported", "unknown message type"),
+                    )
+                    .await;
                 }
                 return;
             }
@@ -823,14 +956,22 @@ impl HostSession {
                 return;
             }
             ValidateOutcome::UnsupportedVersion => {
-                self.send_to(id, HostMessage::error("unsupported-version", "please upgrade the client")).await;
+                self.send_to(
+                    id,
+                    HostMessage::error("unsupported-version", "please upgrade the client"),
+                )
+                .await;
                 self.note("device", "对方的协议版本过低（proto < 2），请升级客户端");
                 self.end_device(id, "unsupported-version").await;
                 return;
             }
         };
 
-        let paired = self.devices.get(id).map(|d| d.state == DeviceState::Paired).unwrap_or(false);
+        let paired = self
+            .devices
+            .get(id)
+            .map(|d| d.state == DeviceState::Paired)
+            .unwrap_or(false);
         if !paired {
             // 配对完成之前只处理 hello / pair-start / pair-confirm / bye（不回 ping）
             match &msg {
@@ -854,7 +995,13 @@ impl HostSession {
             }
             DcMessage::Bye { reason } => {
                 let clean = protocol::clean_label(&reason, 64);
-                self.note("device", &format!("手机断开（{}）", if clean.is_empty() { "bye" } else { &clean }));
+                self.note(
+                    "device",
+                    &format!(
+                        "手机断开（{}）",
+                        if clean.is_empty() { "bye" } else { &clean }
+                    ),
+                );
                 self.end_device(id, "").await;
             }
             DcMessage::Clipboard { text } => self.handle_clipboard(id, text).await,
@@ -877,11 +1024,22 @@ impl HostSession {
     }
 
     async fn handle_hello(&mut self, id: &str, msg: &DcMessage) {
-        let DcMessage::Hello { name, client, proto, features, clipboard_push } = msg else { return };
+        let DcMessage::Hello {
+            name,
+            client,
+            proto,
+            features,
+            clipboard_push,
+        } = msg
+        else {
+            return;
+        };
         let key = format!("{name}|{client}|{proto}|{features:?}");
         let wants_push = *clipboard_push && self.cfg.clipboard_push && self.cfg.clipboard;
         let (_changed, first, shown) = {
-            let Some(dev) = self.devices.get_mut(id) else { return };
+            let Some(dev) = self.devices.get_mut(id) else {
+                return;
+            };
             if dev.hello.as_ref().map(|h| h.key == key).unwrap_or(false) {
                 return; // 内容没有变
             }
@@ -900,10 +1058,16 @@ impl HostSession {
             (true, first, dev.display_name())
         };
         if first {
-            self.note("device", &format!("{shown} 上线（{client}，proto {proto}）"));
+            self.note(
+                "device",
+                &format!("{shown} 上线（{client}，proto {proto}）"),
+            );
         }
         if *proto > protocol::PROTOCOL {
-            self.note("device", &format!("{shown} 的协议版本（proto {proto}）比电脑端新，请升级电脑上的 Pixie"));
+            self.note(
+                "device",
+                &format!("{shown} 的协议版本（proto {proto}）比电脑端新，请升级电脑上的 Pixie"),
+            );
         }
         if wants_push {
             let baseline = self.clipboard_read().await;
@@ -918,76 +1082,137 @@ impl HostSession {
     }
 
     async fn handle_pair_start(&mut self, id: &str, msg: &DcMessage) {
-        let DcMessage::PairStart { method, a } = msg else { return };
-        let paired_count = self.devices.values().filter(|d| d.state == DeviceState::Paired).count();
+        let DcMessage::PairStart { method, a } = msg else {
+            return;
+        };
+        let paired_count = self
+            .devices
+            .values()
+            .filter(|d| d.state == DeviceState::Paired)
+            .count();
         if paired_count >= MAX_DEVICES {
             self.note("pair", "配对被拒绝：设备数已达上限");
             self.end_device(id, "too-many-devices").await;
             return;
         }
         let result = {
-            let Some(dev) = self.devices.get_mut(id) else { return };
+            let Some(dev) = self.devices.get_mut(id) else {
+                return;
+            };
             dev.pair_started_at_ms = Some(unix_ms());
             self.pairing.start(&mut dev.pair_conn, method, a)
         };
         match result {
             StartResult::Srp { method, salt, b } => {
-                let has_fp = self.devices.get(id).and_then(|d| d.fp_host.clone()).is_some();
+                let has_fp = self
+                    .devices
+                    .get(id)
+                    .and_then(|d| d.fp_host.clone())
+                    .is_some();
                 if !has_fp {
-                    self.send_to(id, HostMessage::error(
-                        "bad-request",
-                        "cannot pair: no single consistent DTLS fingerprint in the offer",
-                    )).await;
+                    self.send_to(
+                        id,
+                        HostMessage::error(
+                            "bad-request",
+                            "cannot pair: no single consistent DTLS fingerprint in the offer",
+                        ),
+                    )
+                    .await;
                     return;
                 }
-                self.send_to(id, HostMessage::PairSrp { method: method.to_string(), salt, b }).await;
+                self.send_to(
+                    id,
+                    HostMessage::PairSrp {
+                        method: method.to_string(),
+                        salt,
+                        b,
+                    },
+                )
+                .await;
             }
-            StartResult::Failed { reason, attempts_left, bye } => {
+            StartResult::Failed {
+                reason,
+                attempts_left,
+                bye,
+            } => {
                 self.pair_failed(id, reason, attempts_left, bye).await;
             }
             StartResult::BadRequest { message } => {
-                self.send_to(id, HostMessage::error("bad-request", &message)).await;
+                self.send_to(id, HostMessage::error("bad-request", &message))
+                    .await;
             }
         }
     }
 
     async fn handle_pair_confirm(&mut self, id: &str, msg: &DcMessage) {
-        let DcMessage::PairConfirm { m1 } = msg else { return };
+        let DcMessage::PairConfirm { m1 } = msg else {
+            return;
+        };
         let binding = {
-            let Some(dev) = self.devices.get_mut(id) else { return };
+            let Some(dev) = self.devices.get_mut(id) else {
+                return;
+            };
             if dev.fp_host.is_none() || dev.fp_phone.is_none() {
-                let whose = if dev.fp_host.is_some() { "手机的 answer 里" } else { "自己的 offer 里" };
+                let whose = if dev.fp_host.is_some() {
+                    "手机的 answer 里"
+                } else {
+                    "自己的 offer 里"
+                };
                 let err_text = if dev.fp_host.is_some() {
                     "cannot pair: the answer has no single consistent DTLS fingerprint"
                 } else {
                     "cannot pair: no single consistent DTLS fingerprint in the offer"
                 };
-                self.note("pair", &format!("配对被拒绝：{whose}没有一致的 DTLS 指纹，这条连接不能用来配对"));
+                self.note(
+                    "pair",
+                    &format!("配对被拒绝：{whose}没有一致的 DTLS 指纹，这条连接不能用来配对"),
+                );
                 // note 里没有 send —— 在这个块里先发错误消息
-                self.send_to(id, HostMessage::error("bad-request", err_text)).await;
+                self.send_to(id, HostMessage::error("bad-request", err_text))
+                    .await;
                 return;
             }
-            srp::channel_binding(dev.fp_host.as_deref().unwrap_or(""), dev.fp_phone.as_deref().unwrap_or(""))
+            srp::channel_binding(
+                dev.fp_host.as_deref().unwrap_or(""),
+                dev.fp_phone.as_deref().unwrap_or(""),
+            )
         };
         let result = {
-            let Some(dev) = self.devices.get_mut(id) else { return };
+            let Some(dev) = self.devices.get_mut(id) else {
+                return;
+            };
             self.pairing.confirm(&mut dev.pair_conn, m1, &binding)
         };
         match result {
             ConfirmResult::Ignored => {}
             ConfirmResult::BadRequest { message } => {
-                self.send_to(id, HostMessage::error("bad-request", &message)).await;
+                self.send_to(id, HostMessage::error("bad-request", &message))
+                    .await;
             }
-            ConfirmResult::Failed { reason, attempts_left, bye } => {
+            ConfirmResult::Failed {
+                reason,
+                attempts_left,
+                bye,
+            } => {
                 self.pair_failed(id, reason, attempts_left, bye).await;
             }
-            ConfirmResult::Paired { method, m2, session } => {
+            ConfirmResult::Paired {
+                method,
+                m2,
+                session,
+            } => {
                 let (name, peer, attempts) = {
-                    let Some(dev) = self.devices.get_mut(id) else { return };
+                    let Some(dev) = self.devices.get_mut(id) else {
+                        return;
+                    };
                     dev.state = DeviceState::Paired;
                     dev.session = session.clone();
                     dev.unpaired_deadline = None;
-                    let wants_push = dev.hello.as_ref().map(|h| h.clipboard_push).unwrap_or(false);
+                    let wants_push = dev
+                        .hello
+                        .as_ref()
+                        .map(|h| h.clipboard_push)
+                        .unwrap_or(false);
                     if wants_push && !dev.clipboard_push {
                         dev.clipboard_push = true;
                         dev.clipboard_baseline = None; // 配对成功那一刻重取基线
@@ -1014,41 +1239,72 @@ impl HostSession {
                         dev.clipboard_baseline = baseline;
                     }
                 }
-                self.send_to(id, HostMessage::Paired {
-                    proto: protocol::PROTOCOL,
-                    m2,
-                    session,
-                    control,
-                    features,
-                    host,
-                }).await;
+                self.send_to(
+                    id,
+                    HostMessage::Paired {
+                        proto: protocol::PROTOCOL,
+                        m2,
+                        session,
+                        control,
+                        features,
+                        host,
+                    },
+                )
+                .await;
                 if !control {
                     self.send_to(id, HostMessage::HostState {
                         state: json!({ "control": false, "reason": "用户在电脑上暂停了远程控制", "quality": "auto" }),
                     }).await;
                 }
-                let tail = if attempts > 0 { format!("（之前失败 {attempts} 次）") } else { String::new() };
-                self.note("pair", &format!(
-                    "{name} 用{}配对成功{tail}",
-                    if method == "code" { "配对码" } else { "配对令牌" },
-                ));
-                self.event(HostEvent::Paired { id: id.to_string(), name });
+                let tail = if attempts > 0 {
+                    format!("（之前失败 {attempts} 次）")
+                } else {
+                    String::new()
+                };
+                self.note(
+                    "pair",
+                    &format!(
+                        "{name} 用{}配对成功{tail}",
+                        if method == "code" {
+                            "配对码"
+                        } else {
+                            "配对令牌"
+                        },
+                    ),
+                );
+                self.event(HostEvent::Paired {
+                    id: id.to_string(),
+                    name,
+                });
                 self.publish_status();
             }
         }
     }
 
-    async fn pair_failed(&mut self, id: &str, reason: &'static str, attempts_left: u32, bye: Option<&'static str>) {
+    async fn pair_failed(
+        &mut self,
+        id: &str,
+        reason: &'static str,
+        attempts_left: u32,
+        bye: Option<&'static str>,
+    ) {
         if reason == "bad-code" || reason == "bad-token" {
             if let Some(dev) = self.devices.get_mut(id) {
                 dev.attempts += 1;
             }
         }
-        self.send_to(id, HostMessage::PairFailed {
-            reason: reason.to_string(),
-            attempts_left: Some(attempts_left),
-        }).await;
-        self.note("pair", &format!("配对失败：{reason}（这条连接还剩 {attempts_left} 次）"));
+        self.send_to(
+            id,
+            HostMessage::PairFailed {
+                reason: reason.to_string(),
+                attempts_left: Some(attempts_left),
+            },
+        )
+        .await;
+        self.note(
+            "pair",
+            &format!("配对失败：{reason}（这条连接还剩 {attempts_left} 次）"),
+        );
         if let Some(bye) = bye {
             self.end_device(id, bye).await;
         }
@@ -1068,9 +1324,16 @@ impl HostSession {
             return;
         }
         let chars = text.chars().count();
-        let name = self.devices.get(id).map(|d| d.display_name()).unwrap_or_default();
+        let name = self
+            .devices
+            .get(id)
+            .map(|d| d.display_name())
+            .unwrap_or_default();
         self.clipboard_write(text).await;
-        self.note("clipboard", &format!("{name} 同步了一段剪贴板文字（{chars} 个字符）"));
+        self.note(
+            "clipboard",
+            &format!("{name} 同步了一段剪贴板文字（{chars} 个字符）"),
+        );
     }
 
     async fn handle_clipboard_sync(&mut self, id: &str, on: bool) {
@@ -1083,17 +1346,32 @@ impl HostSession {
         if !allowed {
             return;
         }
-        let name = self.devices.get(id).map(|d| d.display_name()).unwrap_or_default();
+        let name = self
+            .devices
+            .get(id)
+            .map(|d| d.display_name())
+            .unwrap_or_default();
         if on {
-            let already = self.devices.get(id).map(|d| d.clipboard_push).unwrap_or(false);
+            let already = self
+                .devices
+                .get(id)
+                .map(|d| d.clipboard_push)
+                .unwrap_or(false);
             if !already {
                 if let Some(dev) = self.devices.get_mut(id) {
                     dev.clipboard_push = true;
                 }
-                self.note("clipboard", &format!("{name} 打开了电脑剪贴板同步：这条会话期间电脑剪贴板的变化会推给它"));
+                self.note(
+                    "clipboard",
+                    &format!("{name} 打开了电脑剪贴板同步：这条会话期间电脑剪贴板的变化会推给它"),
+                );
             }
         } else {
-            let was = self.devices.get(id).map(|d| d.clipboard_push).unwrap_or(false);
+            let was = self
+                .devices
+                .get(id)
+                .map(|d| d.clipboard_push)
+                .unwrap_or(false);
             if was {
                 if let Some(dev) = self.devices.get_mut(id) {
                     dev.clipboard_push = false;
@@ -1105,26 +1383,49 @@ impl HostSession {
 
     async fn handle_quality(&mut self, id: &str, level: String) {
         if !protocol::QUALITY_LEVELS.contains(&level.as_str()) {
-            self.send_to(id, HostMessage::error("bad-request", "unknown quality level")).await;
+            self.send_to(
+                id,
+                HostMessage::error("bad-request", "unknown quality level"),
+            )
+            .await;
             return;
         }
-        let name = self.devices.get(id).map(|d| d.display_name()).unwrap_or_default();
+        let name = self
+            .devices
+            .get(id)
+            .map(|d| d.display_name())
+            .unwrap_or_default();
         let (w, h) = self.video_size();
-        self.note("quality", &format!("{name}：画质切换到 {level}（本构建用固定编码参数，自动降档见后续版本）"));
-        self.send_to(id, HostMessage::HostState {
-            state: json!({ "quality": level, "video": { "width": w, "height": h, "fps": 15 } }),
-        }).await;
+        self.note(
+            "quality",
+            &format!("{name}：画质切换到 {level}（本构建用固定编码参数，自动降档见后续版本）"),
+        );
+        self.send_to(
+            id,
+            HostMessage::HostState {
+                state: json!({ "quality": level, "video": { "width": w, "height": h, "fps": 15 } }),
+            },
+        )
+        .await;
     }
 
     async fn handle_set_display(&mut self, id: &str, index: u32) {
         // v1 只有一个主显示器
         if index != 0 {
-            self.send_to(id, HostMessage::error("bad-request", "no such display")).await;
+            self.send_to(id, HostMessage::error("bad-request", "no such display"))
+                .await;
             return;
         }
         let (w, h) = self.video_size();
-        let geom = json!({ "x": self.cfg.display.x, "y": self.cfg.display.y, "width": w, "height": h });
-        self.send_to(id, HostMessage::HostState { state: json!({ "display": geom, "displays": [geom] }) }).await;
+        let geom =
+            json!({ "x": self.cfg.display.x, "y": self.cfg.display.y, "width": w, "height": h });
+        self.send_to(
+            id,
+            HostMessage::HostState {
+                state: json!({ "display": geom, "displays": [geom] }),
+            },
+        )
+        .await;
     }
 
     async fn broadcast_host_state(&self) {
@@ -1160,7 +1461,9 @@ impl HostSession {
         if pushing.is_empty() {
             return;
         }
-        let Some(text) = self.clipboard_read().await else { return };
+        let Some(text) = self.clipboard_read().await else {
+            return;
+        };
         for id in pushing {
             let changed = self
                 .devices
@@ -1171,7 +1474,8 @@ impl HostSession {
                 if let Some(dev) = self.devices.get_mut(&id) {
                     dev.clipboard_baseline = Some(text.clone());
                 }
-                self.send_to(&id, HostMessage::ClipboardPush { text: text.clone() }).await;
+                self.send_to(&id, HostMessage::ClipboardPush { text: text.clone() })
+                    .await;
             }
         }
     }
@@ -1184,7 +1488,9 @@ impl HostSession {
     }
 
     async fn clipboard_write(&self, text: String) -> bool {
-        let Some(tx) = self.clip_tx.as_ref() else { return false };
+        let Some(tx) = self.clip_tx.as_ref() else {
+            return false;
+        };
         let (tx1, rx1) = tokio::sync::oneshot::channel();
         if tx.send(ClipReq::Write(text, tx1)).await.is_err() {
             return false;
@@ -1196,7 +1502,11 @@ impl HostSession {
         use super::injector::InjectorEvent as IE;
         match ev {
             IE::Reply { id, ok, error } => {
-                let result = if ok { Ok(()) } else { Err(error.unwrap_or_else(|| "inject failed".into())) };
+                let result = if ok {
+                    Ok(())
+                } else {
+                    Err(error.unwrap_or_else(|| "inject failed".into()))
+                };
                 let _ = self.ack_tx.send((id, result)).await;
             }
             IE::Released => {
@@ -1216,11 +1526,19 @@ impl HostSession {
     }
 
     async fn end_device(&mut self, id: &str, bye_reason: &str) {
-        let Some(dev) = self.devices.remove(id) else { return };
+        let Some(dev) = self.devices.remove(id) else {
+            return;
+        };
         let was_paired = dev.state == DeviceState::Paired;
         if !bye_reason.is_empty() {
             // 先走 DataChannel（可能还没打开），再走信令；两边只有一边能到手机
-            self.dc_send(&dev, &HostMessage::Bye { reason: bye_reason.to_string() }).await;
+            self.dc_send(
+                &dev,
+                &HostMessage::Bye {
+                    reason: bye_reason.to_string(),
+                },
+            )
+            .await;
             self.signal_send(id, json!({ "type": "bye", "reason": bye_reason }));
         }
         if was_paired {
@@ -1233,7 +1551,11 @@ impl HostSession {
             peer.close().await;
         }
         let name = dev.display_name();
-        let tail = if bye_reason.is_empty() { String::new() } else { format!("（bye: {bye_reason}）") };
+        let tail = if bye_reason.is_empty() {
+            String::new()
+        } else {
+            format!("（bye: {bye_reason}）")
+        };
         self.note("device", &format!("{name} 的会话结束{tail}"));
         self.event(HostEvent::Left { id: id.to_string() });
         self.publish_status();
@@ -1248,7 +1570,10 @@ impl HostSession {
         self.injector.shutdown().await;
         self.signal.stop().await;
         self.signal_state = "stopped".into();
-        let _ = self.status_tx.send(HostStatus { running: false, ..self.status_tx.borrow().clone() });
+        let _ = self.status_tx.send(HostStatus {
+            running: false,
+            ..self.status_tx.borrow().clone()
+        });
         self.note("info", "远程办公宿主已停止");
     }
 }
@@ -1259,8 +1584,18 @@ impl HostSession {
 mod tests {
     use super::*;
 
-    fn make_device(id: &str, ticketed: bool, paired: bool, pair_started_at_ms: Option<u64>) -> Device {
-        let mut d = Device::new(id.to_string(), String::new(), ticketed, Pairing::new().new_connection());
+    fn make_device(
+        id: &str,
+        ticketed: bool,
+        paired: bool,
+        pair_started_at_ms: Option<u64>,
+    ) -> Device {
+        let mut d = Device::new(
+            id.to_string(),
+            String::new(),
+            ticketed,
+            Pairing::new().new_connection(),
+        );
         if paired {
             d.state = DeviceState::Paired;
         }
@@ -1282,7 +1617,10 @@ mod tests {
     fn admit_rejects_when_unpaired_full() {
         let mut devices = HashMap::new();
         for i in 0..MAX_UNPAIRED {
-            devices.insert(format!("pabc{i}"), make_device(&format!("pabc{i}"), true, false, None));
+            devices.insert(
+                format!("pabc{i}"),
+                make_device(&format!("pabc{i}"), true, false, None),
+            );
         }
         assert_eq!(admit_refusal(&devices, true), "too-many-devices");
     }
@@ -1291,7 +1629,10 @@ mod tests {
     fn admit_rejects_extra_unticketed_but_allows_ticketed() {
         let mut devices = HashMap::new();
         for i in 0..MAX_UNPAIRED_UNTICKETED {
-            devices.insert(format!("pabc{i}"), make_device(&format!("pabc{i}"), false, false, None));
+            devices.insert(
+                format!("pabc{i}"),
+                make_device(&format!("pabc{i}"), false, false, None),
+            );
         }
         // 无票已满（2 个），有票的还能进
         assert_eq!(admit_refusal(&devices, true), "");
@@ -1306,9 +1647,17 @@ mod tests {
         a.pair_started_at_ms = Some(unix_ms());
         devices.insert("paaaa1".into(), a);
         // 保护期外、更早
-        let mut b = make_device("pbbbb2", false, false, Some(unix_ms() - REPLACE_PROTECT_MS as u64 - 1000));
+        let mut b = make_device(
+            "pbbbb2",
+            false,
+            false,
+            Some(unix_ms() - REPLACE_PROTECT_MS as u64 - 1000),
+        );
         devices.insert("pbbbb2".into(), b);
-        assert_eq!(evict_unticketed_candidate(&devices), Some("pbbbb2".to_string()));
+        assert_eq!(
+            evict_unticketed_candidate(&devices),
+            Some("pbbbb2".to_string())
+        );
     }
 
     #[test]

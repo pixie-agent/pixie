@@ -23,10 +23,16 @@ use super::input::Op;
 #[derive(Debug, PartialEq)]
 pub enum InjectorEvent {
     /// 一条操作的回执（id = 输入路由的任务号）。
-    Reply { id: u64, ok: bool, error: Option<String> },
+    Reply {
+        id: u64,
+        ok: bool,
+        error: Option<String>,
+    },
     /// 辅助进程自己已全部松开（看门狗 / stdin 关闭 / 信号）。
     Released,
-    Permissions { ok: bool },
+    Permissions {
+        ok: bool,
+    },
     /// 进程退出。
     Exited,
 }
@@ -44,10 +50,7 @@ enum Ctl {
 impl InjectorHandle {
     /// 起辅助进程（path 为 None 时进入「不可用」模式：每条操作回错误）。
     /// 返回（句柄, 事件接收端）。
-    pub fn spawn(
-        path: Option<PathBuf>,
-        dry_run: bool,
-    ) -> (Self, mpsc::Receiver<InjectorEvent>) {
+    pub fn spawn(path: Option<PathBuf>, dry_run: bool) -> (Self, mpsc::Receiver<InjectorEvent>) {
         let (cmd_tx, cmd_rx) = mpsc::channel::<(u64, Op)>(256);
         let (ctl_tx, ctl_rx) = mpsc::channel::<Ctl>(8);
         let (ev_tx, ev_rx) = mpsc::channel::<InjectorEvent>(256);
@@ -76,14 +79,25 @@ fn op_line(id: u64, op: &Op) -> String {
         Op::Move { x, y } => json!({ "op": "move", "x": x, "y": y }),
         Op::MoveRel { dx, dy } => json!({ "op": "moveRel", "dx": dx, "dy": dy }),
         Op::Wheel { dx, dy, mods } => json!({ "op": "wheel", "dx": dx, "dy": dy, "mods": mods }),
-        Op::Button { button, down, count, mods } => {
+        Op::Button {
+            button,
+            down,
+            count,
+            mods,
+        } => {
             json!({ "op": "button", "button": button, "down": down, "count": count, "mods": mods })
         }
-        Op::Key { key, down, mods } => json!({ "op": "key", "key": key, "down": down, "mods": mods }),
+        Op::Key { key, down, mods } => {
+            json!({ "op": "key", "key": key, "down": down, "mods": mods })
+        }
         Op::Modifier { m, down } => json!({ "op": "modifier", "mod": m, "down": down }),
         Op::Text { text } => json!({ "op": "text", "text": text }),
         Op::Release => json!({ "op": "release" }),
-        Op::ReleaseHeld { keys, buttons, modifiers } => {
+        Op::ReleaseHeld {
+            keys,
+            buttons,
+            modifiers,
+        } => {
             json!({ "op": "releaseKeys", "keys": keys, "buttons": buttons, "modifiers": modifiers })
         }
     };
@@ -102,7 +116,11 @@ async fn injector_loop(
     if path.is_none() {
         while let Some((id, _op)) = cmd_rx.recv().await {
             let _ = ev_tx
-                .send(InjectorEvent::Reply { id, ok: false, error: Some("no injector configured".into()) })
+                .send(InjectorEvent::Reply {
+                    id,
+                    ok: false,
+                    error: Some("no injector configured".into()),
+                })
                 .await;
         }
         return;
@@ -142,16 +160,11 @@ async fn injector_loop(
             tokio::spawn(async move {
                 if let Some(stdout) = stdout {
                     let mut lines = BufReader::new(stdout).lines();
-                    loop {
-                        match lines.next_line().await {
-                            Ok(Some(line)) => {
-                                if let Some(evd) = parse_line(&line) {
-                                    if ev.send(evd).await.is_err() {
-                                        break;
-                                    }
-                                }
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if let Some(evd) = parse_line(&line) {
+                            if ev.send(evd).await.is_err() {
+                                break;
                             }
-                            _ => break,
                         }
                     }
                 }
@@ -231,15 +244,35 @@ mod tests {
 
     #[test]
     fn op_lines_match_injector_protocol() {
-        assert_eq!(op_line(1, &Op::Move { x: 10, y: 20 }), r#"{"id":1,"op":"move","x":10,"y":20}"#);
-        assert_eq!(op_line(2, &Op::MoveRel { dx: 1.5, dy: -2.0 }), r#"{"dx":1.5,"dy":-2.0,"id":2,"op":"moveRel"}"#);
         assert_eq!(
-            op_line(3, &Op::Key { key: "a".into(), down: true, mods: vec!["shift".into()] }),
+            op_line(1, &Op::Move { x: 10, y: 20 }),
+            r#"{"id":1,"op":"move","x":10,"y":20}"#
+        );
+        assert_eq!(
+            op_line(2, &Op::MoveRel { dx: 1.5, dy: -2.0 }),
+            r#"{"dx":1.5,"dy":-2.0,"id":2,"op":"moveRel"}"#
+        );
+        assert_eq!(
+            op_line(
+                3,
+                &Op::Key {
+                    key: "a".into(),
+                    down: true,
+                    mods: vec!["shift".into()]
+                }
+            ),
             r#"{"down":true,"id":3,"key":"a","mods":["shift"],"op":"key"}"#
         );
         assert_eq!(op_line(4, &Op::Release), r#"{"id":4,"op":"release"}"#);
         assert_eq!(
-            op_line(5, &Op::ReleaseHeld { keys: vec!["a".into()], buttons: vec![], modifiers: vec![] }),
+            op_line(
+                5,
+                &Op::ReleaseHeld {
+                    keys: vec!["a".into()],
+                    buttons: vec![],
+                    modifiers: vec![]
+                }
+            ),
             r#"{"buttons":[],"id":5,"keys":["a"],"modifiers":[],"op":"releaseKeys"}"#
         );
     }
@@ -248,13 +281,24 @@ mod tests {
     fn parses_replies_and_events() {
         assert_eq!(
             parse_line(r#"{"id":7,"ok":true,"events":[]}"#),
-            Some(InjectorEvent::Reply { id: 7, ok: true, error: None })
+            Some(InjectorEvent::Reply {
+                id: 7,
+                ok: true,
+                error: None
+            })
         );
         assert_eq!(
             parse_line(r#"{"id":8,"ok":false,"error":"boom"}"#),
-            Some(InjectorEvent::Reply { id: 8, ok: false, error: Some("boom".into()) })
+            Some(InjectorEvent::Reply {
+                id: 8,
+                ok: false,
+                error: Some("boom".into())
+            })
         );
-        assert_eq!(parse_line(r#"{"event":"released"}"#), Some(InjectorEvent::Released));
+        assert_eq!(
+            parse_line(r#"{"event":"released"}"#),
+            Some(InjectorEvent::Released)
+        );
         assert_eq!(
             parse_line(r#"{"event":"permissions","ok":false}"#),
             Some(InjectorEvent::Permissions { ok: false })

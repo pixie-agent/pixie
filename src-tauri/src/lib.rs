@@ -1,8 +1,8 @@
 pub mod cli;
 mod companion;
 mod engine;
-pub mod remote;
 mod pty;
+pub mod remote;
 mod search;
 mod summarizer;
 
@@ -10817,6 +10817,12 @@ pub fn run() {
                     remote::commands::remote_file_end,
                     remote::commands::remote_file_fail,
                     remote::commands::remote_m0_report,
+                    remote::commands::remote_host_start,
+                    remote::commands::remote_host_stop,
+                    remote::commands::remote_host_status,
+                    remote::commands::remote_host_rotate_code,
+                    remote::commands::remote_host_set_control,
+                    remote::commands::remote_host_pair_info,
                 ])
                 .build(),
         )

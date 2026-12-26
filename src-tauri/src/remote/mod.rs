@@ -8,12 +8,12 @@
 //!   * `room.rs`      — LAN signaling room state machine (port of `signaling/core.js`).
 //!   * `host.rs`      — host session state machine: pairing, devices, routing glue.
 //!   * `input.rs`     — input router (port of `src/main/input-router.js`): order,
-//!                      merge, rate limit, safe release.
+//!     merge, rate limit, safe release.
 //!   * `injector.rs`  — Swift injector helper process bridge (sidecar).
 //!   * `capture.rs`   — macOS screen capture (ScreenCaptureKit; snapshot poll first).
 //!   * `encoder.rs`   — H.264 encoding (VideoToolbox primary, openh264 fallback).
 //!   * `webrtc.rs`    — PeerConnection plumbing: placeholder track → real screen,
-//!                      DTLS fingerprints for the channel binding.
+//!     DTLS fingerprints for the channel binding.
 //!   * `filex.rs`     — file transfer gateway (protocol 9.4, port of `filex-host.js`).
 //!   * `clipboard.rs` — clipboard sharing (protocol 9.1/9.5).
 //!   * `lan.rs`       — LAN signaling server + /pair, /view, /status HTTP endpoints.
@@ -28,14 +28,14 @@ pub mod commands;
 pub mod encoder;
 pub mod filex;
 pub mod host;
-pub mod input;
 pub mod injector;
+pub mod input;
 pub mod lan;
 pub mod pairing;
 pub mod protocol;
-pub mod signal_core;
 pub mod room;
 pub mod signal;
+pub mod signal_core;
 pub mod srp;
 pub mod viewer;
 pub mod webrtc;

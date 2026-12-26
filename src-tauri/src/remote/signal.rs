@@ -10,20 +10,35 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-use crate::remote::signal_core::{handle_client_message, message_too_big, RateState, PeerSummary};
+use crate::remote::signal_core::{handle_client_message, message_too_big, PeerSummary, RateState};
 
 /// 信令 → 宿主会话的事件。
 #[derive(Debug)]
 pub enum SignalEvent {
-    Welcome { id: String, peers: Vec<PeerSummary> },
-    Joined { peer: PeerSummary },
-    Left { id: String },
+    Welcome {
+        id: String,
+        peers: Vec<PeerSummary>,
+    },
+    Joined {
+        peer: PeerSummary,
+    },
+    Left {
+        id: String,
+    },
     /// 服务端转发来的带 from 的消息（answer / candidate / bye）。
-    Message { from: String, msg: Value },
+    Message {
+        from: String,
+        msg: Value,
+    },
     /// 服务端的 error 消息。
-    ServerError { code: String, message: String },
+    ServerError {
+        code: String,
+        message: String,
+    },
     /// 连接关闭（带服务端 close code；0 = 本地发起）。
-    Closed { code: u16 },
+    Closed {
+        code: u16,
+    },
 }
 
 pub enum SignalCmd {
@@ -55,7 +70,11 @@ pub fn spawn_signal_client(url: String, events: mpsc::Sender<SignalEvent>) -> Si
     SignalClient { tx }
 }
 
-async fn signal_loop(url: String, mut cmd_rx: mpsc::Receiver<SignalCmd>, events: mpsc::Sender<SignalEvent>) {
+async fn signal_loop(
+    url: String,
+    mut cmd_rx: mpsc::Receiver<SignalCmd>,
+    events: mpsc::Sender<SignalEvent>,
+) {
     loop {
         match run_connection(&url, &mut cmd_rx, &events).await {
             Ok(()) => return, // Stop 命令
@@ -122,7 +141,7 @@ async fn run_connection(
                     match v.get("type").and_then(Value::as_str) {
                         Some("welcome") => {
                             let peers = v.get("peers").and_then(Value::as_array).map(|a| {
-                                a.iter().map(peer_from_value).flatten().collect::<Vec<_>>()
+                                a.iter().filter_map(peer_from_value).collect::<Vec<_>>()
                             }).unwrap_or_default();
                             let id = v.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                             let _ = events.send(SignalEvent::Welcome { id, peers }).await;
@@ -161,13 +180,20 @@ async fn run_connection(
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn peer_from_value(v: &Value) -> Option<PeerSummary> {
     Some(PeerSummary {
         id: v.get("id").and_then(Value::as_str)?.to_string(),
-        name: v.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+        name: v
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
         ticket: v.get("ticket").and_then(Value::as_bool).unwrap_or(false),
     })
 }
@@ -177,15 +203,25 @@ fn sanitize_url(url: &str) -> String {
     match url::Url::parse(url) {
         Ok(u) => {
             let mut u = u;
-            let _ = u.set_query(None);
-            let params: Vec<String> = url.split('?').nth(1).map(|q| {
-                q.split('&').filter_map(|kv| {
-                    let (k, v) = kv.split_once('=')?;
-                    let v = if k == "h" { "<redacted>" } else { v };
-                    Some(format!("{k}={v}"))
-                }).collect::<Vec<_>>()
-            }).unwrap_or_default();
-            if params.is_empty() { u.to_string() } else { format!("{}?{}", u, params.join("&")) }
+            u.set_query(None);
+            let params: Vec<String> = url
+                .split('?')
+                .nth(1)
+                .map(|q| {
+                    q.split('&')
+                        .filter_map(|kv| {
+                            let (k, v) = kv.split_once('=')?;
+                            let v = if k == "h" { "<redacted>" } else { v };
+                            Some(format!("{k}={v}"))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if params.is_empty() {
+                u.to_string()
+            } else {
+                format!("{}?{}", u, params.join("&"))
+            }
         }
         Err(_) => "<url>".to_string(),
     }
@@ -193,6 +229,10 @@ fn sanitize_url(url: &str) -> String {
 
 /// 处理一条服务端转发的房间消息（宿主视角）：转发规则来自 signal_core。
 /// 这个函数只给 lan.rs 的房间侧用（服务端动作）；客户端收到什么就发什么。
-pub fn server_action_for(peers: &[PeerSummary], from: &str, msg: &Value) -> crate::remote::signal_core::ServerAction {
+pub fn server_action_for(
+    peers: &[PeerSummary],
+    from: &str,
+    msg: &Value,
+) -> crate::remote::signal_core::ServerAction {
     handle_client_message(peers, from, msg)
 }

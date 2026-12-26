@@ -27,7 +27,10 @@ pub fn open_remote_view(app: &AppHandle, url: &str) -> Result<(), String> {
     }
     if let Some(existing) = app.get_webview_window(WINDOW_LABEL) {
         // 已开着：换地址并置前（换个会话 = 换个房间）
-        let _ = existing.eval(&format!("location.replace({})", serde_json::to_string(url).unwrap_or_else(|_| "\"about:blank\"".into())));
+        let _ = existing.eval(format!(
+            "location.replace({})",
+            serde_json::to_string(url).unwrap_or_else(|_| "\"about:blank\"".into())
+        ));
         let _ = existing.set_focus();
         return Ok(());
     }
@@ -39,7 +42,7 @@ pub fn open_remote_view(app: &AppHandle, url: &str) -> Result<(), String> {
         .resizable(true)
         // 查看页要能进全屏（viewer-security.js 只保留 F11 / ⌃⌘F 给自己用）
         .fullscreen(false)
-        .initialization_script(&init_script(m0));
+        .initialization_script(init_script(m0));
     builder
         .build()
         .map_err(|e| format!("failed to open remote view window: {e}"))?;
@@ -55,7 +58,8 @@ fn m0_enabled() -> bool {
 /// 注入页面的桥与（可选的）M0 证据上报。桥的形状与 p2p-screen
 /// `src/desktop/viewer-preload.js` 一致，页面零改动。
 fn init_script(m0: bool) -> String {
-    let mut js = String::from(r#"
+    let mut js = String::from(
+        r#"
 (() => {
   const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
   // 剪贴板桥（9.1/9.5）：view.js 每 1s 轮询 readText，写走 writeText。
@@ -81,7 +85,8 @@ fn init_script(m0: bool) -> String {
     saveFail: (id, reason) => invoke('plugin:remote-bridge|remote_file_fail', { id: String(id), reason: String(reason || '').slice(0, 64) }),
   };
 })();
-"#);
+"#,
+    );
     if m0 {
         js += r#"
 (() => {
@@ -129,7 +134,9 @@ pub fn m0_report_allowed() -> bool {
 /// 启动时的开发钩子：设了 PIXIE_REMOTE_VIEW_URL 就自动开查看窗口
 ///（M0 验证与冒烟自动化用；不影响正常启动路径）。
 pub fn auto_open_from_env(app: &AppHandle) {
-    let Ok(url) = std::env::var("PIXIE_REMOTE_VIEW_URL") else { return };
+    let Ok(url) = std::env::var("PIXIE_REMOTE_VIEW_URL") else {
+        return;
+    };
     if url.trim().is_empty() {
         return;
     }
@@ -145,13 +152,18 @@ pub fn auto_open_from_env(app: &AppHandle) {
         let mut last = String::new();
         for _ in 0..120 {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            let Some(win) = handle.get_webview_window(WINDOW_LABEL) else { continue };
+            let Some(win) = handle.get_webview_window(WINDOW_LABEL) else {
+                continue;
+            };
             let Ok(title) = win.title() else { continue };
             if title != last {
                 last = title.clone();
                 if title.starts_with("M0-IPC-") || !title.contains("Pixie") {
                     log::warn!("[remote] m0 title probe: {title}");
-                    m0_write_report(format!("{{\"kind\":\"title-probe\",\"title\":\"{}\"}}", title.replace('\"', "'")));
+                    m0_write_report(format!(
+                        "{{\"kind\":\"title-probe\",\"title\":\"{}\"}}",
+                        title.replace('\"', "'")
+                    ));
                 }
             }
         }
@@ -165,7 +177,11 @@ fn m0_write_report(line: String) {
     }
     let mut path = std::env::temp_dir();
     path.push("pixie-m0-report.jsonl");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
         use std::io::Write as _;
         let _ = writeln!(f, "{line}");
     }
@@ -204,7 +220,9 @@ mod capability_tests {
     #[test]
     fn remote_url_patterns_match() {
         use tauri_utils::acl::RemoteUrlPattern;
-        let page: url::Url = "http://192.168.1.3:18990/view?r=apsyusct5qfaxmnd&k=x".parse().unwrap();
+        let page: url::Url = "http://192.168.1.3:18990/view?r=apsyusct5qfaxmnd&k=x"
+            .parse()
+            .unwrap();
         let page_loop: url::Url = "http://127.0.0.1:8790/view".parse().unwrap();
         let cases = [
             ("http://192.168.1.3:*", true, "通配端口，路径缺省按 * 处理"),
@@ -214,11 +232,16 @@ mod capability_tests {
             ("http://10.0.0.9:18990/*", false, "别的地址不应命中"),
         ];
         for (pattern, should, why) in cases {
-            let parsed = pattern.parse::<RemoteUrlPattern>().unwrap_or_else(|e| panic!("{pattern}: {e}"));
+            let parsed = pattern
+                .parse::<RemoteUrlPattern>()
+                .unwrap_or_else(|e| panic!("{pattern}: {e}"));
             let hit_lan = parsed.test(&page);
             let hit_loop = parsed.test(&page_loop);
             let hit = hit_lan || hit_loop;
-            assert_eq!(hit, should, "pattern {pattern} ({why}): lan={hit_lan} loopback={hit_loop}");
+            assert_eq!(
+                hit, should,
+                "pattern {pattern} ({why}): lan={hit_lan} loopback={hit_loop}"
+            );
         }
     }
 }

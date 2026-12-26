@@ -52,7 +52,7 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 
 /// base32（RFC 4648 小写字母表）。
 pub fn base32(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity((bytes.len() * 8 + 4) / 5);
+    let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
     let mut buf = 0u32;
     let mut bits = 0u32;
     for &b in bytes {
@@ -72,7 +72,7 @@ pub fn base32(bytes: &[u8]) -> String {
 /// 局域网的宿主凭据：宿主每次启动随机生成，只存在于宿主进程内部。
 pub fn new_host_credential() -> String {
     let mut buf = [0u8; 32];
-        rand::rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     crate::remote::srp::base64url_encode(&buf)
 }
 
@@ -82,12 +82,20 @@ pub fn time_window(now_ms: u64) -> u64 {
 
 /// 跨网络的宿主凭据：由服务密钥、房间 id 和时间窗派生，服务端不需要保存任何东西。
 pub fn derive_host_credential(service_key: &str, room: &str, window: u64) -> String {
-    crate::remote::srp::base64url_encode(&hmac_sha256(service_key.as_bytes(), format!("p2ps-host-v1:{room}:{window}").as_bytes()))
+    crate::remote::srp::base64url_encode(&hmac_sha256(
+        service_key.as_bytes(),
+        format!("p2ps-host-v1:{room}:{window}").as_bytes(),
+    ))
 }
 
 /// 跨网络的访客凭据：每个房间单独一个，放进二维码。
 pub fn derive_guest_credential(service_key: &str, room: &str, window: u64) -> String {
-    base32(&hmac_sha256(service_key.as_bytes(), format!("p2ps-guest-v1:{room}:{window}").as_bytes())[..10])
+    base32(
+        &hmac_sha256(
+            service_key.as_bytes(),
+            format!("p2ps-guest-v1:{room}:{window}").as_bytes(),
+        )[..10],
+    )
 }
 
 /// 局域网的票据：手机用配对令牌算出，连信令时出示。
@@ -97,20 +105,22 @@ pub fn ticket_for(token: &str) -> String {
 
 pub fn is_room_id(s: &str) -> bool {
     // /^[a-z2-7]{16}$/
-    s.len() == ROOM_RE_CHARS && s.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+    s.len() == ROOM_RE_CHARS
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
 }
 
 /// 房间 id：16 个字符的 base32 小写。
 pub fn new_room_id() -> String {
     let mut buf = [0u8; 10];
-        rand::rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     base32(&buf)[..ROOM_RE_CHARS].to_string()
 }
 
 /// 手机在房间里的 peer id："p" + 5 个字符。
 pub fn new_peer_id() -> String {
     let mut buf = [0u8; 4];
-        rand::rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     let n = u32::from_be_bytes(buf);
     let mut out = String::from("p");
     for i in 0..5 {
@@ -165,6 +175,7 @@ pub struct JoinInfo {
 }
 
 /// 校验信令 WebSocket 的连接参数（局域网形态：宿主带 hostCredential，手机带票据 t）。
+#[allow(clippy::too_many_arguments)] // 与 JS 版 parseJoin 一一对应的移植签名
 pub fn parse_join(
     room: &str,
     role: &str,
@@ -177,23 +188,53 @@ pub fn parse_join(
 ) -> Result<JoinInfo, JoinFail> {
     let _ = now_ms_value;
     if !is_room_id(room) {
-        return Err(JoinFail { code: "bad-request", message: "invalid room", close_code: CLOSE_BAD_REQUEST, http_status: 400, reject_at_handshake: true });
+        return Err(JoinFail {
+            code: "bad-request",
+            message: "invalid room",
+            close_code: CLOSE_BAD_REQUEST,
+            http_status: 400,
+            reject_at_handshake: true,
+        });
     }
     let role = match role {
         "host" => "host",
         "phone" => "phone",
-        _ => return Err(JoinFail { code: "bad-request", message: "role must be host or phone", close_code: CLOSE_BAD_REQUEST, http_status: 400, reject_at_handshake: true }),
+        _ => {
+            return Err(JoinFail {
+                code: "bad-request",
+                message: "role must be host or phone",
+                close_code: CLOSE_BAD_REQUEST,
+                http_status: 400,
+                reject_at_handshake: true,
+            })
+        }
     };
     if let Some(v) = version {
-        if !(v.len() >= 1 && v.len() <= 4 && v.starts_with(|c: char| c.is_ascii_digit() && c != '0') && v.bytes().all(|b| b.is_ascii_digit())) {
-            return Err(JoinFail { code: "bad-request", message: "invalid protocol version", close_code: CLOSE_BAD_REQUEST, http_status: 400, reject_at_handshake: true });
+        if v.is_empty()
+            || v.len() > 4
+            || !v.starts_with(|c: char| c.is_ascii_digit() && c != '0')
+            || !v.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(JoinFail {
+                code: "bad-request",
+                message: "invalid protocol version",
+                close_code: CLOSE_BAD_REQUEST,
+                http_status: 400,
+                reject_at_handshake: true,
+            });
         }
     }
     let mut ticketed = false;
     if role == "host" {
         let expected = host_credential_expected;
         if expected.is_empty() || !constant_time_equal(host_credential.unwrap_or(""), expected) {
-            return Err(JoinFail { code: "unauthorized", message: "invalid host credential", close_code: CLOSE_UNAUTHORIZED, http_status: 401, reject_at_handshake: false });
+            return Err(JoinFail {
+                code: "unauthorized",
+                message: "invalid host credential",
+                close_code: CLOSE_UNAUTHORIZED,
+                http_status: 401,
+                reject_at_handshake: false,
+            });
         }
     } else {
         let presented = ticket.unwrap_or("");
@@ -201,7 +242,13 @@ pub fn parse_join(
             ticketed = true;
         }
     }
-    Ok(JoinInfo { room: room.to_string(), role, name: String::new(), version: version.and_then(|v| v.parse().ok()), ticket: ticketed })
+    Ok(JoinInfo {
+        room: room.to_string(),
+        role,
+        name: String::new(),
+        version: version.and_then(|v| v.parse().ok()),
+        ticket: ticketed,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -212,23 +259,57 @@ pub struct PeerSummary {
 }
 
 /// 决定一个新连接能否进入房间、分到什么 peer id。
-pub fn admit_peer(peers: &[PeerSummary], join_role: &str, join_ticket: bool) -> Result<String, JoinFail> {
+pub fn admit_peer(
+    peers: &[PeerSummary],
+    join_role: &str,
+    join_ticket: bool,
+) -> Result<String, JoinFail> {
     if peers.len() >= MAX_PEERS {
-        return Err(JoinFail { code: "room-full", message: "room is full", close_code: CLOSE_ROOM_FULL, http_status: 409, reject_at_handshake: false });
+        return Err(JoinFail {
+            code: "room-full",
+            message: "room is full",
+            close_code: CLOSE_ROOM_FULL,
+            http_status: 409,
+            reject_at_handshake: false,
+        });
     }
     if join_role == "host" {
         if peers.iter().any(|p| p.id == HOST_ID) {
-            return Err(JoinFail { code: "host-exists", message: "room already has a host", close_code: CLOSE_HOST_EXISTS, http_status: 409, reject_at_handshake: false });
+            return Err(JoinFail {
+                code: "host-exists",
+                message: "room already has a host",
+                close_code: CLOSE_HOST_EXISTS,
+                http_status: 409,
+                reject_at_handshake: false,
+            });
         }
         return Ok(HOST_ID.to_string());
     }
     // 房间只能由宿主创建：没有在线的宿主，手机进不来。
     if !peers.iter().any(|p| p.id == HOST_ID) {
-        return Err(JoinFail { code: "no-host", message: "room has no host", close_code: CLOSE_NO_HOST, http_status: 404, reject_at_handshake: false });
+        return Err(JoinFail {
+            code: "no-host",
+            message: "room has no host",
+            close_code: CLOSE_NO_HOST,
+            http_status: 404,
+            reject_at_handshake: false,
+        });
     }
     // 无票连接的数量有硬上限，剩下的位置留给带着二维码来的连接。
-    if !join_ticket && peers.iter().filter(|p| p.id != HOST_ID && !p.ticket).count() >= MAX_UNTICKETED_PHONES {
-        return Err(JoinFail { code: "room-full", message: "too many connections without a ticket", close_code: CLOSE_ROOM_FULL, http_status: 409, reject_at_handshake: false });
+    if !join_ticket
+        && peers
+            .iter()
+            .filter(|p| p.id != HOST_ID && !p.ticket)
+            .count()
+            >= MAX_UNTICKETED_PHONES
+    {
+        return Err(JoinFail {
+            code: "room-full",
+            message: "too many connections without a ticket",
+            close_code: CLOSE_ROOM_FULL,
+            http_status: 409,
+            reject_at_handshake: false,
+        });
     }
     for _ in 0..20 {
         let id = new_peer_id();
@@ -236,7 +317,13 @@ pub fn admit_peer(peers: &[PeerSummary], join_role: &str, join_ticket: bool) -> 
             return Ok(id);
         }
     }
-    Err(JoinFail { code: "room-full", message: "cannot allocate peer id", close_code: CLOSE_ROOM_FULL, http_status: 409, reject_at_handshake: false })
+    Err(JoinFail {
+        code: "room-full",
+        message: "cannot allocate peer id",
+        close_code: CLOSE_ROOM_FULL,
+        http_status: 409,
+        reject_at_handshake: false,
+    })
 }
 
 pub fn welcome_message(peer: &PeerSummary, room: &str, others: &[PeerSummary]) -> Value {
@@ -281,32 +368,53 @@ pub enum ServerAction {
 
 pub fn handle_client_message(peers: &[PeerSummary], from_id: &str, msg: &Value) -> ServerAction {
     let Some(msg_type) = msg.get("type").and_then(Value::as_str) else {
-        return ServerAction::Error { code: "bad-request".into(), message: "message must be an object with a type".into() };
+        return ServerAction::Error {
+            code: "bad-request".into(),
+            message: "message must be an object with a type".into(),
+        };
     };
     if msg_type == "ping" {
-        return ServerAction::Send { to: from_id.to_string(), text: r#"{"type":"pong"}"#.to_string() };
+        return ServerAction::Send {
+            to: from_id.to_string(),
+            text: r#"{"type":"pong"}"#.to_string(),
+        };
     }
     if msg_type == "leave" {
         return ServerAction::Leave;
     }
     if let Some(to) = msg.get("to").and_then(Value::as_str) {
         if to.is_empty() {
-            return ServerAction::Error { code: "bad-request".into(), message: "missing to".into() };
+            return ServerAction::Error {
+                code: "bad-request".into(),
+                message: "missing to".into(),
+            };
         }
         if to == from_id {
-            return ServerAction::Error { code: "bad-request".into(), message: "cannot send to yourself".into() };
+            return ServerAction::Error {
+                code: "bad-request".into(),
+                message: "cannot send to yourself".into(),
+            };
         }
         if !peers.iter().any(|p| p.id == to) {
-            return ServerAction::Error { code: "no-such-peer".into(), message: format!("peer {to} is not in the room") };
+            return ServerAction::Error {
+                code: "no-such-peer".into(),
+                message: format!("peer {to} is not in the room"),
+            };
         }
         let mut forwarded = msg.clone();
         forwarded["from"] = json!(from_id);
         if let Some(obj) = forwarded.as_object_mut() {
             obj.remove("to");
         }
-        return ServerAction::Send { to: to.to_string(), text: forwarded.to_string() };
+        return ServerAction::Send {
+            to: to.to_string(),
+            text: forwarded.to_string(),
+        };
     }
-    ServerAction::Error { code: "bad-request".into(), message: "missing to".into() }
+    ServerAction::Error {
+        code: "bad-request".into(),
+        message: "missing to".into(),
+    }
 }
 
 /// 每个连接的发送速率限制：固定窗口。
@@ -369,7 +477,10 @@ mod tests {
         assert_eq!(base32(b"f"), "my");
         assert_eq!(base32(b"fo"), "mzxq");
         assert_eq!(base32(b"foo"), "mzxw6");
-        assert_eq!(base32(b"foobar"), "mzxw6ytboi=======".split('=').next().unwrap());
+        assert_eq!(
+            base32(b"foobar"),
+            "mzxw6ytboi=======".split('=').next().unwrap()
+        );
     }
 
     #[test]
@@ -379,7 +490,10 @@ mod tests {
         let h2 = derive_host_credential("key-16-chars-ok", "abcdefghijklmnop", w);
         assert_eq!(h1, h2);
         assert_eq!(h1.len(), 43);
-        assert_ne!(derive_host_credential("key-16-chars-ok", "abcdefghijklmnop", w - 1), h1);
+        assert_ne!(
+            derive_host_credential("key-16-chars-ok", "abcdefghijklmnop", w - 1),
+            h1
+        );
         let g = derive_guest_credential("key-16-chars-ok", "abcdefghijklmnop", w);
         assert_eq!(g.len(), 16);
     }
@@ -389,23 +503,89 @@ mod tests {
         let verify = |t: &str| t == ticket_for("tok");
         let ticket = ticket_for("tok");
         // 宿主：凭据必须一致
-        assert!(parse_join("abcdefghijklmnop", "host", Some("2"), Some("cred-43-chars-aaaaaaaaaaaaaaa"), None, "cred-43-chars-aaaaaaaaaaaaaaa", &verify, 0).is_ok());
+        assert!(parse_join(
+            "abcdefghijklmnop",
+            "host",
+            Some("2"),
+            Some("cred-43-chars-aaaaaaaaaaaaaaa"),
+            None,
+            "cred-43-chars-aaaaaaaaaaaaaaa",
+            &verify,
+            0
+        )
+        .is_ok());
         assert_eq!(
-            parse_join("abcdefghijklmnop", "host", None, Some("wrong"), None, "cred", &verify, 0).err().unwrap().close_code,
+            parse_join(
+                "abcdefghijklmnop",
+                "host",
+                None,
+                Some("wrong"),
+                None,
+                "cred",
+                &verify,
+                0
+            )
+            .err()
+            .unwrap()
+            .close_code,
             CLOSE_UNAUTHORIZED
         );
         // 手机：有效票据 → 持票；坏票据 → 无票但不拒绝
-        assert!(parse_join("abcdefghijklmnop", "phone", None, None, Some(&ticket), "cred", &verify, 0).unwrap().ticket);
-        assert!(!parse_join("abcdefghijklmnop", "phone", None, None, Some("bad"), "cred", &verify, 0).unwrap().ticket);
+        assert!(
+            parse_join(
+                "abcdefghijklmnop",
+                "phone",
+                None,
+                None,
+                Some(&ticket),
+                "cred",
+                &verify,
+                0
+            )
+            .unwrap()
+            .ticket
+        );
+        assert!(
+            !parse_join(
+                "abcdefghijklmnop",
+                "phone",
+                None,
+                None,
+                Some("bad"),
+                "cred",
+                &verify,
+                0
+            )
+            .unwrap()
+            .ticket
+        );
         // 房间格式不对：握手阶段就拒绝
-        assert!(parse_join("SHORT", "phone", None, None, None, "cred", &verify, 0).unwrap_err().reject_at_handshake);
+        assert!(
+            parse_join("SHORT", "phone", None, None, None, "cred", &verify, 0)
+                .unwrap_err()
+                .reject_at_handshake
+        );
         // 版本号格式不对
-        assert!(parse_join("abcdefghijklmnop", "phone", Some("0"), None, None, "cred", &verify, 0).is_err());
+        assert!(parse_join(
+            "abcdefghijklmnop",
+            "phone",
+            Some("0"),
+            None,
+            None,
+            "cred",
+            &verify,
+            0
+        )
+        .is_err());
     }
 
     #[test]
     fn admit_peer_rules() {
-        let host = PeerSummary { id: "h".into(), name: "".into(), ticket: false };
+        let host = PeerSummary {
+            id: "h".into(),
+            name: "".into(),
+            ticket: false,
+        };
         // 没有宿主：手机进不来
         let e = admit_peer(&[], "phone", true).unwrap_err();
         assert_eq!(e.code, "no-host");
@@ -414,7 +594,13 @@ mod tests {
         let e = admit_peer(&[host.clone()], "host", false).unwrap_err();
         assert_eq!(e.close_code, CLOSE_HOST_EXISTS);
         // 无票手机最多 4 个
-        let phones: Vec<PeerSummary> = (0..4).map(|i| PeerSummary { id: format!("p{i:05}"), name: "".into(), ticket: false }).collect();
+        let phones: Vec<PeerSummary> = (0..4)
+            .map(|i| PeerSummary {
+                id: format!("p{i:05}"),
+                name: "".into(),
+                ticket: false,
+            })
+            .collect();
         let mut room = vec![host.clone()];
         room.extend(phones);
         assert!(admit_peer(&room, "phone", false).is_err());
@@ -424,8 +610,16 @@ mod tests {
     #[test]
     fn client_message_forwarding() {
         let peers = vec![
-            PeerSummary { id: "h".into(), name: "".into(), ticket: false },
-            PeerSummary { id: "pabcde".into(), name: "".into(), ticket: true },
+            PeerSummary {
+                id: "h".into(),
+                name: "".into(),
+                ticket: false,
+            },
+            PeerSummary {
+                id: "pabcde".into(),
+                name: "".into(),
+                ticket: true,
+            },
         ];
         // 转发：from 改写、to 删除、内容原样
         let msg = serde_json::json!({ "type": "offer", "to": "pabcde", "sdp": "v=0" });
@@ -446,7 +640,11 @@ mod tests {
         ));
         // 不存在的对端
         assert!(matches!(
-            handle_client_message(&peers, "h", &serde_json::json!({"type": "x", "to": "pzzzzz"})),
+            handle_client_message(
+                &peers,
+                "h",
+                &serde_json::json!({"type": "x", "to": "pzzzzz"})
+            ),
             ServerAction::Error { .. }
         ));
         // 没有 to
@@ -460,9 +658,15 @@ mod tests {
     fn rate_window() {
         let mut s = RateState::default();
         for i in 1..=RATE_MESSAGES_PER_SECOND {
-            assert!(s.allow(1000, RATE_MESSAGES_PER_SECOND, RATE_WINDOW_MS), "第 {i} 条应该放行");
+            assert!(
+                s.allow(1000, RATE_MESSAGES_PER_SECOND, RATE_WINDOW_MS),
+                "第 {i} 条应该放行"
+            );
         }
         assert!(!s.allow(1500, RATE_MESSAGES_PER_SECOND, RATE_WINDOW_MS));
-        assert!(s.allow(2001, RATE_MESSAGES_PER_SECOND, RATE_WINDOW_MS), "跨过窗口重新计数");
+        assert!(
+            s.allow(2001, RATE_MESSAGES_PER_SECOND, RATE_WINDOW_MS),
+            "跨过窗口重新计数"
+        );
     }
 }
