@@ -65,7 +65,7 @@ Pixie は `PATH` と一般的な場所（`/usr/local/bin`、Homebrew、`~/.local
 ## インストール
 
 ```bash
-git clone https://github.com/white1or1black/pixie.git
+git clone https://github.com/pixie-agent/pixie.git
 cd pixie
 
 pnpm install      # フロントエンド依存関係
