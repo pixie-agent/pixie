@@ -593,6 +593,11 @@ pub enum HostMessage {
 }
 
 impl HostMessage {
+    /// error(code, message) 通知。
+    pub fn error(code: &str, message: &str) -> Self {
+        Self::Error { code: code.to_string(), message: Some(message.to_string()) }
+    }
+
     /// 序列化成 DataChannel 文本帧；超过 8 KiB 上限返回 Err。
     pub fn encode(&self) -> Result<String, String> {
         let text = serde_json::to_string(self).map_err(|e| e.to_string())?;
