@@ -35,3 +35,6 @@ src-tauri/target/
 *.sw?
 # 旁路辅助进程编译产物（tauri externalBin 按 target-triple 后缀解析，不入库）
 src-tauri/binaries/
+
+# libvpx 源码构建的静态产物（scripts/build-libvpx.sh，见 scripts 注释）
+src-tauri/third_party/

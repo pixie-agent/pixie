@@ -1,0 +1,10 @@
+# VP8（libvpx）静态链接配置——配套 src-tauri/scripts/build-libvpx.sh。
+# 这组 env 让 libvpx-native-sys 的 build.rs 完全绕开 pkg-config（否则会找到
+# Homebrew 的动态库，打包后因签名/TeamID 校验拒载），改为静态链接我们源码
+# 构建的 universal libvpx.a（arm64+x86_64）。relative = true 表示路径相对
+# 本文件所在目录（仓库根）解析。
+[env]
+VPX_LIB_DIR = { value = "src-tauri/third_party/libvpx/lib", relative = true }
+VPX_INCLUDE_DIR = { value = "src-tauri/third_party/libvpx/include", relative = true }
+VPX_VERSION = "1.15.0"
+VPX_STATIC = "1"

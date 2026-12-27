@@ -415,7 +415,7 @@ ICE 能连之后，同机冒烟连环抓出 **5 个真问题**（每一个都会
 - `webrtc.rs`：MediaEngine 在 H264（PT 102）之外注册 VP8（PT 96，90kHz，同 RTCP 反馈集）；宿主发送轨 capability 定为 `video/VP8`（`HOST_VIDEO_MIME`，按平台 cfg 切换，非 macOS 保持 H264）。offer 的同一条 video m-line 同时列出 H264+VP8，answer 只保留交集；实际发包编码在 bind 时按 capability 定死为 VP8，不依赖 per-peer SDP 解析。
 - `vpx.rs`（新增，macOS 独占）：libvpx FFI 的 VP8 软编码器（CBR 1.5Mbps、零 lag、每 30 帧一个关键帧、realtime 档、关 alt-ref/降噪）+ 测试用软解码器；ABI 版本号逐候选探测（绑定常量随 libvpx 小版本漂移，1.15.0=36 / 1.15.2=37，不匹配会干净报错再试下一个）。
 - `encoder.rs`：泵的编码器统一为 `VideoEncoder::{H264, Vp8}`——macOS 默认 VP8（建不出来才退回 H264 并告警），其他平台保持 openh264 H.264。
-- `Cargo.toml`：`libvpx-native-sys = "5"`（macOS target 独占，Linux/Windows 不受影响）+ `rtp = "0.13"`（测试解包用）；release CI 的 macOS 任务加 `brew install libvpx`。
+- `Cargo.toml`：`libvpx-native-sys = "5"`（macOS target 独占，Linux/Windows 不受影响）+ `rtp = "0.13"`（测试解包用）；release CI 的 macOS 任务加 `brew install libvpx`（链接系统库——本做法后因打包签名问题被 §11.7 的静态链接取代）。
 - **回归测试（「视频帧真的从宿主发出并被客户端解码」）**：`e2e.rs::video_frames_flow_to_view_client`——宿主走生产 `create_peer`，视图端建 recvonly 收流轨，127.0.0.1 真实 ICE/DTLS 直连，泵编 60 帧写轨：断言 offer 带 VP8、收到 ≥20 个 RTP 包/字节量达标/PT=96、SSRC 在位；macOS 上再逐包解包（rtp Vp8Packet）重组 VP8 帧并用 libvpx 解码，断言 320×240、画面非空白、首末两帧不同（方块在动）。另有 `vpx.rs::vp8_encode_depacketize_decode_roundtrip`（编码→打包→解包→解码最小闭环）、`new_encoder_picks_vp8_on_macos`、`vp8_pump_encoder_emits_frames`。**288 条 lib 测试全绿（原 284 + 新 4），clippy `--tests --example view_verify -D warnings` 干净。**
 - **浏览器实测复验（修复后）**：headless Chrome 连修改后宿主（图案模式）`probe-vp8.json`：`codecs: [{mime:"video/VP8", payloadType:96}]`，`framesDecoded 470 / keyFrames 16 / packetsLost 0 / 1280×720 / ~11fps`，网格两帧不同，verdict PASS——桌面端在 VP8 下同样正常。
 
@@ -423,3 +423,16 @@ ICE 能连之后，同机冒烟连环抓出 **5 个真问题**（每一个都会
 - 已实测：桌面 Chrome↔修改后 Rust 宿主的 VP8 全链路（SDP 选择 PT 96 → RTP 到达 → 解码出画面且在动）；Rust↔Rust 的 RTP 流动+解包+解码（回归测试）；修复前桌面 Chrome 对 H264-only 宿主的正常解码（证明原链路无误、问题在接收端能力集）。
 - 推断（未实测，Android 环境红线+时间盒限制）：「手机 WebView 无 WebRTC H.264 软解、VP8 可解」来自 Chromium 公开资料 + p2p-screen 宿主侧的行为证据（同一手机连 VP8-capable 宿主有画面）。手机侧最终确认要主人升级 APP 后实测：配对后画面应出现移动方块（图案模式）或桌面内容（真采屏）。
 - 未做：per-peer 编码选择（桌面给 H264、手机给 VP8 的双 m-line 方案——需要页面 ontrack 改动，桌面现状已验证不动它更稳）；VP9/AV1；PLI/FIR 按需关键帧（维持周期 IDR 兜底）。
+
+### 11.7 libvpx 静态链接进主程序（2026-12-27 第三轮）
+
+**为什么改**：11.6 那轮走的是 Homebrew 动态链接。实测打包后的 Pixie.app（`otool -L`）带着 `/opt/homebrew/opt/libvpx/lib/libvpx.11.dylib`，在装了 Homebrew libvpx 的机器上 dyld 直接拒载——hardened runtime 的库校验要求同 TeamID：`code signature in '/opt/homebrew/Cellar/libvpx/1.15.2/lib/libvpx.11.dylib' not valid for use in process: ... different TeamIDs`。也就是说带 libvpx 的包发给任何用户都会启动失败；x86_64 交叉编译也链不上（brew 只给 arm64 的 .a）。结论：**libvpx 必须自带**。
+
+**做法**（与 `build-injector.sh` 同一套路：固定版本、源码构建、产物进 gitignore 缓存目录、已有合格产物就跳过）：
+- `src-tauri/scripts/build-libvpx.sh`：固定 libvpx **1.15.0**（sha256 `74360e13…365f46` 校验，官方发布桶下载，`LIBVPX_DOWNLOAD_URL` 可指镜像）；arm64 + x86_64 各自 configure/make（`--disable-vp9 --disable-examples --disable-tools --disable-docs --disable-unit-tests --enable-static --disable-shared`），`lipo` 合并 universal `libvpx.a` 放 `third_party/libvpx/lib/`（头文件在 `third_party/libvpx/include/`，均不入库）。x86_64 汇编需要 nasm（yasm 也行）——本机没有就 `brew install nasm`，脚本缺它时明确报错，不静默降级。
+- 接线两处：`tauri.conf.json` 的 beforeDevCommand/beforeBuildCommand（与注入器并列）+ `src-tauri/build.rs` 兜底（绕过 tauri 直接 cargo build/test 时产物缺失自动补建；链接发生在最终 bin 链接阶段，届时产物必然已就绪——libvpx-native-sys 的 build.rs 只发链接参数、不检查文件存在，顺序安全）。
+- 链接参数在仓库根 `.cargo/config.toml`（`[env]` + `relative = true`）：`VPX_LIB_DIR`/`VPX_INCLUDE_DIR`/`VPX_VERSION=1.15.0`/`VPX_STATIC=1`——有这些变量时 libvpx-native-sys 的 build.rs **完全绕开 pkg-config**，绝不碰 Homebrew；`VPX_VERSION=1.15.0` 命中 crate 预生成绑定 `vpx-ffi-1.15.0.rs`（vpx.rs 的 ABI 候选探测保留作兜底）。
+- CI（release.yml macOS 任务）：`brew install libvpx` → `brew install nasm`（构建脚本要的只是汇编器）。
+- 顺带修 `commands.rs::lan_ip()`：全局 VPN（WARP utun）抢默认路由时，UDP connect 源地址变成 172.16.x.x、配对二维码手机打不开。macOS 改为 getifaddrs 枚举 + 纯函数选择器 `pick_lan_ip`（虚拟口 utun/ppp/awdl/llw/bridge/lo 一律不采用；优先默认路由源地址所属物理网卡，退回第一个 UP 物理口 IPv4）；非 macOS 保持原实现。单测覆盖「默认路由在 utun、en 口有私网地址」场景。
+
+**验证**：arm64 与 x86_64 两个 target 的二进制 `otool -L` 均无 libvpx/Homebrew 动态条目、`nm` 可见静态符号（`_vpx_codec_vp8_cx` 等 243 个 `_vpx_*`）；Homebrew 不在 PATH 时构建照常成功（pkg-config 路径已死）；`cargo test --lib` 全绿、clippy `-D warnings` 干净。系统 Homebrew 文件未动（不用改名隐藏——`.cargo/config.toml` 已让构建完全不查询 pkg-config）。

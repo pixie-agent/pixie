@@ -40,9 +40,12 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
-      - name: Install libvpx (VP8 encoder for the remote-office host)
-        # remote/vpx.rs 链接系统 libvpx（macOS 发 VP8 给 WebView 的 WebRTC）。
-        run: brew install libvpx
+      - name: Install nasm (x86_64 assembler for the static libvpx build)
+        # remote/vpx.rs 静态链接 libvpx（macOS 发 VP8 给 WebView 的 WebRTC）。
+        # libvpx 的 x86_64 汇编需要 nasm；静态 .a 由 scripts/build-libvpx.sh
+        # （beforeBuildCommand / src-tauri/build.rs 兜底）源码构建，产物进
+        # gitignore 的 third_party/libvpx/，不依赖系统 Homebrew libvpx。
+        run: brew install nasm
 
       - name: Install frontend deps
         run: pnpm install

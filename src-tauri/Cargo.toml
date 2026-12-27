@@ -118,7 +118,9 @@ objc2-core-foundation = { version = "0.3", features = ["CFRunLoop", "CFDate"] }
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSError"] }
 # 远程办公被控端 VP8 编解码（macOS 独占）：Android WebView 的 WebRTC 没有
 # 可靠的 H.264 软解，VP8 是它唯一稳定基线；桌面 Chrome/Firefox/Safari 也全支持。
-# 链接系统 libvpx（Homebrew；CI macos 任务需先 `brew install libvpx`）。
+# 静态链接 scripts/build-libvpx.sh 源码构建的 universal libvpx.a（arm64+x86_64）；
+# 链接参数在仓库根 .cargo/config.toml（VPX_LIB_DIR/VPX_STATIC 等），
+# 不走 Homebrew/pkg-config——打包产物不依赖系统 libvpx。
 libvpx-native-sys = "5"
 
 # Canonical paths without the `\\?\` verbatim prefix. A task's workspace is

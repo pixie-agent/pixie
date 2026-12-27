@@ -6,8 +6,8 @@
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeDevCommand": "bash src-tauri/scripts/build-injector.sh && pnpm dev",
-    "beforeBuildCommand": "bash src-tauri/scripts/build-injector.sh && pnpm build"
+    "beforeDevCommand": "bash src-tauri/scripts/build-injector.sh && bash src-tauri/scripts/build-libvpx.sh && pnpm dev",
+    "beforeBuildCommand": "bash src-tauri/scripts/build-injector.sh && bash src-tauri/scripts/build-libvpx.sh && pnpm build"
   },
   "app": {
     "macOSPrivateApi": true,
