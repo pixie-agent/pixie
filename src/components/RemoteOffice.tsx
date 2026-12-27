@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "../hooks/useTranslation";
+import { getConfig, updateConfig, type RemoteOfficePrefs } from "../lib/storage";
 
 /** Wire shapes mirrored from `src-tauri/src/remote/{host.rs,commands.rs}`. */
 interface HostPeer {
@@ -14,7 +15,7 @@ interface HostStatus {
   room: string;
   codeLabel: string;
   signal: string;
-  /** 云端信令状态（"" = 未启用；connecting/online/conflict/stopped） */
+  /** 云端信令状态（"" = 未启用；connecting/online/conflict/failed/stopped） */
   cloud: string;
   control: boolean;
   peers: HostPeer[];
@@ -58,6 +59,10 @@ export default function RemoteOffice() {
   const [copied, setCopied] = useState<"lan" | "cloud" | "">("");
   const [joinUrl, setJoinUrl] = useState("");
   const [joinError, setJoinError] = useState<string | null>(null);
+  // 公网信令偏好（config.json `remote_office` blob；改动下次「允许连接」生效）
+  const [prefs, setPrefs] = useState<RemoteOfficePrefs>(() => ({
+    ...getConfig().remoteOffice,
+  }));
   const mountedRef = useRef(true);
 
   const refresh = useCallback(async () => {
@@ -178,6 +183,14 @@ export default function RemoteOffice() {
   const cloudOnline = running && status.cloud === "online";
   const online = running && (lanOnline || cloudOnline);
   const hasCloud = running && status.cloud !== "";
+  // 「连不上」：云端信令从未握手成功（或凭据被拒）。LAN 侧不受影响，仍可用。
+  const cloudFailed = running && status.cloud === "failed";
+  const cloudConflict = running && status.cloud === "conflict";
+
+  const savePrefs = (next: RemoteOfficePrefs) => {
+    setPrefs(next);
+    updateConfig({ remoteOffice: next });
+  };
 
   return (
     <section data-testid="remote-office">
@@ -212,7 +225,11 @@ export default function RemoteOffice() {
                     ? t("remoteOffice.hostOnline")
                     : t("remoteOffice.hostOnlineLanOnly")
               )
-              : t("remoteOffice.hostConnecting")
+              : cloudFailed
+                ? t("remoteOffice.cloudDownShort")
+                : cloudConflict
+                  ? t("remoteOffice.cloudConflict")
+                  : t("remoteOffice.hostConnecting")
             ) : (
               t("remoteOffice.hostIdle")
             )}
@@ -228,6 +245,37 @@ export default function RemoteOffice() {
               </span>
             )}
           </p>
+
+          {/* 云端信令状态单独一行，三个状态都要看得见 */}
+          {hasCloud && (
+            <p className="text-xs mt-1">
+              <span className="text-[var(--text-secondary)]">
+                {t("remoteOffice.cloudStatusLabel")}
+              </span>{" "}
+              <span
+                className={
+                  cloudOnline
+                    ? "text-[var(--text-primary)]"
+                    : cloudFailed
+                      ? "text-amber-500"
+                      : "text-[var(--text-secondary)]"
+                }
+              >
+                {cloudOnline
+                  ? t("remoteOffice.cloudStatusOnline")
+                  : cloudFailed
+                    ? t("remoteOffice.cloudStatusFailed")
+                    : cloudConflict
+                      ? t("remoteOffice.cloudConflict")
+                      : t("remoteOffice.cloudStatusConnecting")}
+              </span>
+            </p>
+          )}
+          {cloudFailed && (
+            <p className="text-xs text-amber-500 mt-1">
+              {t("remoteOffice.cloudDownHint")}
+            </p>
+          )}
 
           {running && (
             <div className="mt-3 flex gap-4 items-start">
@@ -278,19 +326,28 @@ export default function RemoteOffice() {
                 )}
                 <div className="min-w-0">
                   <p className="text-[10px] uppercase tracking-wide text-[var(--text-secondary)] mb-0.5">
-                    {t("remoteOffice.pairLink")}
+                    {hasCloud
+                      ? t("remoteOffice.pairLinkLan")
+                      : t("remoteOffice.pairLink")}
                   </p>
                   <p className="text-[11px] text-[var(--text-secondary)] font-mono break-all truncate">
                     {pairUrl || "—"}
                   </p>
-                  <button
-                    onClick={() => void copyLink("lan")}
-                    className="mt-1 px-2 py-1 rounded-md bg-[var(--bg-tertiary)] hover:bg-[var(--accent)]/20 text-[11px] text-[var(--text-primary)] transition-colors"
-                  >
-                    {copied === "lan"
-                      ? t("remoteOffice.copied")
-                      : t("remoteOffice.copyLink")}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => void copyLink("lan")}
+                      className="mt-1 px-2 py-1 rounded-md bg-[var(--bg-tertiary)] hover:bg-[var(--accent)]/20 text-[11px] text-[var(--text-primary)] transition-colors"
+                    >
+                      {copied === "lan"
+                        ? t("remoteOffice.copied")
+                        : t("remoteOffice.copyLink")}
+                    </button>
+                    {hasCloud && (
+                      <span className="mt-1 text-[10px] text-[var(--text-secondary)]">
+                        {t("remoteOffice.pairLinkLanNote")}
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
@@ -340,6 +397,47 @@ export default function RemoteOffice() {
         {running && !status.control && (
           <p className="text-xs text-amber-500">{t("remoteOffice.controlPaused")}</p>
         )}
+
+        {/* ── 被控端选项：公网连接开关 ────────────────────────── */}
+        <div className="pt-3 border-t border-[var(--border-color)]">
+          <label className="flex items-start gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={prefs.cloudEnabled}
+              onChange={(e) =>
+                savePrefs({ ...prefs, cloudEnabled: e.target.checked })
+              }
+              className="mt-0.5 accent-[var(--accent)]"
+            />
+            <span className="text-xs min-w-0">
+              <span className="text-[var(--text-primary)]">
+                {t("remoteOffice.cloudToggle")}
+              </span>
+              <span className="block text-[var(--text-secondary)] mt-0.5">
+                {prefs.cloudEnabled
+                  ? t("remoteOffice.cloudToggleOnDesc")
+                  : t("remoteOffice.cloudToggleOffDesc")}
+              </span>
+              <span className="block text-[10px] text-[var(--text-secondary)] opacity-75 mt-0.5">
+                {t("remoteOffice.cloudToggleApply")}
+              </span>
+            </span>
+          </label>
+          {prefs.cloudEnabled && (
+            <div className="mt-2 ml-6">
+              <input
+                value={prefs.cloudUrl}
+                onChange={(e) => savePrefs({ ...prefs, cloudUrl: e.target.value })}
+                placeholder={t("remoteOffice.cloudSitePlaceholder")}
+                spellCheck={false}
+                className="w-full max-w-[420px] px-2 py-1 rounded-md bg-[var(--bg-tertiary)] text-[11px] font-mono text-[var(--text-primary)] placeholder:text-[var(--text-secondary)] outline-none focus:ring-1 focus:ring-[var(--accent)]"
+              />
+              <p className="text-[10px] text-[var(--text-secondary)] mt-0.5">
+                {t("remoteOffice.cloudSiteLabel")}
+              </p>
+            </div>
+          )}
+        </div>
 
         {/* ── 控制端：连接到电脑 ──────────────────────────────── */}
         <div className="pt-3 border-t border-[var(--border-color)]">

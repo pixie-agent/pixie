@@ -448,3 +448,27 @@ ICE 能连之后，同机冒烟连环抓出 **5 个真问题**（每一个都会
 
 **经验**：bash 脚本里，多字节字符永远不要与 `$var` 紧邻（写在变量前、或隔空格/ASCII 标点）；EXIT trap 首行先 `rc=$?`；CI 与本机的 locale 差异属于「干净环境」的一部分。诊断手段：匿名 `::error::` annotations 承载日志片段（multiline 用 `%0A`、分块绕过每步注解上限）。
 
+
+### 11.9 通用连接：公网信令默认开启（开放模式）（2026-12-27 第五轮）
+
+此前云端信令只在配置了服务密钥（keyed 模式）时启用，生产构建没有密钥——实际上只挂 LAN。本轮改为：**无密钥也默认开云端信令（开放模式）**，配对链接在任意网络可用；同一局域网的两端仍由 ICE 自动直连（信令只交换连接信息，媒体/输入/文件点对点直传，不过信令服务器）。
+
+**两种云端模式**（`CloudAuth`，host.rs）：
+
+| | keyed（有服务密钥） | open（默认，无密钥） |
+|---|---|---|
+| 宿主凭据 h | `base64url(HMAC(key, "p2ps-host-v1:{room}:{window}"))`，按 30 天窗轮换 | **每次开被控随机生成 32 字节**（base64url 43 字符，与 LAN h 同格式），会话内固定 |
+| 访客凭据 g | `base32(HMAC(key, "p2ps-guest-v1:{room}:{window}")[..10])` | `base32(HMAC(key=h字符串, "p2ps-guest-open-v1:{room}")[..10])`，无时间窗 |
+| 服务端状态 | 零（凭据可离线验证） | 房间内存连接表：空房间第一个格式合法的 h 成为宿主；**宿主重连必须出示同一个 h**，换 h 视为新宿主（旧 g 随之作废） |
+
+因为服务端规则要求 h 会话内固定，**每次开被控必须换新房间 ID + 新 h**（`remote_host_start` 一直如此，commands.rs）；`CloudSignalConfig.signal_url()` 在 open 模式下原样返回固定的 h，SignalClient 的 2 秒自动重连（signal.rs `url_fn`）天然满足「重连同 h」。
+
+参考值（两端实现必须逐字节一致，已有单测锁定）：`h = AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8` 时，房间 `abcdefghijklmnop` → `g = 622bagmfy5ohhmfp`；房间 `zzzzzzzzzzzzzzzz` → `g = uuwuknaqlyfhwxzs`。
+
+**生效规则**（`resolve_cloud`，commands.rs）：站点 = `PIXIE_REMOTE_CLOUD_URL` env > 设置 `cloud_url` > 默认 `https://p2ps.1forgen.site`；密钥 = `PIXIE_REMOTE_SIGNAL_KEY` env > 设置 `signal_key`，有密钥走 keyed（老行为不变）、无密钥走 open；显式关 = 设置 `cloud_enabled: false` 或 `PIXIE_REMOTE_CLOUD_URL` 显式空串（只挂 LAN）。密钥不足 16 字符视为配置错误，告警后按 open 继续（默认「能连」优先）。
+
+**诚实状态**：云端信令状态机补了 `failed`——`code 0` 同时表示「连接失败」与「已建立后网络断开」（signal.rs 两种都返回 `Err(0)`），靠先前状态区分：从未 Welcome 过 → `failed`；在线后掉线 → `connecting`（自动重连，UI 文案如实区分）。`4003`（凭据被拒，open 模式 h 固定、重试不会变好）也归为 `failed`。UI（远程办公面板）有独立一行的「公网信令：已连接/正在连接/连不上」，连不上时提示「现在只有同一个局域网内的设备能连接」，LAN 链接降级为第二项并标注「仅限同一局域网」。设置里有公网连接开关（信令经过站点、媒体不过的说明 + 自建站点输入），改动下次「允许连接」生效。
+
+**STUN/TURN 实测**（2026-12-27，本机走 WARP，RFC 5389/5766 裸包脚本）：`stun.cloudflare.com:3478` 与 `stun.l.google.com:19302` 均正常回 Binding；ICE 列表加了 cloudflare（放首位，无 VPN 时 Google 不可达）+ Google 兜底。**TURN 中继没有可用的公共服务**：`turn.jami.net:3478` 回 STUN Binding 但对 TURN Allocate（带/不带 FINGERPRINT、UDP/TCP）一律静默丢弃，TCP 443/5349 不通；`openrelay.metered.ca`（80/443/3478）全部无响应。结论：默认 TURN 保持 jami 条目不动（无害），不加 `?transport=tcp`（实测无用）；UDP 被封的网络目前无中继可用，跨网连接依赖 UDP 出站可达 + NAT 打洞（对称 NAT 两侧会失败）。自托管者可在设置里配自己的 TURN/站点。
+
+**安全性质**：h/g 的派生方向单向，信令服务器拿到 g 也不能反推 h；配对令牌 k 仍只走配对链接 + SRP。开放模式的房间凭据「谁持有 g 谁能进信令房间」——g 在配对链接里，等同此前 LAN 形态：**链接只发给要连接的设备**。信令服务器能看到房间成员与 SDP（连接信息），看不到媒体内容。生产建议：如需更强的准入控制（限成员数、审计），部署 keyed 模式的自建站点。

@@ -54,6 +54,16 @@ export interface AppConfig {
   /** User-customizable keyboard shortcuts (action id → combo string).
  *  Always complete: invalid/missing entries fall back to DEFAULT_SHORTCUTS. */
   keyboardShortcuts: ShortcutsConfig;
+  /** 远程办公设置（config.json `remote_office` blob 的类型化子集）。
+   *  cloudEnabled=false = 显式关掉公网信令（只挂局域网）；cloudUrl 是自建站点覆盖。 */
+  remoteOffice: RemoteOfficePrefs;
+}
+
+export interface RemoteOfficePrefs {
+  /** 公网信令开关。缺省开（通用连接）；关 = 只有同一局域网的设备能连。 */
+  cloudEnabled: boolean;
+  /** 自建信令站点（自托管时覆盖默认 https://p2ps.1forgen.site；空 = 默认）。 */
+  cloudUrl: string;
 }
 
 export interface HistoryEntry {
@@ -74,6 +84,7 @@ const EMPTY_CONFIG: AppConfig = {
   engineProbeFailures: {},
   vaultPath: null,
   keyboardShortcuts: { ...DEFAULT_SHORTCUTS },
+  remoteOffice: { cloudEnabled: true, cloudUrl: "" },
 };
 
 let config: AppConfig = EMPTY_CONFIG;
@@ -249,6 +260,7 @@ interface ConfigWire {
   engine_probe_failures?: unknown;
   vault_path?: string | null;
   keyboard_shortcuts?: unknown;
+  remote_office?: unknown;
 }
 
 /** True for an engine id this build runs: `builtin` or an ACP agent. Removed
@@ -375,7 +387,7 @@ function coerceWorkspaces(raw: unknown): WorkspaceState[] {
 }
 
 function wireToConfig(w: ConfigWire | null): AppConfig {
-  if (!w) return { ...EMPTY_CONFIG };
+  if (!w) return { ...EMPTY_CONFIG, remoteOffice: { ...EMPTY_CONFIG.remoteOffice } };
   return {
     theme: isValidTheme(w.theme) ? w.theme : EMPTY_CONFIG.theme,
     uiScale: isValidUiScale(w.ui_scale) ? w.ui_scale : EMPTY_CONFIG.uiScale,
@@ -391,7 +403,32 @@ function wireToConfig(w: ConfigWire | null): AppConfig {
     engineProbeFailures: coerceEngineProbeFailures(w.engine_probe_failures),
     vaultPath: typeof w.vault_path === "string" ? w.vault_path : null,
     keyboardShortcuts: normalizeShortcuts(w.keyboard_shortcuts),
+    remoteOffice: remoteOfficeFromWire(w.remote_office),
   };
+}
+
+/** The `remote_office` blob is backend-owned (read opaquely by the Rust side:
+ *  turn_url / signal_key …). The frontend only claims two keys — everything
+ *  else must survive our wholesale rewrite of the blob, so unknown fields are
+ *  captured here on load and merged back on save. */
+let remoteOfficeExtra: Record<string, unknown> = {};
+
+function remoteOfficeFromWire(raw: unknown): RemoteOfficePrefs {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const o = raw as Record<string, unknown>;
+    const extra: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(o)) {
+      if (k !== "cloud_enabled" && k !== "cloud_url") extra[k] = v;
+    }
+    remoteOfficeExtra = extra;
+    return {
+      // Absent field (older build / hand-written config) means on.
+      cloudEnabled: o.cloud_enabled !== false,
+      cloudUrl: typeof o.cloud_url === "string" ? o.cloud_url : "",
+    };
+  }
+  remoteOfficeExtra = {};
+  return { ...EMPTY_CONFIG.remoteOffice };
 }
 
 function configToWire(c: AppConfig): ConfigWire {
@@ -414,6 +451,11 @@ function configToWire(c: AppConfig): ConfigWire {
     engine_probe_failures: c.engineProbeFailures,
     vault_path: c.vaultPath,
     keyboard_shortcuts: c.keyboardShortcuts,
+    remote_office: {
+      ...remoteOfficeExtra,
+      cloud_enabled: c.remoteOffice.cloudEnabled,
+      cloud_url: c.remoteOffice.cloudUrl,
+    },
   };
 }
 
@@ -525,6 +567,7 @@ function migrateFromLocalStorage(): { config: AppConfig; history: HistoryEntry[]
     engineProbeFailures: {},
     vaultPath: null,
     keyboardShortcuts: { ...DEFAULT_SHORTCUTS },
+    remoteOffice: { ...EMPTY_CONFIG.remoteOffice },
   };
 
   return { config, history };

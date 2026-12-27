@@ -255,6 +255,7 @@ pub async fn remote_m0_report(line: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote::signal_core;
 
     #[test]
     fn sanitize() {
@@ -265,6 +266,93 @@ mod tests {
         assert_eq!(sanitize_file_name("..."), "file");
         assert_eq!(sanitize_file_name(&"x".repeat(300)).len(), 180);
     }
+
+    fn settings(cloud_url: &str, signal_key: &str) -> RemoteOfficeSettings {
+        RemoteOfficeSettings {
+            cloud_url: cloud_url.into(),
+            signal_key: signal_key.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cloud_defaults_to_open_mode() {
+        // 无 env、无设置：默认站点 + 开放模式（新 h），这是「通用连接」的默认形态
+        let (base, auth) = resolve_cloud_parts(&settings("", ""), None, None, "h0".into())
+            .expect("默认应开启云端信令");
+        assert_eq!(base, DEFAULT_CLOUD_BASE);
+        match auth {
+            CloudAuth::Open { host_credential } => assert_eq!(host_credential, "h0"),
+            CloudAuth::Keyed { .. } => panic!("无密钥必须是开放模式"),
+        }
+    }
+
+    #[test]
+    fn cloud_explicit_off_switches() {
+        // 设置开关关 → None
+        let mut s = settings("", "");
+        s.cloud_enabled = Some(false);
+        assert!(resolve_cloud_parts(&s, None, None, "h".into()).is_none());
+        // env 站点显式空串 → None（冒烟/测试约定）
+        assert!(
+            resolve_cloud_parts(&settings("", ""), Some("  ".into()), None, "h".into()).is_none()
+        );
+    }
+
+    #[test]
+    fn cloud_env_beats_settings() {
+        // 站点：env > 设置 > 默认
+        let (base, _) = resolve_cloud_parts(
+            &settings("https://self.example.com", ""),
+            Some(" https://env.example.com/ ".into()),
+            None,
+            "h".into(),
+        )
+        .unwrap();
+        assert_eq!(base, "https://env.example.com");
+        let (base, _) = resolve_cloud_parts(
+            &settings("https://self.example.com", ""),
+            None,
+            None,
+            "h".into(),
+        )
+        .unwrap();
+        assert_eq!(base, "https://self.example.com");
+        // 密钥：env > 设置；密钥够长 → keyed 模式
+        let (_, auth) = resolve_cloud_parts(
+            &settings("", "settings-key-at-least-16ch"),
+            None,
+            Some("env-key-at-least-16ch!".into()),
+            "h".into(),
+        )
+        .unwrap();
+        match auth {
+            CloudAuth::Keyed { service_key } => assert_eq!(service_key, "env-key-at-least-16ch!"),
+            CloudAuth::Open { .. } => panic!("有密钥必须是 keyed 模式"),
+        }
+    }
+
+    #[test]
+    fn cloud_short_key_falls_back_to_open() {
+        // 太短的密钥：不关云端（默认要能连），降级为开放模式 + 告警
+        let (_, auth) =
+            resolve_cloud_parts(&settings("", "short"), None, None, "h".into()).unwrap();
+        assert!(matches!(auth, CloudAuth::Open { .. }));
+    }
+
+    #[test]
+    fn room_and_host_credential_fresh_per_start() {
+        // 每次开被控必须换新房间 id + 新宿主凭据（服务端规则：空房间第一个 h
+        // 成为宿主、重连必须同一个 h——不复用才能避免旧房间残留）。
+        let r1 = new_room_id();
+        let r2 = new_room_id();
+        let h1 = new_host_credential();
+        let h2 = new_host_credential();
+        assert_ne!(r1, r2);
+        assert_ne!(h1, h2);
+        assert!(signal_core::is_room_id(&r1));
+        assert_eq!(h1.len(), signal_core::CREDENTIAL_CHARS);
+    }
 }
 
 // ── 宿主会话（远程办公）──────────────────────────────────────────────────
@@ -273,7 +361,9 @@ mod tests {
 // 码 / 令牌每次启动重新生成（重启即失效）。云端形态（试用站点）的 service key
 // 存在设置里，不进 git / 日志；这里给配置入口。
 
-use super::host::{spawn_host, CloudSignalConfig, HostConfig, HostHandle, HostStatus, TurnConfig};
+use super::host::{
+    spawn_host, CloudAuth, CloudSignalConfig, HostConfig, HostHandle, HostStatus, TurnConfig,
+};
 use super::signal_core::{constant_time_equal, new_host_credential, new_room_id, ticket_for};
 use std::sync::atomic::{AtomicU16, Ordering as AtomicOrdering};
 use tokio::sync::Mutex as AsyncMutex;
@@ -284,7 +374,8 @@ struct HostRuntime {
     lan_port: u16,
     room: String,
     name: String,
-    /// 云端信令（None = 未配服务密钥，只挂 LAN）。
+    /// 云端信令（Some = 同时挂云端信令，公网配对链接可用；None = 只挂 LAN）。
+    /// 开放模式下任何构建都默认 Some（见 resolve_cloud）。
     cloud: Option<CloudSignalConfig>,
     /// 当前生效的 TURN 中继（UI 只回显 URL；凭据不进 IPC/日志）。
     turn_url: String,
@@ -391,7 +482,9 @@ fn local_ifaces() -> Vec<(String, Vec<std::net::IpAddr>)> {
         let mut cur = ifap;
         while !cur.is_null() {
             let ifa = &*cur;
-            let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
+            let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
+                .to_string_lossy()
+                .into_owned();
             let addr = ifa.ifa_addr;
             let up = (ifa.ifa_flags & libc::IFF_UP as libc::c_uint) != 0;
             if up && !addr.is_null() && (*addr).sa_family as i32 == libc::AF_INET {
@@ -575,6 +668,8 @@ struct RemoteOfficeSettings {
     turn_password: String,
     cloud_url: String,
     signal_key: String,
+    /// 公网信令开关。缺字段 = 开（老配置默认行为不变）；显式 false = 关（只挂 LAN）。
+    cloud_enabled: Option<bool>,
 }
 
 /// 从 app 数据目录的 config.json 读远程办公设置；缺失/损坏按未设置处理。
@@ -622,36 +717,74 @@ fn resolve_turn(app: &AppHandle) -> Option<TurnConfig> {
     })
 }
 
-/// 云端信令生效值：环境变量 > 设置；站点缺省公网站点，服务密钥缺省无（只挂 LAN）。
+/// 云端信令生效值。默认**开**（开放模式）：站点缺省公网站点、无服务密钥——
+/// 宿主每次启动随机生成会话内固定的 `h`，配对链接带从 `h` 派生的 `g`
+/// （约定见 host.rs CloudAuth 注释）。同一局域网的两端仍由 ICE 自动直连，
+/// 公网信令只是交换连接信息，画面/输入/文件不过它。
+///
+/// 优先级：站点 = PIXIE_REMOTE_CLOUD_URL env > 设置 cloud_url > 内置默认；
+/// 服务密钥 = PIXIE_REMOTE_SIGNAL_KEY env > 设置 signal_key。**有密钥 = keyed
+/// 模式**（按时间窗派生，行为与老版本一致）；无密钥 = 开放模式。
+/// 显式关：设置 `cloud_enabled: false`，或 PIXIE_REMOTE_CLOUD_URL 显式空串
+/// （与 resolve_turn 的 env 约定一致，冒烟/测试用）。
 fn resolve_cloud(app: &AppHandle, room: &str, name: &str) -> Option<CloudSignalConfig> {
-    let env_key = std::env::var("PIXIE_REMOTE_SIGNAL_KEY")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
     let s = remote_office_settings(app);
-    let key = env_key.or_else(|| {
-        let k = s.signal_key.trim().to_string();
-        (!k.is_empty()).then_some(k)
-    })?;
-    if key.len() < 16 {
-        log::warn!("[remote] 云端信令服务密钥太短（至少 16 字符），忽略");
-        return None;
-    }
-    let base = std::env::var("PIXIE_REMOTE_CLOUD_URL")
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let b = s.cloud_url.trim().trim_end_matches('/').to_string();
-            (!b.is_empty()).then_some(b)
-        })
-        .unwrap_or_else(|| DEFAULT_CLOUD_BASE.to_string());
+    let env_url = std::env::var("PIXIE_REMOTE_CLOUD_URL").ok();
+    let env_key = std::env::var("PIXIE_REMOTE_SIGNAL_KEY").ok();
+    let (base, auth) = resolve_cloud_parts(&s, env_url, env_key, new_host_credential())?;
     Some(CloudSignalConfig {
         base,
         room: room.to_string(),
         name: name.to_string(),
-        service_key: key,
+        auth,
     })
+}
+
+/// 纯函数核：设置与环境变量都作为参数传入（环境变量进程级全局，单测直接喂值），
+/// `host_credential` 由调用方现场生成（每次开被控必须新鲜）。返回 (站点, 模式)；
+/// None = 显式关（只挂局域网）。
+fn resolve_cloud_parts(
+    settings: &RemoteOfficeSettings,
+    env_url: Option<String>,
+    env_key: Option<String>,
+    host_credential: String,
+) -> Option<(String, CloudAuth)> {
+    if settings.cloud_enabled == Some(false) {
+        log::info!("[remote] 云端信令已在设置里关闭，只挂局域网");
+        return None;
+    }
+    if let Some(u) = &env_url {
+        if u.trim().is_empty() {
+            log::info!("[remote] PIXIE_REMOTE_CLOUD_URL 为空 = 显式关闭云端信令，只挂局域网");
+            return None;
+        }
+    }
+    let base = env_url
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .or_else(|| {
+            let b = settings.cloud_url.trim().trim_end_matches('/').to_string();
+            (!b.is_empty()).then_some(b)
+        })
+        .unwrap_or_else(|| DEFAULT_CLOUD_BASE.to_string());
+    let key = env_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let k = settings.signal_key.trim().to_string();
+            (!k.is_empty()).then_some(k)
+        });
+    let auth = match key {
+        Some(key) => {
+            if key.len() < 16 {
+                log::warn!("[remote] 云端信令服务密钥太短（至少 16 字符），忽略，按开放模式继续");
+                CloudAuth::Open { host_credential }
+            } else {
+                CloudAuth::Keyed { service_key: key }
+            }
+        }
+        None => CloudAuth::Open { host_credential },
+    };
+    Some((base, auth))
 }
 
 /// 配对信息：UI 面板展示 + 二维码 SVG。URL 形态与 p2p-screen 一致：
@@ -769,7 +902,11 @@ mod lan_ip_tests {
     fn warp_default_route_on_utun_falls_back_to_physical_iface() {
         // WARP 全局模式：默认路由源地址是 utun4 的 172.16.0.2，
         // 手机要访问的是 en1 的 192.168.1.3。
-        let ifaces = ips(&[("lo0", "127.0.0.1"), ("utun4", "172.16.0.2"), ("en1", "192.168.1.3")]);
+        let ifaces = ips(&[
+            ("lo0", "127.0.0.1"),
+            ("utun4", "172.16.0.2"),
+            ("en1", "192.168.1.3"),
+        ]);
         let picked = pick_lan_ip(&ifaces, Some(v4("172.16.0.2")));
         assert_eq!(picked, Some(v4("192.168.1.3")));
     }
@@ -778,18 +915,29 @@ mod lan_ip_tests {
     fn default_route_on_physical_iface_wins() {
         // 多网卡：默认路由在 en1，就用 en1 的地址，不退到别的口。
         let ifaces = ips(&[("en0", "10.0.0.5"), ("en1", "192.168.1.3")]);
-        assert_eq!(pick_lan_ip(&ifaces, Some(v4("192.168.1.3"))), Some(v4("192.168.1.3")));
+        assert_eq!(
+            pick_lan_ip(&ifaces, Some(v4("192.168.1.3"))),
+            Some(v4("192.168.1.3"))
+        );
     }
 
     #[test]
     fn no_default_ip_picks_first_physical_ipv4() {
-        let ifaces = ips(&[("utun4", "172.16.0.2"), ("en0", "192.168.1.3"), ("en1", "10.0.0.5")]);
+        let ifaces = ips(&[
+            ("utun4", "172.16.0.2"),
+            ("en0", "192.168.1.3"),
+            ("en1", "10.0.0.5"),
+        ]);
         assert_eq!(pick_lan_ip(&ifaces, None), Some(v4("192.168.1.3")));
     }
 
     #[test]
     fn only_virtual_ifaces_yields_none() {
-        let ifaces = ips(&[("lo0", "127.0.0.1"), ("utun4", "172.16.0.2"), ("awdl0", "169.254.7.7")]);
+        let ifaces = ips(&[
+            ("lo0", "127.0.0.1"),
+            ("utun4", "172.16.0.2"),
+            ("awdl0", "169.254.7.7"),
+        ]);
         assert_eq!(pick_lan_ip(&ifaces, Some(v4("172.16.0.2"))), None);
     }
 

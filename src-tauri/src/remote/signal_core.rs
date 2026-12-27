@@ -98,6 +98,17 @@ pub fn derive_guest_credential(service_key: &str, room: &str, window: u64) -> St
     )
 }
 
+/// 开放模式（无服务密钥）的访客凭据：密钥就是宿主凭据字符串本身，消息带房间 id，无时间窗。
+/// 与 p2p-screen 服务端开放模式必须逐字节一致（参考值见下方测试）。
+pub fn derive_guest_credential_open(host_credential: &str, room: &str) -> String {
+    base32(
+        &hmac_sha256(
+            host_credential.as_bytes(),
+            format!("p2ps-guest-open-v1:{room}").as_bytes(),
+        )[..10],
+    )
+}
+
 /// 局域网的票据：手机用配对令牌算出，连信令时出示。
 pub fn ticket_for(token: &str) -> String {
     crate::remote::srp::base64url_encode(&hmac_sha256(token.as_bytes(), b"p2ps-ticket-v1"))
@@ -496,6 +507,21 @@ mod tests {
         );
         let g = derive_guest_credential("key-16-chars-ok", "abcdefghijklmnop", w);
         assert_eq!(g.len(), 16);
+    }
+
+    #[test]
+    fn open_mode_guest_credential_matches_reference() {
+        // 与 p2p-screen 服务端开放模式约定的两组参考值逐字节一致
+        // （HMAC-SHA256: key = h 字符串的 UTF-8 字节, msg = "p2ps-guest-open-v1:" + room）。
+        let h = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+        assert_eq!(
+            derive_guest_credential_open(h, "abcdefghijklmnop"),
+            "622bagmfy5ohhmfp"
+        );
+        assert_eq!(
+            derive_guest_credential_open(h, "zzzzzzzzzzzzzzzz"),
+            "uuwuknaqlyfhwxzs"
+        );
     }
 
     #[test]

@@ -46,7 +46,8 @@ pub struct HostStatus {
     pub token: String,
     /// connecting / online / conflict / stopped（LAN 信令）
     pub signal: String,
-    /// 云端信令状态（"" = 未启用云端）
+    /// 云端信令状态（"" = 未启用云端；connecting/online/conflict/failed/stopped）。
+    /// failed = 连不上（从未 Welcome）或凭据被拒——UI 据此提示「只有局域网可连」。
     pub cloud: String,
     /// 是否允许对方控制（鼠标/键盘）。供设置页状态显示与开关用；
     /// 之前没报给 UI，pair_info 写死 true，导致「关掉后回不来」。
@@ -71,24 +72,42 @@ pub struct TurnConfig {
     pub credential: String,
 }
 
-/// 云端信令（与 LAN 信令并行；不互斥）。凭据都由 service key 派生
-/// （signal_core，附录 B 的语义），service key 本身不出现在任何 URL、
-/// 日志或配对链接里——派生方向是单向的。
+/// 云端信令（与 LAN 信令并行；不互斥）。凭据都不出现在任何 URL、日志或
+/// 配对链接里——派生方向是单向的（signal_core，附录 B 的语义）。
+///
+/// 两种模式（CloudAuth）：
+/// - **Keyed**：部署了服务密钥 SIGNAL_KEY 的站点。h/g 按「密钥 + 房间 + 30 天窗」派生，
+///   跨窗重连换新凭据，服务端无需保存任何东西。
+/// - **Open**（默认，生产构建无密钥时的形态）：宿主每次启动随机生成 32 字节 h
+///   （base64url，43 字符，格式与 LAN h 相同），本次会话内固定；g 从 h 派生
+///   （`p2ps-guest-open-v1:` + 房间 id）。服务端规则：空房间第一个格式合法的
+///   h 成为宿主，重连必须出示同一个 h——所以每次启动必须换新房间 id + 新 h。
+#[derive(Clone)]
+pub enum CloudAuth {
+    Keyed { service_key: String },
+    Open { host_credential: String },
+}
+
 #[derive(Clone)]
 pub struct CloudSignalConfig {
     /// 站点 https 基址（如 https://p2ps.1forgen.site；配对/控制页也在这上面）。
     pub base: String,
     pub room: String,
     pub name: String,
-    /// 服务密钥 SIGNAL_KEY：只用于本地派生，来自环境/本地配置，不进 git/日志。
-    pub service_key: String,
+    pub auth: CloudAuth,
 }
 
 impl CloudSignalConfig {
-    /// 信令 wss 地址：每次调用都用当前时间窗重新派生 `h`（跨窗重连换新凭据）。
+    /// 信令 wss 地址。Keyed：每次调用用当前时间窗重新派生 `h`（跨窗重连换新凭据）；
+    /// Open：返回会话内固定的随机 h（重连必须同一个，见 CloudAuth 注释）。
     fn signal_url(&self) -> String {
-        let window = super::signal_core::time_window(unix_ms());
-        let h = super::signal_core::derive_host_credential(&self.service_key, &self.room, window);
+        let h = match &self.auth {
+            CloudAuth::Keyed { service_key } => {
+                let window = super::signal_core::time_window(unix_ms());
+                super::signal_core::derive_host_credential(service_key, &self.room, window)
+            }
+            CloudAuth::Open { host_credential } => host_credential.clone(),
+        };
         format!(
             "{}/signal?r={}&role=host&h={}&v=2&name={}",
             ws_base(&self.base),
@@ -98,10 +117,17 @@ impl CloudSignalConfig {
         )
     }
 
-    /// 当前时间窗的访客凭据（配对链接的 `g`；链接可公开分发）。
+    /// 访客凭据（配对链接的 `g`；链接可公开分发）。
     pub fn guest_credential(&self) -> String {
-        let window = super::signal_core::time_window(unix_ms());
-        super::signal_core::derive_guest_credential(&self.service_key, &self.room, window)
+        match &self.auth {
+            CloudAuth::Keyed { service_key } => {
+                let window = super::signal_core::time_window(unix_ms());
+                super::signal_core::derive_guest_credential(service_key, &self.room, window)
+            }
+            CloudAuth::Open { host_credential } => {
+                super::signal_core::derive_guest_credential_open(host_credential, &self.room)
+            }
+        }
     }
 
     /// 公网配对链接：`g` 管信令准入（持票），`k` 管 DC 配对（SRP 密码）。
@@ -621,8 +647,14 @@ impl HostSession {
     }
 
     fn ice_servers(&self, ticketed: bool) -> Vec<RTCIceServer> {
+        // 两条 STUN 都实测可回 Binding（2026-12-27，本机走 WARP）：cloudflare 与
+        // google。cloudflare 放前面——国内无 VPN 时 google 不可达，cloudflare
+        // anycast 一般可达；多 STUN 只是多几条候选路径，不影响同一局域网直连。
         let mut out = vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".into()],
+            urls: vec![
+                "stun:stun.cloudflare.com:3478".into(),
+                "stun:stun.l.google.com:19302".into(),
+            ],
             ..Default::default()
         }];
         if ticketed {
@@ -827,9 +859,23 @@ impl HostSession {
                 self.note("signal", &format!("{where_}错误：{code} {message}"));
             }
             SignalEvent::Closed { src, code } => {
-                // 只断这条信令上的设备：另一条（LAN 或云端）不受影响
+                // 只断这条信令上的设备：另一条（LAN 或云端）不受影响。
+                // code 0 有两种来源（signal.rs：本地发起/网络错误，及 connect 失败），
+                // 只能靠先前的状态区分：云端在线时掉线 → connecting（用同一个 h 自动
+                // 重连）；从没收到过 Welcome 又断 → failed（「连不上」，不再假装在连）。
+                // 4003 = 凭据被拒（开放模式 h 是会话固定的，重试不会变好）→ failed。
+                // signal_loop 每 2s 仍会重试，Welcome 一到就回 online。
+                let prior_cloud = self.cloud_state.clone();
                 let state = if code == 4001 {
                     "conflict".into()
+                } else if src == SRC_CLOUD && code == 4003 {
+                    "failed".into()
+                } else if src == SRC_CLOUD && code == 0 {
+                    match prior_cloud.as_str() {
+                        "online" => "connecting".into(),
+                        "connecting" => "failed".into(),
+                        other => other.into(), // conflict / failed 保持不变
+                    }
                 } else {
                     "connecting".into()
                 };
@@ -847,6 +893,11 @@ impl HostSession {
                     self.note(
                         "signal",
                         &format!("{where_}：宿主位置被占用（另一个宿主在同一个房间）"),
+                    );
+                } else if code == 4003 {
+                    self.note(
+                        "signal",
+                        &format!("{where_}：凭据被拒（code 4003），两秒后重试"),
                     );
                 } else if code != 0 {
                     self.note(
@@ -1924,7 +1975,9 @@ mod tests {
             base: "https://p2ps.1forgen.site".into(),
             room: "apsyusct5qfaxmnd".into(),
             name: "MacBook Pro".into(),
-            service_key: "test-service-key-0123456789".into(),
+            auth: CloudAuth::Keyed {
+                service_key: "test-service-key-0123456789".into(),
+            },
         };
         let url = cfg.signal_url();
         let u = url::Url::parse(&url).expect("parse");
@@ -1960,7 +2013,9 @@ mod tests {
             base: "https://p2ps.1forgen.site".into(),
             room: "apsyusct5qfaxmnd".into(),
             name: "MacBook Pro".into(),
-            service_key: "test-service-key-0123456789".into(),
+            auth: CloudAuth::Keyed {
+                service_key: "test-service-key-0123456789".into(),
+            },
         };
         let url = cfg.pair_url("AbCdEfGhIjKlMnOpQrStUv");
         let u = url::Url::parse(&url).expect("parse");
@@ -1987,6 +2042,46 @@ mod tests {
             !url.contains("test-service-key"),
             "service key 决不能出现在配对链接里"
         );
+    }
+
+    #[test]
+    fn cloud_open_mode_fixed_h_and_g_from_h() {
+        // 开放模式：signal_url 里的 h 是会话固定值（原样出现），g 从 h 派生
+        // （无时间窗），两次调用稳定一致——重连必须出示同一个 h。
+        let h = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+        let cfg = CloudSignalConfig {
+            base: "https://p2ps.1forgen.site".into(),
+            room: "abcdefghijklmnop".into(),
+            name: "MacBook Pro".into(),
+            auth: CloudAuth::Open {
+                host_credential: h.into(),
+            },
+        };
+        let q = |u: String| -> std::collections::HashMap<String, String> {
+            url::Url::parse(&u)
+                .expect("parse")
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect()
+        };
+        let q1 = q(cfg.signal_url());
+        let q2 = q(cfg.signal_url());
+        assert_eq!(
+            q1.get("h").map(String::as_str),
+            Some(h),
+            "开放模式 h 原样出现"
+        );
+        assert_eq!(q1.get("h"), q2.get("h"), "h 必须会话内固定");
+        let g_expected = signal_core::derive_guest_credential_open(h, "abcdefghijklmnop");
+        assert_eq!(g_expected, "622bagmfy5ohhmfp");
+        assert_eq!(
+            q1.get("role").map(String::as_str),
+            Some("host"),
+            "signal_url 只带 r/role/h/v/name；g 只在配对链接里"
+        );
+        // 配对链接带从 h 派生的 g
+        let qp = q(cfg.pair_url("tok"));
+        assert_eq!(qp.get("g").map(String::as_str), Some(g_expected.as_str()));
     }
 
     #[test]
