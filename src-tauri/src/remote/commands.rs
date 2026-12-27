@@ -12,7 +12,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Manager};
 
-fn dev_safe() -> bool {
+/// 开发/验收模式（PIXIE_REMOTE_DEV_SAFE 设了就算，值不限）：剪贴板一律关、
+/// 注入一律 dry-run、测试图案可出现、权限命令绝不弹窗。host.rs 起宿主时
+/// 也读它（画面源决策）。
+pub fn dev_safe() -> bool {
     std::env::var("PIXIE_REMOTE_DEV_SAFE").is_ok()
 }
 
@@ -955,6 +958,59 @@ pub async fn remote_host_set_control(on: bool) -> Result<HostStatus, String> {
     Ok(host_status_snapshot(&guard))
 }
 
+/// 打开系统设置里「隐私与安全性 › …」某个面板（pane 如 Privacy_ScreenCapture）。
+#[cfg(target_os = "macos")]
+fn open_system_privacy_pane(pane: &str) {
+    let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
+    if let Err(e) = std::process::Command::new("open").arg(&url).spawn() {
+        log::warn!("[remote] 打开系统设置失败（{url}）：{e}");
+    }
+}
+
+/// 「去授权」（屏幕录制）：请求系统授权——首次会弹系统授权窗；被明确拒绝过
+/// 的 App 系统不再弹（推断自系统文档，弹窗/授权后恢复这两段本机没验过），
+/// 没拿到就打开系统设置的面板让用户手动加。返回当前授权状态。
+/// 红线：DEV_SAFE 下绝不触发授权弹窗（宿主启动与验收路径不碰权限），就算
+/// UI 因故显示了按钮、后端也直接拒绝。
+#[tauri::command]
+pub async fn remote_host_request_screen_permission() -> Result<bool, String> {
+    if dev_safe() {
+        return Err(
+            "DEV_SAFE 下不触发授权弹窗（验收红线）：去掉 PIXIE_REMOTE_DEV_SAFE 再试".into(),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let granted = super::capture::request_screen_capture_access();
+        if granted || super::capture::preflight_screen_capture() {
+            return Ok(true);
+        }
+        open_system_privacy_pane("Privacy_ScreenCapture");
+        // 用户可能当场勾上（设置面板改完立即生效与否系统定，宿主泵 5 秒重查
+        // 会自动接上）；这里只回报查询时点的状态。
+        Ok(super::capture::preflight_screen_capture())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(true)
+    }
+}
+
+/// 「去授权」（辅助功能）：这个权限没有编程请求接口，直接打开系统设置面板。
+#[tauri::command]
+pub async fn remote_host_request_accessibility_permission() -> Result<(), String> {
+    if dev_safe() {
+        return Err(
+            "DEV_SAFE 下不打开系统设置（验收红线）：去掉 PIXIE_REMOTE_DEV_SAFE 再试".into(),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        open_system_privacy_pane("Privacy_Accessibility");
+    }
+    Ok(())
+}
+
 /// 公网信令站点基址（可用设置/PIXIE_REMOTE_CLOUD_URL 覆盖）。
 const DEFAULT_CLOUD_BASE: &str = "https://p2ps.1forgen.site";
 
@@ -1254,6 +1310,12 @@ pub async fn remote_host_pair_info() -> Result<serde_json::Value, String> {
         // 云端配置无效的原因键（invalid-url / short-key）；None = 无
         "cloudReason": status.cloud_reason,
         "control": status.control,
+        // 权限状态（2026-12-28 权限明确化）：画面状态 real / pattern（DEV_SAFE
+        // 或非 macOS）/ no-permission（缺屏幕录制权限）/ unavailable / off；
+        // 可操作状态 ok / missing（缺辅助功能权限或辅助进程）。UI 据此显示
+        // 「去授权」入口。
+        "screen": status.screen,
+        "accessibility": status.accessibility,
         "peers": status.peers,
         "pairUrl": url,
         "qrSvg": qr_svg,

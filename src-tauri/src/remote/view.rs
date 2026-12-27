@@ -5,6 +5,14 @@
 // 注意：这个「逐字节相同」指与 p2p-screen **仓库**的基线；p2ps.1forgen.site
 // 线上部署的是旧版 view.js（悬停移动不上报），差异见 docs/remote-desktop.md §11。
 //
+// **本地补丁（2026-12-28 权限明确化，同步时必须保留/重新套用）**：
+// view-session.js 的 `case 'error'` 对权限类 code（no-screen-permission /
+// screen-unavailable / screen-restored / no-accessibility / accessibility-restored）
+// 走**非致命**分支——挂进 snapshot.hostAlerts、会话继续不断开（原有行为只是
+// 记日志，同样不断开；这里补的是「显示成常驻状态」）；view.js 的 banner 把
+// hostAlerts 拼进常驻状态条。宿主侧发这些 code 的地方：host.rs
+// on_screen_state_changed / 配对完成的一次性同步 / accessibility_tick。
+//
 // 资产表与 p2p-screen `src/shared/view-core.js` 的 VIEW_FILES 一张表对齐：
 // 同样的对外路径、同样的 Content-Type、同样的 CSP（VIEW_CSP）。
 // 同步方法：重新拷贝那 12 个文件进 view_assets/ 即可（无构建步骤）。

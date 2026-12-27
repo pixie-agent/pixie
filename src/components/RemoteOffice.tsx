@@ -20,7 +20,13 @@ interface HostStatus {
   cloud: string;
   /** 云端配置无效的原因键（invalid-url / short-key）；null = 配置没问题 */
   cloudReason: string | null;
+  /** 是否允许对方控制（鼠标/键盘） */
   control: boolean;
+  /** 画面状态：real / pattern（DEV_SAFE 或非 macOS）/ no-permission（缺屏幕
+   *  录制权限，跳帧 + 宿主每 5 秒重查）/ unavailable / off */
+  screen: string;
+  /** 可操作状态：ok / missing（缺辅助功能权限或辅助进程——只能看，不能操作） */
+  accessibility: string;
   peers: HostPeer[];
 }
 
@@ -42,6 +48,8 @@ const IDLE: HostStatus = {
   cloud: "",
   cloudReason: null,
   control: true,
+  screen: "",
+  accessibility: "",
   peers: [],
 };
 
@@ -81,6 +89,8 @@ export default function RemoteOffice() {
         cloud: info.cloud ?? "",
         cloudReason: info.cloudReason ?? null,
         control: info.control,
+        screen: info.screen ?? "",
+        accessibility: info.accessibility ?? "",
         peers: info.peers ?? [],
       });
       setPairUrl(info.pairUrl ?? "");
@@ -156,6 +166,26 @@ export default function RemoteOffice() {
     try {
       await invoke("remote_host_rotate_code");
       await refresh();
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  // 「去授权」（屏幕录制）：后端请求系统授权（首次弹窗）或打开系统设置面板；
+  // 授权后宿主泵每 5 秒重查自动恢复，状态经 2 秒轮询刷到这里的界面。
+  const requestScreenPermission = async () => {
+    try {
+      await invoke("remote_host_request_screen_permission");
+    } catch (e) {
+      setError(String(e));
+    }
+    await refresh();
+  };
+
+  // 「去授权」（辅助功能）：打开系统设置面板（该权限没有编程请求接口）。
+  const requestAccessibilityPermission = async () => {
+    try {
+      await invoke("remote_host_request_accessibility_permission");
     } catch (e) {
       setError(String(e));
     }
@@ -289,6 +319,44 @@ export default function RemoteOffice() {
             <p className="text-xs text-amber-500 mt-1">
               {cloudReasonKey ? t(cloudReasonKey) : t("remoteOffice.cloudDownHint")}
             </p>
+          )}
+
+          {/* 权限状态（醒目、可操作）：缺屏幕录制权限时对方连进来也看不到
+              画面——给说明 + 去授权；授权后宿主自动恢复（系统若要求退出
+              重开，小字里有说）。缺辅助功能：只看照常，操作不行，也给入口。 */}
+          {running && status.screen === "no-permission" && (
+            <div className="mt-2 rounded-lg border border-amber-500/50 bg-amber-500/10 px-3 py-2 space-y-1">
+              <p className="text-xs text-amber-500 font-medium">
+                {t("remoteOffice.screenPermMissing")}
+              </p>
+              <p className="text-[10px] text-[var(--text-secondary)]">
+                {t("remoteOffice.screenPermAutoRestore")}
+              </p>
+              <button
+                onClick={() => void requestScreenPermission()}
+                className="px-2 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 text-[11px] text-amber-500 font-medium transition-colors"
+              >
+                {t("remoteOffice.goAuthorize")}
+              </button>
+            </div>
+          )}
+          {running && status.screen === "unavailable" && (
+            <p className="text-xs text-amber-500 mt-1">
+              {t("remoteOffice.screenUnavailable")}
+            </p>
+          )}
+          {running && status.accessibility === "missing" && (
+            <div className="mt-2 flex items-center gap-2 flex-wrap">
+              <p className="text-xs text-[var(--text-secondary)]">
+                {t("remoteOffice.axMissing")}
+              </p>
+              <button
+                onClick={() => void requestAccessibilityPermission()}
+                className="px-2 py-1 rounded-md bg-[var(--bg-tertiary)] hover:bg-[var(--accent)]/20 text-[11px] text-[var(--text-primary)] transition-colors"
+              >
+                {t("remoteOffice.goAuthorize")}
+              </button>
+            </div>
           )}
 
           {running && (

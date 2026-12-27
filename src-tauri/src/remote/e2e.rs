@@ -764,3 +764,68 @@ fn host_cloud_invalid_shows_failed_with_reason() {
     });
     rt.shutdown_timeout(Duration::from_secs(15));
 }
+
+/// 起宿主（生产模式：DEV_SAFE 未设）后 HostStatus 必须带上权限状态：
+/// - screen：缺「屏幕录制」权限 → "no-permission"（泵跳帧、宿主会在配对后发
+///   no-screen-permission 通知）；已授权 → "real"（真采屏出帧）。本测试按
+///   预检结果分支断言（像 capture.rs 的诚实测试一样）。
+/// - accessibility：没配辅助进程 → "missing"（只看可用，操作要提示）。
+/// 红线：cargo test 路径只做预检（查询），绝不触发系统授权弹窗；宿主指向
+/// 未监听端口，不碰 18990、不写真实数据目录。
+#[test]
+fn host_status_carries_permission_states() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let handle = spawn_host(HostConfig {
+            room: new_room_id(),
+            credential: new_host_credential(),
+            name: "e2e-perm".into(),
+            control: true,
+            turn: None,
+            signal_url: "ws://127.0.0.1:1/signal?r=x&role=host&h=x&v=2&name=e2e-perm".into(),
+            display: protocol::DisplayGeom {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 480,
+            },
+            pairing: Pairing::new(),
+            ticket_slot: None,
+            cloud_signal: None,
+            cloud_invalid: None,
+            clipboard: false, // 红线：测试不碰系统剪贴板
+            clipboard_push: false,
+            files: true,
+            use_screen: true, // 生产默认：走真采屏判定
+            injector_path: None,
+            injector_dry_run: false,
+        })
+        .expect("spawn host");
+        let st = handle.status.borrow().clone();
+        // macOS：按预检结果分支（缺权限必须报 no-permission，绝不是 pattern——
+        // 2026-12-28 权限明确化的核心断言，测试图案只在 DEV_SAFE 下存在）；
+        // 非 macOS 没有采集实现，恒为图案源。
+        #[cfg(target_os = "macos")]
+        let expected_screen = if super::capture::preflight_screen_capture() {
+            "real"
+        } else {
+            "no-permission"
+        };
+        #[cfg(not(target_os = "macos"))]
+        let expected_screen = "pattern";
+        assert_eq!(
+            st.screen, expected_screen,
+            "宿主状态必须如实反映画面源（缺权限 ≠ 测试图案）"
+        );
+        assert_eq!(
+            st.accessibility, "missing",
+            "没配辅助进程时必须是 missing（只看可用、操作不行）"
+        );
+        let _ = handle.tx.send(HostCmd::Stop).await;
+    });
+    rt.shutdown_timeout(Duration::from_secs(15));
+}

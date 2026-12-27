@@ -77,7 +77,7 @@ async fn run(secs: u64) {
                 base: base.clone(),
                 room: room.clone(),
                 name: "view-verify".into(),
-                service_key: k,
+                auth: pixie_lib::remote::host::CloudAuth::Keyed { service_key: k },
             };
             Some(cfg)
         }
@@ -100,6 +100,7 @@ async fn run(secs: u64) {
         pairing,
         ticket_slot: None,
         cloud_signal: cloud,
+        cloud_invalid: None,
         clipboard: false, // 红线：测试不碰系统剪贴板
         clipboard_push: false,
         files: false,

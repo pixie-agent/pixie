@@ -34,6 +34,7 @@ mod imp {
     use objc2_core_graphics::{
         CGBitmapContextCreateWithData, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo,
         CGImageByteOrderInfo, CGMainDisplayID, CGPreflightScreenCaptureAccess,
+        CGRequestScreenCaptureAccess,
     };
     use objc2_foundation::{NSArray, NSError};
     use objc2_screen_capture_kit::{
@@ -66,6 +67,14 @@ mod imp {
     /// 屏幕录制权限预检：只查询 TCC 状态，绝不弹窗。
     pub fn preflight_screen_capture() -> bool {
         CGPreflightScreenCaptureAccess()
+    }
+
+    /// 请求屏幕录制权限：会弹系统授权窗（首次）；已被明确拒绝过的 App 不会再
+    /// 弹（推断自系统文档，本机没验过弹窗路径）——所以调用方在返回 false 时
+    /// 直接打开系统设置的屏幕录制面板（commands.rs）。只在用户点「去授权」时
+    /// 调用，宿主启动/泵路径绝不碰它；DEV_SAFE 下调用方必须短路、不进这里。
+    pub fn request_screen_capture_access() -> bool {
+        CGRequestScreenCaptureAccess()
     }
 
     /// CGImage（BGRA，SCK SDR 输出）→ 紧排 BGRA 字节。
@@ -102,9 +111,7 @@ mod imp {
     }
 
     /// 一次截图：completion handler 里把像素拷出来，condvar 同步回调用线程。
-    /// 超时返回 Err（泵退回图案，不挂死）。
-    /// 一次截图：completion handler 里把像素拷出来，condvar 同步回调用线程。
-    /// 超时返回 Err（泵退回图案，不挂死）。
+    /// 超时返回 Err（泵按暂时性丢帧处理，不挂死）。
     type Shot = (usize, usize, Vec<u8>);
     type ShotSlot = Arc<(Mutex<Option<Result<Shot, String>>>, Condvar)>;
 
@@ -154,10 +161,10 @@ mod imp {
     impl ScreenCapture {
         pub fn new(width: u32, height: u32) -> Result<Self, String> {
             if darwin_major() < 23 {
-                return Err("ScreenCaptureKit 需要 macOS 14+，本机系统更老：退回测试图案".into());
+                return Err("ScreenCaptureKit 需要 macOS 14+，本机系统更老".into());
             }
             if !preflight_screen_capture() {
-                return Err("屏幕录制权限未授予（preflight=false，不弹窗）：退回测试图案".into());
+                return Err("屏幕录制权限未授予（preflight=false，不弹窗）".into());
             }
             // 宽高取偶（I420 色度平面是 1/2 尺寸）。
             let width = (width as usize) & !1;
@@ -302,7 +309,7 @@ mod imp {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{bgra_to_i420, preflight_screen_capture};
+pub use imp::{bgra_to_i420, preflight_screen_capture, request_screen_capture_access};
 
 #[cfg(test)]
 mod tests {
@@ -311,10 +318,10 @@ mod tests {
     fn screen_capture_gate_is_honest() {
         use openh264::formats::YUVSource;
         // 权限=有：new() 必须真的建起来并给出真实尺寸的帧；
-        // 权限=无：必须 Err 退回图案，绝不挂起。
+        // 权限=无：必须 Err（泵按缺权限跳帧 + 5 秒重查），绝不挂起。
         if !super::preflight_screen_capture() {
             let r = super::ScreenCapture::new(640, 360);
-            assert!(r.is_err(), "无权限时必须返回 Err（退回图案）");
+            assert!(r.is_err(), "无权限时必须返回 Err（泵跳帧不发图案）");
             return;
         }
         let sc = super::ScreenCapture::new(320, 240).expect("有权限时应能建采集器");

@@ -678,8 +678,18 @@
     $('host-name').textContent = s.paired ? s.hostName || '未命名的电脑' : '';
     $('host-name').title = s.paired && s.display ? `${s.display.width} × ${s.display.height} 点${s.video ? `，画面 ${s.video.width} × ${s.video.height}` : ''}` : '';
     const banner = $('banner');
-    banner.hidden = !(s.paired && (s.viewOnly || s.control === false || selfLocked));
-    banner.textContent = !s.paired ? '' : selfLocked ? '检测到这台电脑在控制它自己，已经停止发送操作，点这里恢复' : (s.viewOnly ? '只看：鼠标和键盘不发到电脑' : '') + (s.control === false ? ' 电脑暂停了远程控制' : '');
+    // 电脑的非致命权限提示（hostAlerts，见 view-session.js）：和只看/暂停控制
+    // 一样显示成常驻状态条——缺权限时画面没有帧，条上的话就是控制端看到的
+    // 「明确的一句话」，不是黑屏也不是一闪而过的报错。
+    const alerts = s.paired ? Object.values(s.hostAlerts || {}) : [];
+    banner.hidden = !(s.paired && (s.viewOnly || s.control === false || selfLocked || alerts.length > 0));
+    banner.textContent = !s.paired
+      ? ''
+      : selfLocked
+        ? '检测到这台电脑在控制它自己，已经停止发送操作，点这里恢复'
+        : (s.viewOnly ? '只看：鼠标和键盘不发到电脑' : '') +
+          (s.control === false ? ' 电脑暂停了远程控制' : '') +
+          (alerts.length ? (s.viewOnly || s.control === false ? ' ' : '') + alerts.join(' ') : '');
     $('self-card').hidden = !(selfLocked && s.paired);
     stage.classList.toggle('control', s.inputOpen);
 
