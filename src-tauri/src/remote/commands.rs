@@ -568,9 +568,13 @@ pub async fn remote_host_start(app: AppHandle) -> Result<HostStatus, String> {
         .unwrap_or_default();
     let turn_active = turn.is_some();
     let cloud = resolve_cloud(&app, &room, &name);
-    if cloud.is_some() {
-        // 不打印密钥/完整地址：只说挂了云端
-        log::info!("[remote] 云端信令已启用（公网站点，凭据由服务密钥派生）");
+    if let Some(c) = &cloud {
+        // 不打印密钥/凭据/完整地址：只说挂了云端与模式
+        let mode = match c.auth {
+            CloudAuth::Keyed { .. } => "keyed",
+            CloudAuth::Open { .. } => "open",
+        };
+        log::info!("[remote] 云端信令已启用（{mode} 模式）");
     }
 
     let cfg = HostConfig {
