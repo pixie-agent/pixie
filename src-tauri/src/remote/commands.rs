@@ -477,6 +477,74 @@ mod tests {
     }
 
     #[test]
+    fn cloud_loopback_lookalikes_are_not_loopback() {
+        // 复核抓到的绕过回归测试：`127.` 开头的**域名**不是本机（独立复核实测
+        // 旧实现 starts_with("127.") 全部误判成回环）。这些输入必须升级成 https
+        for (raw, want) in [
+            (
+                "http://127.0.0.1.evil.com:8787",
+                "https://127.0.0.1.evil.com:8787",
+            ),
+            ("http://127.evil.com", "https://127.evil.com"),
+            // 百分号编码的点号：url crate 对特殊 scheme 的主机先做 percent-decode
+            // + 域名处理，等价于 127.0.0.1.evil.com
+            ("http://127.0.0.1%2Eevil.com", "https://127.0.0.1.evil.com"),
+            (
+                "HTTP://127.0.0.1.EVIL.COM:8787",
+                "https://127.0.0.1.evil.com:8787",
+            ),
+            ("http://localhost.evil.com", "https://localhost.evil.com"),
+            ("http://evillocalhost", "https://evillocalhost"),
+        ] {
+            match resolve_cloud_parts(
+                &settings(raw, ""),
+                None,
+                None,
+                "h".into(),
+                "r".into(),
+                "n".into(),
+            ) {
+                CloudDecision::Run(cfg) => {
+                    assert_eq!(cfg.base, want, "{raw:?} 必须升级成 https（域名不是本机）");
+                }
+                other => panic!("{raw:?} 应正常开启（非回环升级），得到 {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn cloud_loopback_ip_forms_still_allowed() {
+        // 真回环的各类写法仍然允许明文 http
+        for (raw, want) in [
+            ("http://127.0.0.1", "http://127.0.0.1"),
+            ("http://127.4.2.1:8787", "http://127.4.2.1:8787"),
+            ("http://[::1]:8787", "http://[::1]:8787"),
+            // IPv4 映射写法：还原成 IPv4 后是 127/8 → 回环。（url crate 的序列化
+            // 是十六进制尾 ::ffff:7f00:1，浏览器 WHATWG 是点分 ::ffff:127.0.0.1——
+            // 只是显示差异，判定一致：都还原成 127.0.0.1。）
+            (
+                "http://[::ffff:127.0.0.1]:8787",
+                "http://[::ffff:7f00:1]:8787",
+            ),
+            ("http://LOCALHOST:8787", "http://localhost:8787"),
+            ("http://a.localhost:8787", "http://a.localhost:8787"),
+        ] {
+            let CloudDecision::Run(cfg) = resolve_cloud_parts(
+                &settings(raw, ""),
+                None,
+                None,
+                "h".into(),
+                "r".into(),
+                "n".into(),
+            ) else {
+                panic!("{raw:?} 应正常开启");
+            };
+            assert_eq!(cfg.base, want, "{raw:?} 的回环判定结果不对");
+            assert!(cfg.base.starts_with("http://"), "{raw:?} 必须保持明文 http");
+        }
+    }
+
+    #[test]
     fn pair_dump_written_0600_and_removed_when_disabled() {
         // 用独立临时目录，不碰全局 env：直接调两个落盘助手
         let dir = std::env::temp_dir().join(format!(
@@ -967,9 +1035,38 @@ enum CloudDecision {
 
 /// 回环主机：127.0.0.0/8、::1、localhost（含 *.localhost）。url crate 对
 /// IPv6 主机的序列化带方括号（`[::1]`），这里剥掉再比。
+/// 回环主机判定（**按类型**，防域名伪装）：主机先按 IP 解析——IPv4 用
+/// `is_loopback()`（整段 127/8）；IPv6 用 `is_loopback()`（仅 ::1），IPv4
+/// 映射写法（`::ffff:a.b.c.d`）先还原成 IPv4 再判。解析不成 IP 的一律当
+/// 域名，只认 `localhost` / `*.localhost`（不分大小写）。url crate 对 IPv6
+/// 主机的序列化带方括号（`[::1]`），这里剥掉再比。以前用 `starts_with("127.")`
+/// 会把 `127.0.0.1.evil.com` 这类公网域名误判成本机（独立复核实测的绕过），
+/// 已废弃。
 fn is_loopback_host(host: &str) -> bool {
     let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    h == "localhost" || h.ends_with(".localhost") || h == "::1" || h.starts_with("127.")
+    if h.contains(':') {
+        // IPv6（url crate 只在 IPv6 主机里保留冒号）
+        if let Ok(v6) = h.parse::<std::net::Ipv6Addr>() {
+            let s = v6.segments();
+            if s[0..6] == [0, 0, 0, 0, 0, 0xffff] {
+                // IPv4 映射 ::ffff:a.b.c.d → 还原成 IPv4 再判
+                return std::net::Ipv4Addr::new(
+                    (s[6] >> 8) as u8,
+                    s[6] as u8,
+                    (s[7] >> 8) as u8,
+                    s[7] as u8,
+                )
+                .is_loopback();
+            }
+            return v6.is_loopback(); // 仅 ::1
+        }
+        return false;
+    }
+    if let Ok(v4) = h.parse::<std::net::Ipv4Addr>() {
+        return v4.is_loopback();
+    }
+    // 域名：只认 localhost / *.localhost（127. 开头的域名不是本机）
+    h == "localhost" || h.ends_with(".localhost")
 }
 
 /// 云站点地址归一化。约定（docs §11.9）：**回环之外一律 https**——回环地址

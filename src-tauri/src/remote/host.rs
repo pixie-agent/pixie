@@ -475,6 +475,32 @@ fn split_device_id(id: &str) -> (&'static str, &str) {
     }
 }
 
+/// 信令断开后这条信令的新状态（纯函数，便于单测）。
+/// - 4001 = 房间被占 → conflict（文案「或稍等自动恢复」）；
+/// - 4004 = 被限流（服务端明确要求放慢，LAN/云端都可能）→ failed（立刻重试
+///   只会更糟；文案「连接太频繁，稍后再试」；signal_loop 仍按 2s 重试，
+///   Welcome 一到就回 online）；
+/// - 云端 4003 = 凭据被拒（开放模式 h 会话内固定，重试不会变好）→ failed；
+/// - code 0（signal.rs：本地发起/网络错误，及 connect 失败共用）只能靠先前
+///   状态区分：云端在线时掉线 → connecting（用同一个 h 自动重连）；从没
+///   Welcome 过又断 → failed（「连不上」，不再假装在连）；conflict/failed 保持；
+/// - 其余 → connecting（自动重连）。
+fn closed_state(src: &'static str, code: u16, prior_cloud: &str) -> String {
+    if code == 4001 {
+        "conflict".into()
+    } else if code == 4004 || (src == SRC_CLOUD && code == 4003) {
+        "failed".into()
+    } else if src == SRC_CLOUD && code == 0 {
+        match prior_cloud {
+            "online" => "connecting".into(),
+            "connecting" => "failed".into(),
+            other => other.into(), // conflict / failed 保持不变
+        }
+    } else {
+        "connecting".into()
+    }
+}
+
 /// 起一个宿主会话。
 pub fn spawn_host(cfg: HostConfig) -> Result<HostHandle, String> {
     let api = rt::global_api()?;
@@ -887,26 +913,9 @@ impl HostSession {
             }
             SignalEvent::Closed { src, code } => {
                 // 只断这条信令上的设备：另一条（LAN 或云端）不受影响。
-                // code 0 有两种来源（signal.rs：本地发起/网络错误，及 connect 失败），
-                // 只能靠先前的状态区分：云端在线时掉线 → connecting（用同一个 h 自动
-                // 重连）；从没收到过 Welcome 又断 → failed（「连不上」，不再假装在连）。
-                // 4003 = 凭据被拒（开放模式 h 是会话固定的，重试不会变好）→ failed。
-                // 4004 = 被限流（服务端明确要求放慢，LAN/云端都可能）→ failed +
-                // 「稍后再试」文案；signal_loop 仍按 2s 重试，Welcome 一到就回 online。
+                // 状态映射在 closed_state（纯函数，有单测）。
                 let prior_cloud = self.cloud_state.clone();
-                let state = if code == 4001 {
-                    "conflict".into()
-                } else if code == 4004 || (src == SRC_CLOUD && code == 4003) {
-                    "failed".into()
-                } else if src == SRC_CLOUD && code == 0 {
-                    match prior_cloud.as_str() {
-                        "online" => "connecting".into(),
-                        "connecting" => "failed".into(),
-                        other => other.into(), // conflict / failed 保持不变
-                    }
-                } else {
-                    "connecting".into()
-                };
+                let state = closed_state(src, code, &prior_cloud);
                 let (where_, is_cloud) = if src == SRC_CLOUD {
                     ("云端信令", true)
                 } else {
@@ -1908,6 +1917,28 @@ impl HostSession {
 mod tests {
     use super::*;
     use crate::remote::signal_core;
+
+    #[test]
+    fn closed_state_mapping() {
+        // 4004 被限流 → failed（LAN/云端都算，不管先前状态）
+        assert_eq!(closed_state(SRC_CLOUD, 4004, "online"), "failed");
+        assert_eq!(closed_state(SRC_LAN, 4004, "connecting"), "failed");
+        assert_eq!(closed_state(SRC_CLOUD, 4004, ""), "failed");
+        // 4001 房间被占 → conflict
+        assert_eq!(closed_state(SRC_CLOUD, 4001, ""), "conflict");
+        assert_eq!(closed_state(SRC_LAN, 4001, "online"), "conflict");
+        // 4003 凭据被拒 → failed（只在云端；LAN 4003 不存在，走 connecting）
+        assert_eq!(closed_state(SRC_CLOUD, 4003, "connecting"), "failed");
+        assert_eq!(closed_state(SRC_LAN, 4003, "connecting"), "connecting");
+        // code 0 靠先前状态区分
+        assert_eq!(closed_state(SRC_CLOUD, 0, "online"), "connecting");
+        assert_eq!(closed_state(SRC_CLOUD, 0, "connecting"), "failed");
+        assert_eq!(closed_state(SRC_CLOUD, 0, "conflict"), "conflict");
+        assert_eq!(closed_state(SRC_CLOUD, 0, "failed"), "failed");
+        // 其它断开码 → connecting（自动重连）
+        assert_eq!(closed_state(SRC_LAN, 1006, "connecting"), "connecting");
+        assert_eq!(closed_state(SRC_CLOUD, 1006, "online"), "connecting");
+    }
 
     fn make_device(
         id: &str,

@@ -14,7 +14,7 @@
 
 #![cfg(test)]
 
-use super::host::{spawn_host, HostConfig};
+use super::host::{spawn_host, HostCmd, HostConfig};
 use super::lan::{spawn_lan_server, LanConfig};
 use super::pairing::Pairing;
 use super::protocol::{self, DcMessage};
@@ -713,4 +713,54 @@ async fn video_frames_flow_body() {
         }
         eprintln!("[video-e2e] vp8 decode ok: 画面非空白且在动");
     }
+}
+
+/// 云端配置无效（复核补充项）：真实 spawn_host 走一遍 Invalid 路径——云端
+/// 状态必须是 failed + 原因键（状态栏「连不上 + 原因」的数据来源），不进
+/// 连接循环，LAN 信令照常起（此处指向未监听端口，保持 connecting）。
+#[test]
+fn host_cloud_invalid_shows_failed_with_reason() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let handle = spawn_host(HostConfig {
+            room: new_room_id(),
+            credential: new_host_credential(),
+            name: "e2e-invalid".into(),
+            control: true,
+            turn: None,
+            signal_url: "ws://127.0.0.1:1/signal?r=x&role=host&h=x&v=2&name=e2e-invalid".into(),
+            display: protocol::DisplayGeom {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 480,
+            },
+            pairing: Pairing::new(),
+            ticket_slot: None,
+            cloud_signal: None,
+            cloud_invalid: Some("short-key"),
+            clipboard: false, // 红线：测试不碰系统剪贴板
+            clipboard_push: false,
+            files: true,
+            use_screen: false,
+            injector_path: None,
+            injector_dry_run: true,
+        })
+        .expect("spawn host");
+        let st = handle.status.borrow().clone();
+        assert!(st.running);
+        assert_eq!(st.cloud, "failed", "配置无效的云端必须直接 failed");
+        assert_eq!(
+            st.cloud_reason.as_deref(),
+            Some("short-key"),
+            "原因键必须透传给 UI"
+        );
+        assert_eq!(st.signal, "connecting", "LAN 信令不受云端配置影响");
+        let _ = handle.tx.send(HostCmd::Stop).await;
+    });
+    rt.shutdown_timeout(Duration::from_secs(15));
 }
