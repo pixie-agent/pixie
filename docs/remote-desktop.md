@@ -436,3 +436,15 @@ ICE 能连之后，同机冒烟连环抓出 **5 个真问题**（每一个都会
 - 顺带修 `commands.rs::lan_ip()`：全局 VPN（WARP utun）抢默认路由时，UDP connect 源地址变成 172.16.x.x、配对二维码手机打不开。macOS 改为 getifaddrs 枚举 + 纯函数选择器 `pick_lan_ip`（虚拟口 utun/ppp/awdl/llw/bridge/lo 一律不采用；优先默认路由源地址所属物理网卡，退回第一个 UP 物理口 IPv4）；非 macOS 保持原实现。单测覆盖「默认路由在 utun、en 口有私网地址」场景。
 
 **验证**：arm64 与 x86_64 两个 target 的二进制 `otool -L` 均无 libvpx/Homebrew 动态条目、`nm` 可见静态符号（`_vpx_codec_vp8_cx` 等 243 个 `_vpx_*`）；Homebrew 不在 PATH 时构建照常成功（pkg-config 路径已死）；`cargo test --lib` 全绿、clippy `-D warnings` 干净。系统 Homebrew 文件未动（不用改名隐藏——`.cargo/config.toml` 已让构建完全不查询 pkg-config）。
+
+### 11.8 build-libvpx.sh 在 CI 全挂的根因：locale + trap 两个 bash 陷阱（2026-12-27 第四轮）
+
+11.7 的方案随 1.1.19 上 CI 后，release.yml 两个 macOS target（aarch64/x86_64）全在 tauri-action 一步失败，报 `error: could not find native static library 'vpx', perhaps an -L flag is missing?`——本机怎么跑都好，CI 怎么跑都挂。用一次性诊断 workflow（匿名可读 annotations）拿到真实日志才定位，两个叠加 bug：
+
+1. **UTF-8 locale 下 Apple bash 3.2 变量名吞全角括号**：`echo "构建 $arch（--target=…）"` 里 `$arch` 与全角「（」零字节相隔，bash 3.2 在 UTF-8 locale（GitHub runner 默认 `en_US.UTF-8`）的多字节解析会把「（」的字节并进变量名，`set -u` 直接 `line 88: arch（: unbound variable` 杀死脚本——**libvpx.a 从未产出**。本机 shell 恰好无 locale（`LC_*=C`）按字节解析，所以本地验证全是"假绿"；这验证了「干净环境复现」必须连 locale 一起对齐，只清产物目录不够。
+2. **EXIT trap 覆盖失败退出码**：`trap 'rm -rf "$WORK"; rmdir "$LOCK" 2>/dev/null' EXIT` 里 rmdir 成功 → trap 的退出状态把脚本本该有的非零退出码**覆盖成 0** → tauri beforeBuildCommand 误判成功继续跑 cargo，错误被推迟到链接期，报出一个误导性的 `-L flag` 错误（真实死因在脚本内部）。
+
+修复（`build-libvpx.sh`）：脚本头部 `export LC_ALL=C`（根除整类解析问题；configure/make/clang 只受日志语言影响）；trap 改 `rc=$?; …清理…; exit $rc`；三处 `$var` 与全角字符邻接改 ASCII 分隔（防御性，若有人日后删掉 LC_ALL=C 也不再咬）。本机以 CI 同款条件（`LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8` + 干净产物目录）实测：改前必现 line 88 报错，改后构建成功、退出码 0。
+
+**经验**：bash 脚本里，多字节字符永远不要与 `$var` 紧邻（写在变量前、或隔空格/ASCII 标点）；EXIT trap 首行先 `rc=$?`；CI 与本机的 locale 差异属于「干净环境」的一部分。诊断手段：匿名 `::error::` annotations 承载日志片段（multiline 用 `%0A`、分块绕过每步注解上限）。
+
