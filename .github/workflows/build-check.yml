@@ -1,0 +1,59 @@
+name: build-check
+
+# 分支编译检查（非发版）：white1or1black/* 分支每次 push 在三平台跑
+# cargo check（含 tests/examples）+ 前端三件套。不打包、不签名、不发版；
+# 发版走 release.yml（app-v* 标签触发）。
+on:
+  push:
+    branches:
+      - "white1or1black/*"
+  workflow_dispatch:
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+          - platform: windows-latest
+          - platform: macos-latest
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: pnpm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux deps
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Install nasm (libvpx 的 x86_64 汇编器；macOS 发 VP8)
+        if: matrix.platform == 'macos-latest'
+        run: brew install nasm
+
+      - name: Install frontend deps
+        run: pnpm install
+
+      - name: Cargo check (lib + tests + examples)
+        run: cargo check --all-targets --locked
+        working-directory: src-tauri
+
+      - name: Frontend typecheck + lint + pure-function tests
+        shell: bash
+        run: |
+          pnpm exec tsc -b
+          pnpm lint
+          node scripts/tests/run.mjs
