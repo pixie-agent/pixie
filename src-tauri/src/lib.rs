@@ -1,4 +1,5 @@
 pub mod cli;
+mod cli_server;
 mod companion;
 mod engine;
 mod pty;
@@ -10973,6 +10974,11 @@ pub fn run() {
             // Keep every bot workspace's CLAUDE.md/AGENTS.md current with the
             // `pixie` CLI contract (idempotent: only rewrites on drift).
             ensure_bot_guidance_files(app.handle());
+
+            // --- Command-line control channel (pixie remote …) ---
+            // Same-account local IPC; failures only warn — a broken CLI
+            // channel must never take the GUI down.
+            tauri::async_runtime::spawn(crate::cli_server::serve(app.handle().clone()));
 
             // --- Scheduled tasks background loop ---
             // Tick every 60s and fire any enabled task whose next_run is due.

@@ -27,6 +27,7 @@ pub fn dispatch(args: std::env::ArgsOs) -> bool {
     };
     match first.as_str() {
         "task" => cli_task(it),
+        "remote" => cli_remote(it),
         "install-cli" => install_cli(it.any(|a| a == "--force")),
         "--version" | "-V" => {
             println!("pixie {}", env!("CARGO_PKG_VERSION"));
@@ -442,6 +443,406 @@ fn cmd_set_enabled(args: &[String], enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+// --- remote（命令行控制通道）---------------------------------------------------
+
+/// `pixie remote <子命令>`：与**运行中的** Pixie 进程走本地 IPC（unix 是
+/// 数据目录里的 0600 socket + 对端 uid 硬校验；Windows 是当前用户的命名
+/// 管道）。CLI 进程绝不拉起 GUI：通道连不上就是「Pixie 没有在运行」。
+///
+/// 输出红线：配对链接/令牌只进 stdout——绝不进 stderr、绝不进日志；
+/// status 输出逐字段挑选，token/room 永不出现。
+fn cli_remote(args: impl Iterator<Item = std::ffi::OsString>) -> ! {
+    let raw: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+    let sub = raw.first().map(String::as_str).unwrap_or("");
+    let rest: &[String] = if raw.is_empty() { &[] } else { &raw[1..] };
+    let result = match sub {
+        "status" => cmd_remote_status(rest),
+        "link" => cmd_remote_link(rest),
+        "start" => cmd_remote_start(),
+        "stop" => cmd_remote_stop(),
+        "rotate-code" => cmd_remote_rotate_code(),
+        "control" => {
+            let f = match parse_flags(rest) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
+                }
+            };
+            match f.positional.first().map(String::as_str) {
+                Some("on") => cmd_remote_control(true),
+                Some("off") => cmd_remote_control(false),
+                _ => {
+                    eprintln!("error: 用法: pixie remote control on|off");
+                    print_remote_usage();
+                    std::process::exit(2);
+                }
+            }
+        }
+        "view" => {
+            let f = match parse_flags(rest) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(2);
+                }
+            };
+            match (
+                f.positional.first().map(String::as_str),
+                f.positional.get(1),
+            ) {
+                (Some("open"), Some(url)) => cmd_remote_view_open(url),
+                _ => {
+                    eprintln!("error: 用法: pixie remote view open <链接>");
+                    print_remote_usage();
+                    std::process::exit(2);
+                }
+            }
+        }
+        _ => {
+            eprintln!("error: unknown subcommand '{sub}'");
+            print_remote_usage();
+            std::process::exit(2);
+        }
+    };
+    exit_for_ipc(result);
+}
+
+/// 退出码约定：0 成功；1 命令失败/通道坏；2 用法错误（在调用处处理）；
+/// **3 = Pixie 没有在运行**（固定码，脚本可靠判断）。
+fn exit_for_ipc(result: Result<(), crate::cli_server::IpcError>) -> ! {
+    use crate::cli_server::IpcError;
+    match result {
+        Ok(()) => std::process::exit(0),
+        Err(IpcError::NotRunning) => {
+            eprintln!("Pixie 没有在运行");
+            std::process::exit(3);
+        }
+        Err(IpcError::AccessDenied) => {
+            eprintln!("无法连接 Pixie 的命令行通道（权限不足——Pixie 是用别的账号起的？）");
+            std::process::exit(3);
+        }
+        Err(IpcError::Command { code, message }) => {
+            eprintln!("error: [{code}] {message}");
+            std::process::exit(1);
+        }
+        Err(IpcError::Broken(e)) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// 发一个请求给运行中的 Pixie，拿回 data。
+#[cfg(unix)]
+fn ipc_request(cmd: &str, args: serde_json::Value) -> Result<serde_json::Value, IpcError> {
+    use std::io::Write as _;
+    let path = crate::cli_server::socket_path().map_err(IpcError::Broken)?;
+    let mut stream = match std::os::unix::net::UnixStream::connect(&path) {
+        Ok(s) => s,
+        // 0600 socket、别的账号起的：连不动但 Pixie 明明在
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(IpcError::AccessDenied)
+        }
+        Err(_) => return Err(IpcError::NotRunning),
+    };
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+        .map_err(|e| IpcError::Broken(e.to_string()))?;
+    stream
+        .set_write_timeout(Some(std::time::Duration::from_secs(10)))
+        .map_err(|e| IpcError::Broken(e.to_string()))?;
+    let mut line = crate::cli_server::encode_request(cmd, args);
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| IpcError::Broken(e.to_string()))?;
+    stream
+        .flush()
+        .map_err(|e| IpcError::Broken(e.to_string()))?;
+    let reply = crate::cli_server::read_line_sync(&mut stream, crate::cli_server::MAX_REPLY_BYTES)
+        .map_err(|e| IpcError::Broken(format!("读回复失败：{e}")))?;
+    crate::cli_server::parse_reply(&reply)
+}
+
+/// Windows 客户端：本仓已有的 tokio 起临时 current_thread runtime 驱动
+/// 命名管道（std 不提供管道客户端，不加第三方 crate）。
+#[cfg(windows)]
+fn ipc_request(cmd: &str, args: serde_json::Value) -> Result<serde_json::Value, IpcError> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| IpcError::Broken(e.to_string()))?;
+    rt.block_on(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        // ERROR_PIPE_BUSY：管道实例刚被占满，稍等重试（其余错误立刻定性）
+        const ERROR_PIPE_BUSY: i32 = 231;
+        let mut pipe = None;
+        for _ in 0..20 {
+            match ClientOptions::new().open(crate::cli_server::PIPE_NAME) {
+                Ok(p) => {
+                    pipe = Some(p);
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(IpcError::AccessDenied)
+                }
+                Err(_) => return Err(IpcError::NotRunning),
+            }
+        }
+        let mut pipe = pipe.ok_or(IpcError::NotRunning)?;
+        let mut line = crate::cli_server::encode_request(cmd, args);
+        line.push('\n');
+        pipe.write_all(line.as_bytes())
+            .await
+            .map_err(|e| IpcError::Broken(e.to_string()))?;
+        pipe.flush()
+            .await
+            .map_err(|e| IpcError::Broken(e.to_string()))?;
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            crate::cli_server::read_line_async(&mut pipe, crate::cli_server::MAX_REPLY_BYTES),
+        )
+        .await
+        .map_err(|_| IpcError::Broken("读回复超时".into()))?
+        .map_err(|e| IpcError::Broken(format!("读回复失败：{e}")))?;
+        crate::cli_server::parse_reply(&reply)
+    })
+}
+
+use crate::cli_server::IpcError;
+use serde_json::{json, Value};
+
+/// status 里挑出来的单行摘要（start 也用它）。
+fn status_summary(st: &Value) -> String {
+    let g = |k: &str| st.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    format!(
+        "screen={} accessibility={} lan={} cloud={}",
+        g("screen"),
+        g("accessibility"),
+        g("signal"),
+        g("cloud")
+    )
+}
+
+fn cmd_remote_status(args: &[String]) -> Result<(), IpcError> {
+    let f = parse_flags(args).map_err(|e| IpcError::Command {
+        code: "usage".into(),
+        message: e,
+    })?;
+    let st = ipc_request("remote_host_status", json!({}))?;
+    let running = st.get("running").and_then(Value::as_bool).unwrap_or(false);
+    let signal = st.get("signal").and_then(Value::as_str).unwrap_or("");
+    let cloud = st.get("cloud").and_then(Value::as_str).unwrap_or("");
+    let cloud_reason = st.get("cloud_reason").and_then(Value::as_str);
+    let control = st.get("control").and_then(Value::as_bool).unwrap_or(false);
+    let screen = st.get("screen").and_then(Value::as_str).unwrap_or("");
+    let ax = st
+        .get("accessibility")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let devices: Vec<Value> = st
+        .get("peers")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .map(|p| {
+                    json!({
+                        "name": p.get("name").cloned().unwrap_or(Value::Null),
+                        "state": p.get("state").cloned().unwrap_or(Value::Null),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if f.has("json") {
+        // 逐字段挑选：token / room / 配对码永不进 status 输出
+        let out = json!({
+            "running": running,
+            "signal": signal,
+            "cloud": cloud,
+            "cloudReason": cloud_reason,
+            "control": control,
+            "screen": screen,
+            "accessibility": ax,
+            "devices": devices,
+            "version": env!("CARGO_PKG_VERSION"),
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+        return Ok(());
+    }
+    println!("运行        {}", if running { "是" } else { "否" });
+    println!(
+        "LAN 信令    {}",
+        if signal.is_empty() {
+            "未启动"
+        } else {
+            signal
+        }
+    );
+    let cloud_line = if cloud.is_empty() {
+        "未启用".to_string()
+    } else if cloud == "failed" {
+        match cloud_reason {
+            Some(r) => format!("failed（原因：{r}）"),
+            None => "failed".to_string(),
+        }
+    } else {
+        cloud.to_string()
+    };
+    println!("云端信令    {cloud_line}");
+    let screen_line = match screen {
+        "real" => "real（真采屏）",
+        "pattern" => "pattern（测试图案——仅 DEV_SAFE / 非 macOS）",
+        "no-permission" => {
+            "no-permission（缺「屏幕录制」权限——在电脑端 Pixie 远程办公页点「去授权」）"
+        }
+        "unavailable" => "unavailable（屏幕采集不可用）",
+        "off" => "off（未启用画面）",
+        "" => "未启动",
+        s => s,
+    };
+    println!("画面        {screen_line}");
+    let ax_line = match ax {
+        "ok" => "ok",
+        "missing" => "missing（缺「辅助功能」权限——只能看不能操作；在电脑端 Pixie 点「去授权」）",
+        "" => "未启动",
+        s => s,
+    };
+    println!("辅助功能    {ax_line}");
+    println!("允许控制    {}", if control { "on" } else { "off" });
+    if devices.is_empty() {
+        println!("在线设备    无");
+    } else {
+        println!("在线设备    {} 台", devices.len());
+        for p in &devices {
+            let name = p.get("name").and_then(Value::as_str).unwrap_or("?");
+            let state = p.get("state").and_then(Value::as_str).unwrap_or("?");
+            println!("  {name}  ({state})");
+        }
+    }
+    println!("版本        {}", env!("CARGO_PKG_VERSION"));
+    Ok(())
+}
+
+fn cmd_remote_link(args: &[String]) -> Result<(), IpcError> {
+    let f = parse_flags(args).map_err(|e| IpcError::Command {
+        code: "usage".into(),
+        message: e,
+    })?;
+    let info = ipc_request("remote_host_pair_info", json!({}))?;
+    let lan = info
+        .get("pairUrl")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let cloud = info
+        .get("cloudPairUrl")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let cloud_state = info.get("cloud").and_then(Value::as_str).unwrap_or("");
+    let code = info.get("codeLabel").and_then(Value::as_str).unwrap_or("");
+    // 默认云端；云端 failed（连不上）或根本没挂云端 → LAN 兜底
+    let chosen = if f.has("lan") {
+        lan
+    } else {
+        cloud.filter(|_| cloud_state != "failed").or(lan)
+    };
+    let Some(chosen) = chosen else {
+        return Err(IpcError::Command {
+            code: "no-link".into(),
+            message: "没有可用配对链接——宿主可能没启动（pixie remote start）".into(),
+        });
+    };
+    if f.has("json") {
+        let out = json!({
+            "link": chosen,
+            "qr": chosen,
+            "code": code,
+            "lan": lan,
+            "cloud": cloud,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else {
+        // 红线：配对链接只进 stdout，且只占一行，方便复制/发人
+        println!("{chosen}");
+    }
+    Ok(())
+}
+
+fn cmd_remote_start() -> Result<(), IpcError> {
+    let st = ipc_request("remote_host_start", json!({}))?;
+    println!("started {}", status_summary(&st));
+    println!("配对链接：pixie remote link");
+    Ok(())
+}
+
+fn cmd_remote_stop() -> Result<(), IpcError> {
+    ipc_request("remote_host_stop", json!({}))?;
+    println!("stopped");
+    Ok(())
+}
+
+/// 命令在宿主循环里是异步处理的：`remote_host_rotate_code` /
+/// `remote_host_set_control` 发完命令立刻读 status 拿到的可能还是旧值
+/// （实测 rotate-code 打出了旧配对码、control off 打出了 on）。轮询到条件
+/// 成立或 2s 超时为止，超时如实返回最后读到的状态。
+fn poll_status(mut until: impl FnMut(&Value) -> bool) -> Result<Value, IpcError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let st = ipc_request("remote_host_status", json!({}))?;
+        if until(&st) || std::time::Instant::now() >= deadline {
+            return Ok(st);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn cmd_remote_rotate_code() -> Result<(), IpcError> {
+    let before = ipc_request("remote_host_rotate_code", json!({}))?;
+    let code_before = before
+        .get("code_label")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let st =
+        poll_status(|s| s.get("code_label").and_then(Value::as_str) != Some(code_before.as_str()))?;
+    let code = st.get("code_label").and_then(Value::as_str).unwrap_or("-");
+    println!("新配对码 {code}");
+    println!("配对令牌已轮换：之前的配对链接立即失效，重新跑 pixie remote link 取新链接");
+    Ok(())
+}
+
+fn cmd_remote_control(on: bool) -> Result<(), IpcError> {
+    ipc_request("remote_host_set_control", json!({ "on": on }))?;
+    let st = poll_status(|s| s.get("control").and_then(Value::as_bool) == Some(on))?;
+    let now = st.get("control").and_then(Value::as_bool).unwrap_or(on);
+    println!("control {}", if now { "on" } else { "off" });
+    Ok(())
+}
+
+fn cmd_remote_view_open(url: &str) -> Result<(), IpcError> {
+    ipc_request("remote_view_open", json!({ "url": url }))?;
+    println!("opened（查看窗口已在 Pixie 里打开）");
+    Ok(())
+}
+
+fn print_remote_usage() {
+    println!("usage:");
+    println!("  pixie remote status [--json]");
+    println!("  pixie remote link [--json] [--lan]");
+    println!("        pairing link；默认云端（连不上退 LAN），--lan 强制局域网");
+    println!("  pixie remote start | stop");
+    println!("  pixie remote rotate-code");
+    println!("  pixie remote control on|off");
+    println!("  pixie remote view open <链接>");
+    println!();
+    println!("以上命令需要 Pixie 正在运行；没运行会报「Pixie 没有在运行」（退出码 3）。");
+}
+
 // --- install-cli ---------------------------------------------------------------
 
 /// What placing the `pixie` link at a candidate path resulted in.
@@ -578,11 +979,13 @@ fn install_cli(_force: bool) -> ! {
 
 fn print_help() {
     println!(
-        "pixie {} — Pixie CLI (scheduled tasks)",
+        "pixie {} — Pixie CLI (scheduled tasks, remote office)",
         env!("CARGO_PKG_VERSION")
     );
     println!();
     print_task_usage();
+    println!();
+    print_remote_usage();
     println!("  pixie install-cli [--force]  symlink `pixie` onto your PATH");
     println!("        (an existing `pixie` that is not this build is kept unless --force)");
     println!("  pixie --version");
