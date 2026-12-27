@@ -51,6 +51,24 @@
   const MAX_DISPLAYS = 16;
   const ICE_URL_RE = /^(stun|turn|turns):/;
 
+  // 电脑的**非致命**权限提示 code（与宿主 host.rs 的 screen_notice_code 同一
+  // 份名单，2026-12-28 权限明确化）：会话继续、绝不断开、不触发重连——画面
+  // 没了是「缺权限」这类状态问题，重连解决不了，显示成常驻状态才有用。
+  // 恢复类 code（*-restored）清掉对应提示。
+  const ALERT_CODES = new Set([
+    'no-screen-permission',
+    'screen-unavailable',
+    'screen-restored',
+    'no-accessibility',
+    'accessibility-restored',
+  ]);
+  // 宿主没带 message（老版本）时的兜底文案；有 message 用宿主的。
+  const ALERT_FALLBACK = {
+    'no-screen-permission': '电脑端缺少「屏幕录制」权限，暂时看不到屏幕画面',
+    'screen-unavailable': '电脑端屏幕采集不可用，暂时看不到屏幕画面',
+    'no-accessibility': '电脑端缺少「辅助功能」权限：能看画面，但鼠标键盘不会生效',
+  };
+
   const BYE_TEXT = {
     'host-shutdown': '电脑已退出',
     'ice-failed': '无法直连：NAT 穿透失败。请确认两台电脑在同一局域网，或者给电脑端配置 TURN 中继后重试',
@@ -149,6 +167,9 @@
       this.notice = '';
       this.authFailed = false;
       this.tokenRejected = false;
+      // 电脑的非致命权限提示（code → message）：error 消息里名单内的 code 挂
+      // 这里，恢复类 code 摘掉。界面显示成常驻状态，不影响会话。
+      this.hostAlerts = {};
       this.lastCode = '';
       this.session = '';
       this.hostName = '';
@@ -193,6 +214,7 @@
         phase: this.phase, notice: this.notice, byeReason: this.byeReason, authFailed: this.authFailed,
         room: this.saved ? this.saved.room : '', saved: !!this.saved, hasToken: !!(this.saved && this.saved.token), ticketed: this.ticketed, pairMethod: this.pairMethod, attemptsLeft: this.attemptsLeft,
         hostName: this.hostName, host: this.host, session: this.session, features: this.featuresHost.slice(),
+        hostAlerts: Object.assign({}, this.hostAlerts),
         display: this.display, displays: this.displays.slice(), control: this.control, quality: this.quality, video: this.video, focus: this.focus,
         paired: this.phase === 'paired', viewOnly: this.viewOnly, inputOpen: this.inputOpen(), clipPush: this.clipboardPush,
         pairedAt: this.pairedAt, ice: this.ice, rtt: this.rtt, received: this.received, sent: this.sentCount,
@@ -828,9 +850,28 @@
         case 'bye':
           this.hostBye(obj.reason);
           return;
-        case 'error':
-          this.log(`电脑返回错误：${obj.code}${obj.message ? '，' + obj.message : ''}`);
+        case 'error': {
+          // 名单内的权限类 code：非致命常驻状态——挂进 hostAlerts 让界面显示
+          // 成状态行；会话继续，不 teardown、不重连（画面没了是「缺权限」
+          // 这类状态问题，重连解决不了）。恢复类 code 摘掉对应提示。
+          const code = typeof obj.code === 'string' ? obj.code : '';
+          const message = typeof obj.message === 'string' ? obj.message.slice(0, 200) : '';
+          if (ALERT_CODES.has(code)) {
+            if (code === 'screen-restored') {
+              delete this.hostAlerts['no-screen-permission'];
+              delete this.hostAlerts['screen-unavailable'];
+            } else if (code === 'accessibility-restored') {
+              delete this.hostAlerts['no-accessibility'];
+            } else {
+              this.hostAlerts[code] = message || ALERT_FALLBACK[code] || code;
+            }
+            this.log(`电脑提示（${code}）：${message || ALERT_FALLBACK[code] || code}`);
+            this.changed();
+            return;
+          }
+          this.log(`电脑返回错误：${code}${obj.message ? '，' + obj.message : ''}`);
           return;
+        }
         case 'clipboard': {
           const text = typeof obj.text === 'string' ? Array.from(obj.text).slice(0, P.MAX_CLIPBOARD_CODEPOINTS).join('') : '';
           this.log(`收到电脑上的剪贴板文字（${Array.from(text).length} 个字符）`);

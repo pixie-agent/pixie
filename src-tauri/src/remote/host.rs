@@ -56,6 +56,14 @@ pub struct HostStatus {
     /// 是否允许对方控制（鼠标/键盘）。供设置页状态显示与开关用；
     /// 之前没报给 UI，pair_info 写死 true，导致「关掉后回不来」。
     pub control: bool,
+    /// 画面状态（encoder 的 watch 通道）："real"（真采屏）/"pattern"（测试
+    /// 图案，只可能出现在 DEV_SAFE 或非 macOS）/"no-permission"（生产缺屏幕
+    /// 录制权限，跳帧 + 重查）/"unavailable"/"off"。UI 据此显示醒目的
+    /// 「缺权限，去授权」状态并触发授权入口。
+    pub screen: String,
+    /// 可操作状态："ok" / "missing"（缺辅助进程或缺辅助功能权限——只看可以，
+    /// 操作不行）。UI 据此显示「去授权」入口。
+    pub accessibility: String,
     pub peers: Vec<PeerStatus>,
 }
 
@@ -501,6 +509,28 @@ fn closed_state(src: &'static str, code: u16, prior_cloud: &str) -> String {
     }
 }
 
+/// 控制端通知文案（协议 error 消息的 message；控制端**按 code 识别**，message
+/// 只是给人看的文本）。与手机端的约定（2026-12-28 权限明确化）：下列 code 是
+/// **非致命**状态提示——显示成常驻状态行、绝不断开会话、不触发重连；老对端
+/// 不认识这些 code 时只会打一条日志（网页端 view-session.js 的既有行为），
+/// 也不会断开。
+const NOTICE_NO_SCREEN: &str =
+    "电脑端缺少「屏幕录制」权限，暂时看不到屏幕画面。请在电脑端的远程办公页面点「去授权」";
+const NOTICE_SCREEN_UNAVAILABLE: &str =
+    "电脑端屏幕采集不可用（系统过旧或采集失败），暂时看不到屏幕画面";
+const NOTICE_SCREEN_RESTORED: &str = "电脑端屏幕画面已恢复";
+const NOTICE_NO_AX: &str = "电脑端缺少「辅助功能」权限：能看到画面，但鼠标键盘不会生效。请在电脑端的远程办公页面点「去授权」";
+const NOTICE_AX_RESTORED: &str = "电脑端已获得「辅助功能」权限，现在可以远程操作了";
+
+/// 通知 code → 文案（纯函数，单测锁定）。
+fn screen_notice_message(code: &str) -> &'static str {
+    match code {
+        "no-screen-permission" => NOTICE_NO_SCREEN,
+        "screen-unavailable" => NOTICE_SCREEN_UNAVAILABLE,
+        _ => NOTICE_SCREEN_RESTORED,
+    }
+}
+
 /// 起一个宿主会话。
 pub fn spawn_host(cfg: HostConfig) -> Result<HostHandle, String> {
     let api = rt::global_api()?;
@@ -538,12 +568,22 @@ pub fn spawn_host(cfg: HostConfig) -> Result<HostHandle, String> {
         super::injector::InjectorHandle::spawn(cfg.injector_path.clone(), cfg.injector_dry_run);
 
     let tracks: super::encoder::TrackTable = Arc::new(Mutex::new(HashMap::new()));
-    super::encoder::spawn_video_pump(
+    // 画面状态在泵里决策（纯函数 + 预检）：生产缺权限不再静默退图案，泵跳帧
+    // 并把状态经 watch 报上来；DEV_SAFE 行为不变（测试图案）。
+    let dev_safe = crate::remote::commands::dev_safe();
+    let (_pump, screen_rx) = super::encoder::spawn_video_pump(
         tracks.clone(),
         cfg.display.width.clamp(320, 1920),
         cfg.display.height.clamp(240, 1080),
         15,
         cfg.use_screen,
+        dev_safe,
+    );
+    // 可操作状态：DEV_SAFE 的 dry-run 视为可用；生产要有辅助进程且宿主被信任。
+    let accessibility = super::injector::accessibility_state(
+        cfg.injector_dry_run,
+        cfg.injector_path.is_some(),
+        super::injector::accessibility_trusted(),
     );
 
     let clip_tx = if cfg.clipboard {
@@ -591,6 +631,9 @@ pub fn spawn_host(cfg: HostConfig) -> Result<HostHandle, String> {
         clip_tick: tokio::time::interval(Duration::from_secs(1)),
         signal_state: "connecting".into(),
         cloud_state,
+        screen_rx,
+        screen_watch_alive: true,
+        accessibility,
     };
     session.publish_status();
     tokio::spawn(session.run());
@@ -629,6 +672,12 @@ struct HostSession {
     signal_state: String,
     /// 云端信令状态（"" = 未启用）。
     cloud_state: String,
+    /// 画面状态（视频泵的 watch；publish_status 读、变化时广播给控制端）。
+    screen_rx: tokio::sync::watch::Receiver<&'static str>,
+    /// 泵退出（发送端 drop）后置 false，select 臂不再轮询（防忙转）。
+    screen_watch_alive: bool,
+    /// 可操作状态（"ok" / "missing"）；辅助功能授权后由 accessibility_tick 翻转。
+    accessibility: &'static str,
 }
 
 impl HostSession {
@@ -663,6 +712,8 @@ impl HostSession {
             cloud: self.cloud_state.clone(),
             cloud_reason: self.cfg.cloud_invalid.map(String::from),
             control: self.cfg.control,
+            screen: (*self.screen_rx.borrow()).to_string(),
+            accessibility: self.accessibility.to_string(),
             peers,
         });
     }
@@ -765,6 +816,57 @@ impl HostSession {
         }
     }
 
+    /// 画面状态变化（授权授予/收回、采集失败/恢复）：刷 UI 状态行 + 给全部
+    /// 已配对设备广播一条非致命 error 通知（`screen_notice_code` 的映射）。
+    async fn on_screen_state_changed(&self) {
+        // select 臂里的 changed() 已更新 seen：borrow() 拿到的就是新值。
+        let state = *self.screen_rx.borrow();
+        self.publish_status();
+        let Some(code) = super::encoder::screen_notice_code(state) else {
+            return; // pattern / off：没有值得告诉控制端的变化
+        };
+        let message = screen_notice_message(code);
+        self.note(
+            "info",
+            &format!("画面状态：{state}（已通知控制端：{code}）"),
+        );
+        for dev in self
+            .devices
+            .values()
+            .filter(|d| d.state == DeviceState::Paired)
+        {
+            self.dc_send(dev, &HostMessage::error(code, message)).await;
+        }
+    }
+
+    /// 辅助功能授权的恢复检查：随 clip_tick 每秒跑，只在 missing 且「有辅助
+    /// 进程 + 非 dry-run」时查一次 FFI（用户在系统设置里授权后自动翻转并
+    /// 广播恢复通知；缺辅助进程是配置问题，查了也不会变好，不查）。
+    async fn accessibility_tick(&mut self) {
+        if self.accessibility != "missing"
+            || self.cfg.injector_dry_run
+            || self.cfg.injector_path.is_none()
+        {
+            return;
+        }
+        if super::injector::accessibility_trusted() {
+            self.accessibility = "ok";
+            self.note("info", "辅助功能权限已授予：远程操作可用");
+            self.publish_status();
+            for dev in self
+                .devices
+                .values()
+                .filter(|d| d.state == DeviceState::Paired)
+            {
+                self.dc_send(
+                    dev,
+                    &HostMessage::error("accessibility-restored", NOTICE_AX_RESTORED),
+                )
+                .await;
+            }
+        }
+    }
+
     async fn run(mut self) {
         self.note(
             "info",
@@ -825,7 +927,25 @@ impl HostSession {
                         log::warn!("[remote] 注入出错：{error}");
                     }
                 }
-                _ = self.clip_tick.tick() => self.clipboard_tick().await,
+                _ = self.clip_tick.tick() => {
+                    self.clipboard_tick().await;
+                    self.accessibility_tick().await;
+                }
+                // 画面状态变化（权限授予/收回、采集失败/恢复）：UI 状态行 +
+                // 已配对设备的常驻提示跟着变，绝不只是画面冻住。
+                scr = async {
+                    if self.screen_watch_alive {
+                        self.screen_rx.changed().await.is_ok()
+                    } else {
+                        std::future::pending::<bool>().await
+                    }
+                } => {
+                    if scr {
+                        self.on_screen_state_changed().await;
+                    } else {
+                        self.screen_watch_alive = false; // 泵已退出，不再轮询
+                    }
+                }
             }
         }
         self.shutdown().await;
@@ -1335,14 +1455,23 @@ impl HostSession {
             | DcMessage::Text { .. }
             | DcMessage::Modifier { .. } => {
                 if !FIRST_INPUT_ARRIVED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    // 误导日志修正（2026-12-28）：只有 DEV_SAFE（注入真的走
+                    // dry-run）才带那句说明；生产是真实投递，之前无论什么模式
+                    // 都写「DEV_SAFE 下注入为 dry-run」，排障时误导。
+                    let mode = if self.cfg.injector_dry_run {
+                        "；DEV_SAFE 下注入为 dry-run"
+                    } else {
+                        ""
+                    };
                     log::info!(
-                        "[remote] 首个输入事件已到达宿主（{}；DEV_SAFE 下注入为 dry-run）",
+                        "[remote] 首个输入事件已到达宿主（{}{}）",
                         match &msg {
                             DcMessage::Button { .. } => "button",
                             DcMessage::Key { .. } => "key",
                             DcMessage::Wheel { .. } => "wheel",
                             _ => "move",
-                        }
+                        },
+                        mode
                     );
                 }
                 for reply in self.router.handle(id, msg).await {
@@ -1584,6 +1713,21 @@ impl HostSession {
                     self.send_to(id, HostMessage::HostState {
                         state: json!({ "control": false, "reason": "用户在电脑上暂停了远程控制", "quality": "auto" }),
                     }).await;
+                }
+                // 权限状态一次性同步给新设备（error 消息、非致命 code；老对端
+                // 按未知 code 打日志忽略，不会断开）。后续画面状态变化由
+                // on_screen_state_changed 广播，辅助功能授权由 accessibility_tick
+                // 广播恢复。
+                let screen_now = *self.screen_rx.borrow();
+                if let Some(code) = super::encoder::screen_notice_code(screen_now) {
+                    if code != "screen-restored" {
+                        self.send_to(id, HostMessage::error(code, screen_notice_message(code)))
+                            .await;
+                    }
+                }
+                if self.accessibility == "missing" {
+                    self.send_to(id, HostMessage::error("no-accessibility", NOTICE_NO_AX))
+                        .await;
                 }
                 let tail = if attempts > 0 {
                     format!("（之前失败 {attempts} 次）")
@@ -1938,6 +2082,24 @@ mod tests {
         // 其它断开码 → connecting（自动重连）
         assert_eq!(closed_state(SRC_LAN, 1006, "connecting"), "connecting");
         assert_eq!(closed_state(SRC_CLOUD, 1006, "online"), "connecting");
+    }
+
+    /// 通知 code → 文案：每个发给控制端的 code 都必须有一句给人看的话
+    /// （控制端按 code 识别，message 只是展示文本；手机端拿到的格式见
+    /// on_screen_state_changed / 配对完成的一次性同步）。
+    #[test]
+    fn screen_notice_message_mapping() {
+        for code in ["no-screen-permission", "screen-unavailable"] {
+            let m = screen_notice_message(code);
+            assert!(!m.is_empty(), "{code} 必须有文案");
+            assert!(m.contains('电'), "{code} 的文案应是面向用户的中文句子：{m}");
+        }
+        // 恢复/兜底路径
+        assert_eq!(
+            screen_notice_message("screen-restored"),
+            NOTICE_SCREEN_RESTORED
+        );
+        assert_eq!(screen_notice_message("whatever"), NOTICE_SCREEN_RESTORED);
     }
 
     fn make_device(

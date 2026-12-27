@@ -20,6 +20,67 @@ use tokio::sync::mpsc;
 
 use super::input::Op;
 
+// ---- 辅助功能（Accessibility）信任预检 ----
+// 宿主进程（不是辅助进程）要往别的 App 投事件，系统看的是宿主自己的 TCC 授权。
+// AXIsProcessTrusted 只查询不弹窗（弹授权界面的是 AXIsProcessTrustedWithOptions，
+// 宿主绝不调它——授权只能由用户在电脑端点「去授权」触发）。
+#[cfg(target_os = "macos")]
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+}
+
+/// 宿主进程当前有没有辅助功能权限（能往别的 App 投鼠标键盘事件）。
+/// 非 macOS 没有这套 TCC，恒为 true。
+pub fn accessibility_trusted() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        // C Boolean 是 unsigned char：非 0 即真。
+        unsafe { AXIsProcessTrusted() != 0 }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// 会话的可操作状态（进 HostStatus.accessibility，前端按它显示）：
+/// - "ok"：能操作（有辅助进程、宿主被信任）或 DEV_SAFE 的 dry-run（视为可用）；
+/// - "missing"：只看可以，操作不行——缺辅助进程，或缺辅助功能权限。
+pub fn accessibility_state(dry_run: bool, has_injector: bool, ax_trusted: bool) -> &'static str {
+    if dry_run || (has_injector && ax_trusted) {
+        "ok"
+    } else {
+        "missing"
+    }
+}
+
+#[cfg(test)]
+mod ax_tests {
+    use super::accessibility_state;
+
+    /// 三种判定：dry-run 视为可用；有辅助进程且被信任 → ok；缺任何一个 → missing。
+    #[test]
+    fn accessibility_state_mapping() {
+        assert_eq!(accessibility_state(true, false, false), "ok");
+        assert_eq!(accessibility_state(true, true, true), "ok");
+        assert_eq!(accessibility_state(false, true, true), "ok");
+        assert_eq!(
+            accessibility_state(false, true, false),
+            "missing",
+            "有辅助进程但宿主没被信任：只能看，操作要明确提示"
+        );
+        assert_eq!(accessibility_state(false, false, true), "missing");
+        assert_eq!(accessibility_state(false, false, false), "missing");
+    }
+
+    /// 本机 FFI 查询本身可用且不弹窗（结果两种都合法，只验证不 panic / 不挂起）。
+    #[test]
+    fn ax_trusted_query_runs() {
+        let _ = super::accessibility_trusted();
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum InjectorEvent {
     /// 一条操作的回执（id = 输入路由的任务号）。

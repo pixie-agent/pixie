@@ -11264,6 +11264,10 @@ pub fn run() {
             remote::commands::remote_host_set_control,
             remote::commands::remote_host_pair_info,
             remote::commands::remote_view_open,
+            // 权限引导（2026-12-28）：屏幕录制「去授权」（会触发系统弹窗或开
+            // 系统设置面板）与辅助功能「去授权」（开面板）。
+            remote::commands::remote_host_request_screen_permission,
+            remote::commands::remote_host_request_accessibility_permission,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
