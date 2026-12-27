@@ -115,6 +115,7 @@ async fn host_e2e_body() {
         pairing,
         ticket_slot: None,
         cloud_signal: None,
+        cloud_invalid: None,
         clipboard: false, // 红线：测试不碰系统剪贴板
         clipboard_push: false,
         files: true,

@@ -49,6 +49,10 @@ pub struct HostStatus {
     /// 云端信令状态（"" = 未启用云端；connecting/online/conflict/failed/stopped）。
     /// failed = 连不上（从未 Welcome）或凭据被拒——UI 据此提示「只有局域网可连」。
     pub cloud: String,
+    /// 云端配置无效的原因键（invalid-url / short-key，见 commands.rs
+    /// CloudDecision）。Some = 云端**没有启动**（不是网络连不上），UI 按键出
+    /// 三语文案告诉用户怎么改配置。
+    pub cloud_reason: Option<String>,
     /// 是否允许对方控制（鼠标/键盘）。供设置页状态显示与开关用；
     /// 之前没报给 UI，pair_info 写死 true，导致「关掉后回不来」。
     pub control: bool,
@@ -82,13 +86,13 @@ pub struct TurnConfig {
 ///   （base64url，43 字符，格式与 LAN h 相同），本次会话内固定；g 从 h 派生
 ///   （`p2ps-guest-open-v1:` + 房间 id）。服务端规则：空房间第一个格式合法的
 ///   h 成为宿主，重连必须出示同一个 h——所以每次启动必须换新房间 id + 新 h。
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum CloudAuth {
     Keyed { service_key: String },
     Open { host_credential: String },
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct CloudSignalConfig {
     /// 站点 https 基址（如 https://p2ps.1forgen.site；配对/控制页也在这上面）。
     pub base: String,
@@ -174,6 +178,9 @@ pub struct HostConfig {
     pub signal_url: String,
     /// 云端信令（Some = 同时挂云端，公网配对链接可用）。
     pub cloud_signal: Option<CloudSignalConfig>,
+    /// 云端配置无效的原因键（commands.rs CloudDecision）。Some = 云端不启动，
+    /// 状态直接 failed + 原因，给 UI 展示；不进连接循环。
+    pub cloud_invalid: Option<&'static str>,
     pub display: DisplayGeom,
     /// 配对码/令牌（调用方持有同一份，令 QR 链接与 SRP 密码一致——否则
     /// 信令层过的票据和 DC 层配对的密码来自两次随机，永远对不上）。
@@ -475,6 +482,12 @@ pub fn spawn_host(cfg: HostConfig) -> Result<HostHandle, String> {
         running: true,
         room: cfg.room.clone(),
         signal: "connecting".into(),
+        cloud: if cfg.cloud_invalid.is_some() {
+            "failed".into()
+        } else {
+            String::new()
+        },
+        cloud_reason: cfg.cloud_invalid.map(String::from),
         control: cfg.control,
         ..Default::default()
     });
@@ -517,6 +530,14 @@ pub fn spawn_host(cfg: HostConfig) -> Result<HostHandle, String> {
 
     let cloud_state = if cfg.cloud_signal.is_some() {
         "connecting".into()
+    } else if cfg.cloud_invalid.is_some() {
+        // 配置无效（invalid-url / short-key）：云端不进连接循环，直接 failed
+        // + 原因键；LAN 照常可用。
+        log::warn!(
+            "[remote] 云端信令配置无效（{}），公网信令不开，只有局域网可连",
+            cfg.cloud_invalid.unwrap()
+        );
+        "failed".into()
     } else {
         String::new()
     };
@@ -614,6 +635,7 @@ impl HostSession {
             token: self.pairing.token().to_string(),
             signal: self.signal_state.clone(),
             cloud: self.cloud_state.clone(),
+            cloud_reason: self.cfg.cloud_invalid.map(String::from),
             control: self.cfg.control,
             peers,
         });
@@ -869,11 +891,12 @@ impl HostSession {
                 // 只能靠先前的状态区分：云端在线时掉线 → connecting（用同一个 h 自动
                 // 重连）；从没收到过 Welcome 又断 → failed（「连不上」，不再假装在连）。
                 // 4003 = 凭据被拒（开放模式 h 是会话固定的，重试不会变好）→ failed。
-                // signal_loop 每 2s 仍会重试，Welcome 一到就回 online。
+                // 4004 = 被限流（服务端明确要求放慢，LAN/云端都可能）→ failed +
+                // 「稍后再试」文案；signal_loop 仍按 2s 重试，Welcome 一到就回 online。
                 let prior_cloud = self.cloud_state.clone();
                 let state = if code == 4001 {
                     "conflict".into()
-                } else if src == SRC_CLOUD && code == 4003 {
+                } else if code == 4004 || (src == SRC_CLOUD && code == 4003) {
                     "failed".into()
                 } else if src == SRC_CLOUD && code == 0 {
                     match prior_cloud.as_str() {
@@ -897,12 +920,19 @@ impl HostSession {
                 if code == 4001 {
                     self.note(
                         "signal",
-                        &format!("{where_}：宿主位置被占用（另一个宿主在同一个房间）"),
+                        &format!(
+                            "{where_}：宿主位置被占用（另一个宿主在同一个房间），或稍等自动恢复"
+                        ),
                     );
                 } else if code == 4003 {
                     self.note(
                         "signal",
                         &format!("{where_}：凭据被拒（code 4003），两秒后重试"),
+                    );
+                } else if code == 4004 {
+                    self.note(
+                        "signal",
+                        &format!("{where_}：连接太频繁（code 4004），稍后再试"),
                     );
                 } else if code != 0 {
                     self.note(

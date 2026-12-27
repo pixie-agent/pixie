@@ -97,8 +97,11 @@ async fn signal_loop(
     mut cmd_rx: mpsc::Receiver<SignalCmd>,
     events: mpsc::Sender<SignalEvent>,
 ) {
+    // 上一次已记录的失败原因：重连循环每 2s 一轮，原因不变就不刷屏；
+    // 连上后清空，之后同一个原因再失败还会再记一次。
+    let mut last_err = String::new();
     loop {
-        match run_connection(&url_fn(), src, &mut cmd_rx, &events).await {
+        match run_connection(&url_fn(), src, &mut cmd_rx, &events, &mut last_err).await {
             Ok(()) => return, // Stop 命令
             Err(closed_code) => {
                 // 服务端主动关闭：上报，然后重连（宿主位置被占时也重试）
@@ -114,14 +117,61 @@ async fn signal_loop(
     }
 }
 
+/// 把 tungstenite 连接失败压成一行短原因（HTTP 状态 / DNS / TLS / io 类）。
+/// 只进日志：URL 由调用方过 sanitize_url，错误里也不会有凭据（凭据在查询串，
+/// tungstenite 的错误只带响应头/状态码，不打查询串）。
+fn describe_connect_error(e: &tokio_tungstenite::tungstenite::Error) -> String {
+    use tokio_tungstenite::tungstenite::Error as E;
+    let raw = match e {
+        E::Http(resp) => format!("HTTP {}", resp.status()),
+        E::Io(io) => {
+            // 常见类：dns 相关错误消息里带「域名解析」字样，其余按 io 分类
+            let s = io.to_string();
+            if s.contains("nodename nor servname")
+                || s.contains("Name or service not known")
+                || s.contains("temporary failure in name resolution")
+            {
+                "dns 解析失败".to_string()
+            } else if s.contains("refused") {
+                "连接被拒绝（端口没开或防火墙）".to_string()
+            } else {
+                format!("io: {s}")
+            }
+        }
+        E::Tls(tls) => format!("tls: {tls}"),
+        other => format!("{other}"),
+    };
+    // 控制在 ~160 字符，够定位又不刷屏
+    raw.chars().take(160).collect()
+}
+
 /// 一条连接的生命周期。返回 Ok 表示主动停止；返回 Err(code) 表示连接被关闭。
+/// `last_err` 是跨重连轮次的去重记忆（signal_loop 持有）。
 async fn run_connection(
     url: &str,
     src: &'static str,
     cmd_rx: &mut mpsc::Receiver<SignalCmd>,
     events: &mpsc::Sender<SignalEvent>,
+    last_err: &mut String,
 ) -> Result<(), u16> {
-    let (ws, _resp) = connect_async(url).await.map_err(|_| 0u16)?;
+    let (ws, _resp) = match connect_async(url).await {
+        Ok(pair) => {
+            // 连上了：清空失败记忆，之后同一原因再失败还会再记
+            last_err.clear();
+            pair
+        }
+        Err(e) => {
+            let desc = describe_connect_error(&e);
+            if *last_err != desc {
+                log::warn!(
+                    "[remote] 信令连接失败（{src}）：{desc} {}",
+                    sanitize_url(url)
+                );
+                *last_err = desc;
+            }
+            return Err(0u16);
+        }
+    };
     log::info!("[remote] 信令已连接：{}", sanitize_url(url));
     let (mut sink, mut stream) = ws.split();
     let mut rate = RateState::default();

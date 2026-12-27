@@ -16,10 +16,13 @@ XOR-RELAYED-ADDRESS 即中继地址。
 
 用法（无需第三方依赖）：
   python3 turn-probe.py turn:turn.jami.net:3478 --user ring --pass ring
+  PIXIE_REMOTE_TURN_PASSWORD=ring python3 turn-probe.py turn:turn.jami.net:3478 --user ring
   python3 turn-probe.py turn:host:3478 --udp-only          # 只测 UDP
   python3 turn-probe.py turn:host:443 --tcp-only           # 只测 TCP
 退出码：任一 transport Allocate 成功 = 0，全部失败 = 1。
 凭据只在进程内使用，不打印、不落盘（401 响应里的 nonce/realm 只用于派生密钥）。
+密码来源：--pass 优先；没给时读 PIXIE_REMOTE_TURN_PASSWORD 环境变量（shell
+历史里少一条明文密码）；两者都没有按空密码（匿名探测，预期 401）。
 """
 
 import argparse
@@ -226,11 +229,18 @@ def main():
     ap = argparse.ArgumentParser(description="TURN relay probe (RFC 5766)")
     ap.add_argument("urls", nargs="+", help="turn:host:port")
     ap.add_argument("--user", default="", help="TURN 用户名")
-    ap.add_argument("--pass", dest="password", default="", help="TURN 密码")
+    ap.add_argument(
+        "--pass",
+        dest="password",
+        default=None,
+        help="TURN 密码（不给则读 PIXIE_REMOTE_TURN_PASSWORD 环境变量）",
+    )
     ap.add_argument("--timeout", type=float, default=4.0)
     ap.add_argument("--udp-only", action="store_true")
     ap.add_argument("--tcp-only", action="store_true")
     args = ap.parse_args()
+    if args.password is None:
+        args.password = os.environ.get("PIXIE_REMOTE_TURN_PASSWORD", "")
 
     any_ok = False
     for u in args.urls:

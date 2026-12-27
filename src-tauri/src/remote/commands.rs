@@ -278,10 +278,19 @@ mod tests {
     #[test]
     fn cloud_defaults_to_open_mode() {
         // 无 env、无设置：默认站点 + 开放模式（新 h），这是「通用连接」的默认形态
-        let (base, auth) = resolve_cloud_parts(&settings("", ""), None, None, "h0".into())
-            .expect("默认应开启云端信令");
-        assert_eq!(base, DEFAULT_CLOUD_BASE);
-        match auth {
+        let CloudDecision::Run(cfg) = resolve_cloud_parts(
+            &settings("", ""),
+            None,
+            None,
+            "h0".into(),
+            "abcdefghijklmnop".into(),
+            "本机".into(),
+        ) else {
+            panic!("默认应开启云端信令");
+        };
+        assert_eq!(cfg.base, DEFAULT_CLOUD_BASE);
+        assert_eq!(cfg.room, "abcdefghijklmnop");
+        match cfg.auth {
             CloudAuth::Open { host_credential } => assert_eq!(host_credential, "h0"),
             CloudAuth::Keyed { .. } => panic!("无密钥必须是开放模式"),
         }
@@ -289,55 +298,216 @@ mod tests {
 
     #[test]
     fn cloud_explicit_off_switches() {
-        // 设置开关关 → None
+        // 设置开关关 → Off
         let mut s = settings("", "");
         s.cloud_enabled = Some(false);
-        assert!(resolve_cloud_parts(&s, None, None, "h".into()).is_none());
-        // env 站点显式空串 → None（冒烟/测试约定）
-        assert!(
-            resolve_cloud_parts(&settings("", ""), Some("  ".into()), None, "h".into()).is_none()
-        );
+        assert!(matches!(
+            resolve_cloud_parts(&s, None, None, "h".into(), "r".into(), "n".into()),
+            CloudDecision::Off
+        ));
+        // env 站点显式空串 → Off（冒烟/测试约定）
+        assert!(matches!(
+            resolve_cloud_parts(
+                &settings("", ""),
+                Some("  ".into()),
+                None,
+                "h".into(),
+                "r".into(),
+                "n".into()
+            ),
+            CloudDecision::Off
+        ));
     }
 
     #[test]
     fn cloud_env_beats_settings() {
         // 站点：env > 设置 > 默认
-        let (base, _) = resolve_cloud_parts(
+        let CloudDecision::Run(cfg) = resolve_cloud_parts(
             &settings("https://self.example.com", ""),
             Some(" https://env.example.com/ ".into()),
             None,
             "h".into(),
-        )
-        .unwrap();
-        assert_eq!(base, "https://env.example.com");
-        let (base, _) = resolve_cloud_parts(
+            "r".into(),
+            "n".into(),
+        ) else {
+            panic!("应正常开启");
+        };
+        assert_eq!(cfg.base, "https://env.example.com");
+        let CloudDecision::Run(cfg) = resolve_cloud_parts(
             &settings("https://self.example.com", ""),
             None,
             None,
             "h".into(),
-        )
-        .unwrap();
-        assert_eq!(base, "https://self.example.com");
+            "r".into(),
+            "n".into(),
+        ) else {
+            panic!("应正常开启");
+        };
+        assert_eq!(cfg.base, "https://self.example.com");
         // 密钥：env > 设置；密钥够长 → keyed 模式
-        let (_, auth) = resolve_cloud_parts(
+        let CloudDecision::Run(cfg) = resolve_cloud_parts(
             &settings("", "settings-key-at-least-16ch"),
             None,
             Some("env-key-at-least-16ch!".into()),
             "h".into(),
-        )
-        .unwrap();
-        match auth {
+            "r".into(),
+            "n".into(),
+        ) else {
+            panic!("应正常开启");
+        };
+        match cfg.auth {
             CloudAuth::Keyed { service_key } => assert_eq!(service_key, "env-key-at-least-16ch!"),
             CloudAuth::Open { .. } => panic!("有密钥必须是 keyed 模式"),
         }
     }
 
     #[test]
-    fn cloud_short_key_falls_back_to_open() {
-        // 太短的密钥：不关云端（默认要能连），降级为开放模式 + 告警
-        let (_, auth) =
-            resolve_cloud_parts(&settings("", "short"), None, None, "h".into()).unwrap();
-        assert!(matches!(auth, CloudAuth::Open { .. }));
+    fn cloud_short_key_is_invalid_not_fallback() {
+        // 太短的密钥：公网信令直接不开（不再静默降级成开放模式），给原因键
+        match resolve_cloud_parts(
+            &settings("", "short"),
+            None,
+            None,
+            "h".into(),
+            "r".into(),
+            "n".into(),
+        ) {
+            CloudDecision::Invalid("short-key") => {}
+            other => panic!("短密钥必须 Invalid(\"short-key\")，得到 {other:?}"),
+        }
+        // 15 字符（边界-1）同样拒绝，16 字符放行
+        match resolve_cloud_parts(
+            &settings("", "123456789012345"),
+            None,
+            None,
+            "h".into(),
+            "r".into(),
+            "n".into(),
+        ) {
+            CloudDecision::Invalid("short-key") => {}
+            other => panic!("15 字符必须 Invalid(\"short-key\")，得到 {other:?}"),
+        }
+        let CloudDecision::Run(cfg) = resolve_cloud_parts(
+            &settings("", "1234567890123456"),
+            None,
+            None,
+            "h".into(),
+            "r".into(),
+            "n".into(),
+        ) else {
+            panic!("16 字符应放行");
+        };
+        assert!(matches!(cfg.auth, CloudAuth::Keyed { .. }));
+    }
+
+    #[test]
+    fn cloud_bad_url_is_invalid_not_loop() {
+        // 解析不出主机的输入绝不进连接循环，给原因键 invalid-url
+        for bad in ["not a url", "ftp://x.example.com", "http://", "://"] {
+            match resolve_cloud_parts(
+                &settings(bad, ""),
+                None,
+                None,
+                "h".into(),
+                "r".into(),
+                "n".into(),
+            ) {
+                CloudDecision::Invalid("invalid-url") => {}
+                other => panic!("{bad:?} 必须 Invalid(\"invalid-url\")，得到 {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn cloud_http_upgrades_to_https_off_loopback() {
+        // 非回环：http/ws 一律自动升级 https
+        for (raw, want) in [
+            ("http://p2ps.example.com", "https://p2ps.example.com"),
+            ("ws://p2ps.example.com", "https://p2ps.example.com"),
+            ("p2ps.example.com", "https://p2ps.example.com"),
+        ] {
+            let CloudDecision::Run(cfg) = resolve_cloud_parts(
+                &settings(raw, ""),
+                None,
+                None,
+                "h".into(),
+                "r".into(),
+                "n".into(),
+            ) else {
+                panic!("{raw:?} 应正常开启");
+            };
+            assert_eq!(cfg.base, want, "{raw:?} 必须升级成 https");
+        }
+        // 非回环 https 原样（去掉末尾斜杠）
+        let CloudDecision::Run(cfg) = resolve_cloud_parts(
+            &settings("https://p2ps.example.com/x", ""),
+            None,
+            None,
+            "h".into(),
+            "r".into(),
+            "n".into(),
+        ) else {
+            panic!("应正常开启");
+        };
+        assert_eq!(cfg.base, "https://p2ps.example.com/x");
+    }
+
+    #[test]
+    fn cloud_loopback_allows_http() {
+        // 回环（wrangler dev 联调）：http/ws 保持明文，不被升级
+        for (raw, want) in [
+            ("http://127.0.0.1:8787", "http://127.0.0.1:8787"),
+            ("http://localhost:8787/", "http://localhost:8787"),
+            ("ws://localhost:8787", "http://localhost:8787"),
+            ("wss://[::1]:8787", "https://[::1]:8787"),
+            ("127.0.0.1:8787", "https://127.0.0.1:8787"),
+        ] {
+            let CloudDecision::Run(cfg) = resolve_cloud_parts(
+                &settings(raw, ""),
+                None,
+                None,
+                "h".into(),
+                "r".into(),
+                "n".into(),
+            ) else {
+                panic!("{raw:?} 应正常开启");
+            };
+            assert_eq!(cfg.base, want, "{raw:?} 的归一化结果不对");
+        }
+    }
+
+    #[test]
+    fn pair_dump_written_0600_and_removed_when_disabled() {
+        // 用独立临时目录，不碰全局 env：直接调两个落盘助手
+        let dir = std::env::temp_dir().join(format!(
+            "pixie-pair-dump-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = pair_dump_path(&dir);
+        // 写入 + 权限必须压到 0600
+        write_pair_dump_file(&path, &serde_json::json!({"room": "abcdefghijklmnop"})).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "pair-dump 权限必须是 0600，实际 {mode:o}"
+            );
+        }
+        assert!(path.exists());
+        // 开关没带时下次启动要删旧文件
+        remove_pair_dump_file_ok(&dir);
+        assert!(!path.exists());
+        // 幂等：再删一次也不报错
+        remove_pair_dump_file_ok(&dir);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -567,7 +737,11 @@ pub async fn remote_host_start(app: AppHandle) -> Result<HostStatus, String> {
         .and_then(|t| t.urls.first().cloned())
         .unwrap_or_default();
     let turn_active = turn.is_some();
-    let cloud = resolve_cloud(&app, &room, &name);
+    let (cloud, cloud_invalid) = match resolve_cloud(&app, &room, &name) {
+        CloudDecision::Off => (None, None),
+        CloudDecision::Invalid(reason) => (None, Some(reason)),
+        CloudDecision::Run(cfg) => (Some(cfg), None),
+    };
     if let Some(c) = &cloud {
         // 不打印密钥/凭据/完整地址：只说挂了云端与模式
         let mode = match c.auth {
@@ -585,6 +759,7 @@ pub async fn remote_host_start(app: AppHandle) -> Result<HostStatus, String> {
         turn,
         signal_url,
         cloud_signal: cloud.clone(),
+        cloud_invalid,
         display: display_geom(&app),
         pairing,
         ticket_slot: Some(ticket_slot),
@@ -615,7 +790,8 @@ pub async fn remote_host_start(app: AppHandle) -> Result<HostStatus, String> {
     let status = runtime.handle.status.borrow().clone();
     // 测试钩子（默认关）：PIXIE_REMOTE_PAIR_DUMP=1 时把本会话的配对链接写入
     // 数据目录的 pair-dump.json，供 E2E 观看端取用（先例：host.rs 的
-    // PIXIE_REMOTE_SDP_DUMP）。凭据只落本地盘，绝不进日志。
+    // PIXIE_REMOTE_SDP_DUMP）。文件里有 k/g/房间号：权限压到 0600（属主可
+    // 读写）；下次启动没带这个开关时把旧文件删掉，不常驻磁盘。凭据不进日志。
     if std::env::var("PIXIE_REMOTE_PAIR_DUMP").as_deref() == Ok("1") {
         let token = status.token.clone();
         let ip = lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
@@ -635,19 +811,42 @@ pub async fn remote_host_start(app: AppHandle) -> Result<HostStatus, String> {
             "cloudPairUrl": cloud_pair_url,
         });
         match crate::data_dir() {
-            Ok(dir) => {
-                let path = dir.join("pair-dump.json");
-                if let Err(e) = std::fs::write(&path, dump.to_string()) {
-                    log::warn!("[remote] pair-dump 写入失败：{e}");
-                } else {
-                    log::info!("[remote] pair-dump 已写入（路径见数据目录，内容不进日志）");
+            Ok(dir) => match write_pair_dump_file(&pair_dump_path(&dir), &dump) {
+                Ok(()) => {
+                    log::info!("[remote] pair-dump 已写入（0600，路径见数据目录，内容不进日志）")
                 }
-            }
+                Err(e) => log::warn!("[remote] pair-dump 写入失败：{e}"),
+            },
             Err(e) => log::warn!("[remote] pair-dump 数据目录解析失败：{e}"),
         }
+    } else {
+        remove_pair_dump_file_ok(&crate::data_dir().unwrap_or_default());
     }
     *guard = Some(runtime);
     Ok(status)
+}
+
+/// pair-dump.json 的落盘路径（数据目录下固定文件名）。
+fn pair_dump_path(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("pair-dump.json")
+}
+
+/// 写 pair-dump 文件并把权限压到 0600（非 unix 平台没有 POSIX 权限位，
+/// 保持默认——该钩子只在开发/验收机上用）。
+fn write_pair_dump_file(path: &std::path::Path, dump: &serde_json::Value) -> Result<(), String> {
+    std::fs::write(path, dump.to_string()).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 删除 pair-dump 文件（不存在 = 幂等成功；dir 无效时最坏删不掉，无害）。
+fn remove_pair_dump_file_ok(dir: &std::path::Path) {
+    let _ = std::fs::remove_file(pair_dump_path(dir));
 }
 
 #[tauri::command]
@@ -754,6 +953,68 @@ fn resolve_turn(app: &AppHandle) -> Option<TurnConfig> {
     })
 }
 
+/// 云端信令决策。Off = 显式关（只挂局域网）；Invalid = 配置无效，**不进连接
+/// 循环**，宿主状态栏直接给「连不上」+ 原因键（UI 按键出三语文案）；Run =
+/// 正常起云信令（完整配置）。
+#[derive(Debug, Clone)]
+enum CloudDecision {
+    Off,
+    /// 原因键：`invalid-url`（站点地址解析不出主机）/ `short-key`（服务密钥
+    /// 配了但不足 16 字符——想用开放模式就不配密钥）。
+    Invalid(&'static str),
+    Run(CloudSignalConfig),
+}
+
+/// 回环主机：127.0.0.0/8、::1、localhost（含 *.localhost）。url crate 对
+/// IPv6 主机的序列化带方括号（`[::1]`），这里剥掉再比。
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    h == "localhost" || h.ends_with(".localhost") || h == "::1" || h.starts_with("127.")
+}
+
+/// 云站点地址归一化。约定（docs §11.9）：**回环之外一律 https**——回环地址
+/// 允许 http/ws（本地 wrangler dev 联调需要），其余自动把 http/ws 升级成
+/// https/wss（写入 warn 日志）；解析不出合法主机的、或 scheme 不在
+/// http/https/ws/wss 里的，拒绝使用（调用方按 Invalid 处理，不进重连循环）。
+/// 无 scheme 的输入（如 `p2ps.example.com`）按 https:// 处理。
+fn normalize_cloud_base(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid-url");
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let mut u = url::Url::parse(&candidate).map_err(|_| "invalid-url")?;
+    let scheme = u.scheme().to_string();
+    if !matches!(scheme.as_str(), "http" | "https" | "ws" | "wss") {
+        return Err("invalid-url");
+    }
+    let host = u.host_str().unwrap_or_default().to_string();
+    if host.is_empty() {
+        return Err("invalid-url");
+    }
+    let target = if is_loopback_host(&host) {
+        match scheme.as_str() {
+            "ws" => "http",
+            "wss" => "https",
+            other => other,
+        }
+    } else {
+        if scheme == "http" || scheme == "ws" {
+            log::warn!("[remote] 云站点非回环但配了 {scheme}://，自动按 https 连接");
+        }
+        "https"
+    };
+    if u.scheme() != target {
+        // http/https/ws/wss 都是 url crate 的 special scheme，互转合法
+        u.set_scheme(target).map_err(|_| "invalid-url")?;
+    }
+    Ok(u.to_string().trim_end_matches('/').to_string())
+}
+
 /// 云端信令生效值。默认**开**（开放模式）：站点缺省公网站点、无服务密钥——
 /// 宿主每次启动随机生成会话内固定的 `h`，配对链接带从 `h` 派生的 `g`
 /// （约定见 host.rs CloudAuth 注释）。同一局域网的两端仍由 ICE 自动直连，
@@ -761,48 +1022,60 @@ fn resolve_turn(app: &AppHandle) -> Option<TurnConfig> {
 ///
 /// 优先级：站点 = PIXIE_REMOTE_CLOUD_URL env > 设置 cloud_url > 内置默认；
 /// 服务密钥 = PIXIE_REMOTE_SIGNAL_KEY env > 设置 signal_key。**有密钥 = keyed
-/// 模式**（按时间窗派生，行为与老版本一致）；无密钥 = 开放模式。
-/// 显式关：设置 `cloud_enabled: false`，或 PIXIE_REMOTE_CLOUD_URL 显式空串
-/// （与 resolve_turn 的 env 约定一致，冒烟/测试用）。
-fn resolve_cloud(app: &AppHandle, room: &str, name: &str) -> Option<CloudSignalConfig> {
+/// 模式**（按时间窗派生，行为与老版本一致）；无密钥 = 开放模式。密钥配了但
+/// 不足 16 字符 → Invalid("short-key")：公网信令不开（不再静默降级），状态栏
+/// 给出原因。显式关：设置 `cloud_enabled: false`，或 PIXIE_REMOTE_CLOUD_URL
+/// 显式空串（与 resolve_turn 的 env 约定一致，冒烟/测试用）。
+fn resolve_cloud(app: &AppHandle, room: &str, name: &str) -> CloudDecision {
     let s = remote_office_settings(app);
     let env_url = std::env::var("PIXIE_REMOTE_CLOUD_URL").ok();
     let env_key = std::env::var("PIXIE_REMOTE_SIGNAL_KEY").ok();
-    let (base, auth) = resolve_cloud_parts(&s, env_url, env_key, new_host_credential())?;
-    Some(CloudSignalConfig {
-        base,
-        room: room.to_string(),
-        name: name.to_string(),
-        auth,
-    })
+    resolve_cloud_parts(
+        &s,
+        env_url,
+        env_key,
+        new_host_credential(),
+        room.to_string(),
+        name.to_string(),
+    )
 }
 
 /// 纯函数核：设置与环境变量都作为参数传入（环境变量进程级全局，单测直接喂值），
-/// `host_credential` 由调用方现场生成（每次开被控必须新鲜）。返回 (站点, 模式)；
-/// None = 显式关（只挂局域网）。
+/// `host_credential` 由调用方现场生成（每次开被控必须新鲜）。
+/// Off = 显式关（只挂局域网）；Invalid = 配置无效（不连接，UI 给原因）；
+/// Run(完整配置) = 正常开。
 fn resolve_cloud_parts(
     settings: &RemoteOfficeSettings,
     env_url: Option<String>,
     env_key: Option<String>,
     host_credential: String,
-) -> Option<(String, CloudAuth)> {
+    room: String,
+    name: String,
+) -> CloudDecision {
     if settings.cloud_enabled == Some(false) {
         log::info!("[remote] 云端信令已在设置里关闭，只挂局域网");
-        return None;
+        return CloudDecision::Off;
     }
     if let Some(u) = &env_url {
         if u.trim().is_empty() {
             log::info!("[remote] PIXIE_REMOTE_CLOUD_URL 为空 = 显式关闭云端信令，只挂局域网");
-            return None;
+            return CloudDecision::Off;
         }
     }
-    let base = env_url
-        .map(|s| s.trim().trim_end_matches('/').to_string())
+    let raw_base = env_url
+        .map(|s| s.trim().to_string())
         .or_else(|| {
-            let b = settings.cloud_url.trim().trim_end_matches('/').to_string();
+            let b = settings.cloud_url.trim().to_string();
             (!b.is_empty()).then_some(b)
         })
         .unwrap_or_else(|| DEFAULT_CLOUD_BASE.to_string());
+    let base = match normalize_cloud_base(&raw_base) {
+        Ok(b) => b,
+        Err(reason) => {
+            log::warn!("[remote] 云站点地址无效（{raw_base:?} 形如站点名的才可用），公网信令不开");
+            return CloudDecision::Invalid(reason);
+        }
+    };
     let key = env_key
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -813,15 +1086,21 @@ fn resolve_cloud_parts(
     let auth = match key {
         Some(key) => {
             if key.len() < 16 {
-                log::warn!("[remote] 云端信令服务密钥太短（至少 16 字符），忽略，按开放模式继续");
-                CloudAuth::Open { host_credential }
-            } else {
-                CloudAuth::Keyed { service_key: key }
+                // 不再静默降级成开放模式：对设过短密钥的老用户那等于「云端从
+                // 不开变成开」。公网信令直接不开，状态栏给出原因。
+                log::warn!("[remote] 云端信令服务密钥太短（至少 16 字符），公网信令不开");
+                return CloudDecision::Invalid("short-key");
             }
+            CloudAuth::Keyed { service_key: key }
         }
         None => CloudAuth::Open { host_credential },
     };
-    Some((base, auth))
+    CloudDecision::Run(CloudSignalConfig {
+        base,
+        room,
+        name,
+        auth,
+    })
 }
 
 /// 配对信息：UI 面板展示 + 二维码 SVG。URL 形态与 p2p-screen 一致：
@@ -875,6 +1154,8 @@ pub async fn remote_host_pair_info() -> Result<serde_json::Value, String> {
         "codeLabel": status.code_label,
         "signal": status.signal,
         "cloud": status.cloud,
+        // 云端配置无效的原因键（invalid-url / short-key）；None = 无
+        "cloudReason": status.cloud_reason,
         "control": status.control,
         "peers": status.peers,
         "pairUrl": url,

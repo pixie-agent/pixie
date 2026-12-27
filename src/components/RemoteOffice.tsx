@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "../hooks/useTranslation";
 import { getConfig, updateConfig, type RemoteOfficePrefs } from "../lib/storage";
+import { validateCloudUrl } from "../lib/cloudUrl";
 
 /** Wire shapes mirrored from `src-tauri/src/remote/{host.rs,commands.rs}`. */
 interface HostPeer {
@@ -17,6 +18,8 @@ interface HostStatus {
   signal: string;
   /** 云端信令状态（"" = 未启用；connecting/online/conflict/failed/stopped） */
   cloud: string;
+  /** 云端配置无效的原因键（invalid-url / short-key）；null = 配置没问题 */
+  cloudReason: string | null;
   control: boolean;
   peers: HostPeer[];
 }
@@ -37,6 +40,7 @@ const IDLE: HostStatus = {
   codeLabel: "",
   signal: "",
   cloud: "",
+  cloudReason: null,
   control: true,
   peers: [],
 };
@@ -75,6 +79,7 @@ export default function RemoteOffice() {
         codeLabel: info.codeLabel,
         signal: info.signal,
         cloud: info.cloud ?? "",
+        cloudReason: info.cloudReason ?? null,
         control: info.control,
         peers: info.peers ?? [],
       });
@@ -186,6 +191,15 @@ export default function RemoteOffice() {
   // 「连不上」：云端信令从未握手成功（或凭据被拒）。LAN 侧不受影响，仍可用。
   const cloudFailed = running && status.cloud === "failed";
   const cloudConflict = running && status.cloud === "conflict";
+  // 失败原因键 → 专用文案（配置无效 ≠ 网络不通，提示怎么改配置）
+  const cloudReasonKey =
+    status.cloudReason === "short-key"
+      ? "remoteOffice.cloudReasonShortKey"
+      : status.cloudReason === "invalid-url"
+        ? "remoteOffice.cloudReasonInvalidUrl"
+        : null;
+  // 云站点输入框的实时校验（与后端同一套规则，见 src/lib/cloudUrl.ts）
+  const cloudUrlVerdict = validateCloudUrl(prefs.cloudUrl);
 
   const savePrefs = (next: RemoteOfficePrefs) => {
     setPrefs(next);
@@ -273,7 +287,7 @@ export default function RemoteOffice() {
           )}
           {cloudFailed && (
             <p className="text-xs text-amber-500 mt-1">
-              {t("remoteOffice.cloudDownHint")}
+              {cloudReasonKey ? t(cloudReasonKey) : t("remoteOffice.cloudDownHint")}
             </p>
           )}
 
@@ -430,10 +444,26 @@ export default function RemoteOffice() {
                 onChange={(e) => savePrefs({ ...prefs, cloudUrl: e.target.value })}
                 placeholder={t("remoteOffice.cloudSitePlaceholder")}
                 spellCheck={false}
-                className="w-full max-w-[420px] px-2 py-1 rounded-md bg-[var(--bg-tertiary)] text-[11px] font-mono text-[var(--text-primary)] placeholder:text-[var(--text-secondary)] outline-none focus:ring-1 focus:ring-[var(--accent)]"
+                className={`w-full max-w-[420px] px-2 py-1 rounded-md bg-[var(--bg-tertiary)] text-[11px] font-mono outline-none focus:ring-1 ${
+                  cloudUrlVerdict === "invalid"
+                    ? "text-red-500 ring-1 ring-red-500/60"
+                    : "text-[var(--text-primary)] focus:ring-[var(--accent)]"
+                }`}
               />
-              <p className="text-[10px] text-[var(--text-secondary)] mt-0.5">
-                {t("remoteOffice.cloudSiteLabel")}
+              <p
+                className={`text-[10px] mt-0.5 ${
+                  cloudUrlVerdict === "invalid"
+                    ? "text-red-500"
+                    : cloudUrlVerdict === "upgrade"
+                      ? "text-amber-500"
+                      : "text-[var(--text-secondary)]"
+                }`}
+              >
+                {cloudUrlVerdict === "invalid"
+                  ? t("remoteOffice.cloudUrlInvalid")
+                  : cloudUrlVerdict === "upgrade"
+                    ? t("remoteOffice.cloudUrlUpgrade")
+                    : t("remoteOffice.cloudSiteLabel")}
               </p>
             </div>
           )}
