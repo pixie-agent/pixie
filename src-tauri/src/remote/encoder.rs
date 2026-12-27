@@ -307,7 +307,11 @@ pub fn spawn_video_pump(
         #[cfg(target_os = "macos")]
         let mut state: &'static str = *state_tx.borrow();
         #[cfg(not(target_os = "macos"))]
-        // 非 macOS 恒为 pattern：发送端只是保持 watch 存活，泵内不转移。
+        // 非 macOS 恒为 pattern（dev_safe）或 unavailable（生产，见 initial）：
+        // 状态不转移，match 只走图案/跳帧臂。
+        let state: &'static str = initial;
+        #[cfg(not(target_os = "macos"))]
+        // 发送端只是保持 watch 存活，泵内不转移。
         let _keep_state_tx = state_tx;
         let pattern = PatternSource::new(width, height);
         let started = Instant::now();
