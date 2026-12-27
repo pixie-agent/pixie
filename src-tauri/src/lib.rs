@@ -5,6 +5,7 @@ mod pty;
 pub mod remote;
 mod search;
 mod summarizer;
+mod updater_guard;
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
 use engine::acp::{AcpSession, AcpSessionMap, TurnOutcome, IDLE_TIMEOUT, MAX_SESSIONS};
@@ -10748,30 +10749,24 @@ async fn check_and_run_due_loops(app: &AppHandle) {
 }
 
 // ---------------------------------------------------------------------------
-// Beta-channel updates
+// App updates (stable channel + beta channel) — see also `updater_guard`.
 
-/// Check for and install an update from an explicit manifest endpoint (used by
-/// the "Install beta" flow — the frontend discovers the latest beta release's
-/// `latest.json` URL and passes it here). The signing pubkey comes from the
-/// app's updater config, so beta builds must be signed with the same key.
-///
-/// Emits `update-download-progress` { downloaded, total } during download.
+/// Shared install flow for both update entry points: refuse to start when the
+/// running app can't be replaced in place (not on the same volume as the
+/// updater's temp dir — see `updater_guard`), check the endpoint, download
+/// (emitting `update-download-progress` { downloaded, total }) and install.
+/// A residual cross-device (EXDEV) install failure — e.g. a volume swapped in
+/// between guard and install — is mapped to `updater_guard::NOT_IN_PLACE_ERROR`
+/// instead of a raw OS error so the frontend can show its localized message.
 /// Returns `Ok(Some(version))` after installing, `Ok(None)` if already on the
-/// latest version on that endpoint.
-#[tauri::command]
-async fn install_update_from_endpoint(
-    app: AppHandle,
-    endpoint: String,
+/// latest version of the updater's endpoints.
+async fn install_with_updater(
+    app: &AppHandle,
+    updater: tauri_plugin_updater::Updater,
 ) -> Result<Option<String>, String> {
-    use tauri_plugin_updater::UpdaterExt;
-
-    let url = url::Url::parse(&endpoint).map_err(|e| format!("Invalid endpoint URL: {}", e))?;
-    let updater = app
-        .updater_builder()
-        .endpoints(vec![url])
-        .map_err(|e| format!("Failed to build updater: {}", e))?
-        .build()
-        .map_err(|e| format!("Failed to build updater: {}", e))?;
+    if updater_guard::update_blocked_in_place() {
+        return Err(updater_guard::NOT_IN_PLACE_ERROR.to_string());
+    }
 
     let update = match updater.check().await {
         Ok(Some(update)) => update,
@@ -10792,10 +10787,56 @@ async fn install_update_from_endpoint(
             || {},
         )
         .await
-        .map_err(|e| format!("Download/install failed: {}", e))?;
+        .map_err(|e| {
+            let msg = e.to_string();
+            if updater_guard::is_cross_device_error(&msg) {
+                updater_guard::NOT_IN_PLACE_ERROR.to_string()
+            } else {
+                format!("Download/install failed: {}", msg)
+            }
+        })?;
 
-    log::info!("[updater] installed update from endpoint: {}", version);
+    log::info!("[updater] installed update, now version {}", version);
     Ok(Some(version))
+}
+
+/// Install an update from an explicit manifest endpoint (used by the "Install
+/// beta" flow — the frontend discovers the latest beta release's `latest.json`
+/// URL and passes it here). See `install_with_updater` for the shared flow.
+#[tauri::command]
+async fn install_update_from_endpoint(
+    app: AppHandle,
+    endpoint: String,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+
+    let url = url::Url::parse(&endpoint).map_err(|e| format!("Invalid endpoint URL: {}", e))?;
+    let updater = app
+        .updater_builder()
+        .endpoints(vec![url])
+        .map_err(|e| format!("Failed to build updater: {}", e))?
+        .build()
+        .map_err(|e| format!("Failed to build updater: {}", e))?;
+
+    install_with_updater(&app, updater).await
+}
+
+/// Install an update from the endpoints configured in `tauri.conf.json`
+/// (stable channel). The frontend calls this instead of the JS plugin's
+/// `downloadAndInstall` so every install error goes through the same guard
+/// and mapping as the beta path — in particular EXDEV, which the plugin
+/// otherwise surfaces raw as "Cross-device link (os error 18)" when Pixie
+/// runs from a mounted .dmg or an external drive.
+#[tauri::command]
+async fn install_configured_update(app: AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+
+    let updater = app
+        .updater_builder()
+        .build()
+        .map_err(|e| format!("Failed to build updater: {}", e))?;
+
+    install_with_updater(&app, updater).await
 }
 
 // ---------------------------------------------------------------------------
@@ -11197,6 +11238,7 @@ pub fn run() {
             list_loop_iterations,
             list_all_loop_iterations,
             install_update_from_endpoint,
+            install_configured_update,
             summarize_conversation,
             get_default_vault_path,
             initialize_kb_vault,

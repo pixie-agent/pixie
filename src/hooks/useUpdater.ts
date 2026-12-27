@@ -26,6 +26,20 @@ export interface UseUpdaterResult {
   restart: () => Promise<void>;
 }
 
+// Sentinel the backend returns when the running app can't be replaced in
+// place — Pixie isn't running from the Applications folder (e.g. opened
+// straight from a mounted .dmg or an external drive), so the updater's
+// in-place rename would fail with EXDEV. See src-tauri/src/updater_guard.rs.
+// Never shown raw; translated below.
+const NOT_IN_PLACE_MARKER = "pixie-updater: not in place";
+
+function describeUpdateError(raw: string): string {
+  if (raw.includes(NOT_IN_PLACE_MARKER)) {
+    return i18n.t("updater.notFromApplications");
+  }
+  return raw;
+}
+
 // `check()` returns null when the remote version is <= the installed one,
 // so "no update needed" is built-in — no manual version comparison required.
 export function useUpdater(): UseUpdaterResult {
@@ -36,7 +50,7 @@ export function useUpdater(): UseUpdaterResult {
   const [contentLength, setContentLength] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
-  // Progress events for the beta install (emitted by the backend command).
+  // Download progress for backend-driven installs (stable + beta).
   useEffect(() => {
     let un: (() => void) | undefined;
     listen<{ downloaded: number; total: number | null }>("update-download-progress", (e) => {
@@ -75,26 +89,22 @@ export function useUpdater(): UseUpdaterResult {
     if (!update) return;
     setStatus("downloading");
     setError(null);
+    setDownloaded(0);
+    setContentLength(0);
     try {
-      let received = 0;
-      let total = 0;
-      await update.downloadAndInstall((event) => {
-        switch (event.event) {
-          case "Started":
-            total = event.data.contentLength ?? 0;
-            setContentLength(total);
-            break;
-          case "Progress":
-            received += event.data.chunkLength;
-            setDownloaded(received);
-            break;
-          case "Finished":
-            break;
-        }
-      });
-      setStatus("installed");
+      // Check + download + install run in the backend (install_configured_update)
+      // so install failures are guarded/mapped there — e.g. EXDEV when Pixie
+      // isn't on the Applications volume, which the updater plugin otherwise
+      // surfaces raw. Download progress arrives via `update-download-progress`.
+      const installed = await invoke<string | null>("install_configured_update");
+      if (installed) {
+        setNewVersion(installed);
+        setStatus("installed");
+      } else {
+        setStatus("up-to-date"); // endpoint no longer reports a newer version
+      }
     } catch (e) {
-      setError(String(e));
+      setError(describeUpdateError(String(e)));
       setStatus("error");
     }
   }, [update]);
@@ -148,7 +158,7 @@ export function useUpdater(): UseUpdaterResult {
         setStatus("up-to-date"); // already on the latest beta
       }
     } catch (e) {
-      setError(String(e));
+      setError(describeUpdateError(String(e)));
       setStatus("error");
     }
   }, []);

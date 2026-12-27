@@ -759,7 +759,8 @@
     "restartNow": "Restart Now",
     "tryBeta": "Try the Beta",
     "tryBetaHint": "Install the latest beta (prerelease) build to try new features early",
-    "noBeta": "No beta version is available yet. Check back soon."
+    "noBeta": "No beta version is available yet. Check back soon.",
+    "notFromApplications": "Can't install the update from here: Pixie isn't running from your Applications folder (it may have been opened straight from a downloaded .dmg or an external drive). Move Pixie into the Applications folder, launch it from there, then check for updates again."
   },
   "modelFields": {
     "apiKey": "API Key",

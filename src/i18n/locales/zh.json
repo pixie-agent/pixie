@@ -759,7 +759,8 @@
     "restartNow": "立即重启",
     "tryBeta": "尝试 Beta 版",
     "tryBetaHint": "安装最新的 Beta（预发布）版本以尽早尝试新功能",
-    "noBeta": "暂无 Beta 版本，请稍后再试"
+    "noBeta": "暂无 Beta 版本，请稍后再试",
+    "notFromApplications": "无法在当前位置安装更新：Pixie 不是从「应用程序」文件夹运行的（比如直接打开了下载的 dmg 或外置盘里的副本）。请把 Pixie 拖入「应用程序」文件夹，从那里打开，再重新检查更新。"
   },
   "modelFields": {
     "apiKey": "API 密钥",
