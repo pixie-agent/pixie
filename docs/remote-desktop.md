@@ -398,3 +398,28 @@ ICE 能连之后，同机冒烟连环抓出 **5 个真问题**（每一个都会
 - 画质自动阶梯（quality 扩展只验了协议往返）；PLI/FIR 应答（现靠周期 IDR 兜底，没做按需关键帧）。
 
 **线上页面版本偏移（注意）**：`p2ps.1forgen.site` 当前部署的 `view/view.js` 是**旧版**——其 mousemove 处理开头 `if (!pressed.size) return;`（悬停移动不发送），与本仓库 `src-tauri/view_assets/` 的新版副本（2026-12-26，悬停也发）有 ~416 行差异；`viewer.rs` 头部「与线上逐字节相同」的说法指**本仓库副本 vs p2p-screen 仓库**，对线上站点已不成立。控制端验收里鼠标移动是用合成按下（mousedown+mouseup）过的，两种页面版本都兼容；真实手机端不受影响（APP 端自己实现输入）。
+
+### 11.6 手机 APP 画面空白：根因与修复（2026-12-27 上午第二轮，VP8 化）
+
+**现象（主人真机，实测）**：Pixie APP v0.1.1（Android WebView 渲染 `<video>`）连 Pixie 桌面 1.1.18 宿主：连接/配对/输入/DataChannel 全部正常，**画面全空**（无帧）。同一手机连 p2p-screen（Electron/Chromium 宿主）的 dry-run Node 宿主画面正常——问题出在 Pixie Rust 宿主这一侧的媒体链路。
+
+**排查（本机实测，headless Chrome + CDP 探针 `probe-vp8.json` 系列）**：用真实 `/view` 网页客户端（`<video>` + RTCPeerConnection）连图案模式 Rust 宿主逐项测：`video.videoWidth>0`、`readyState`、`getStats()` 的 `framesDecoded/bytesReceived/framesPerSecond`、canvas 8×8 亮度网格两帧对比。结果：
+
+- 桌面 Chrome 连 Rust 宿主（修复前，H264-only offer）：**完全正常**（1280×720、407 帧解码、关键帧 15、~10.5fps、字节 1.2MB、网格在动）——宿主的 H.264 链路本身是通的，SDP/PT/RTP/SPS-PPS/关键帧/分片全部正确；
+- 桌面 Chrome 连 Node 宿主（A/B 对照）：正常，offer 是全编解码清单（含 VP8）；
+- 云端信令 + 线上 `/view` 页面连 Rust 宿主：正常（368 帧）——排除信令/页面版本因素。
+
+**根因（从上述实测 + 源码/公开资料推断，无法在本机装 Android 实测）**：桌面 Chrome 支持 WebRTC H.264，所以 Rust 宿主 H264-only offer 一直「看起来没问题」；Android System WebView 的 WebRTC **没有可靠的 H.264 软解**（Chromium 不给 WebView 打包软解工厂，硬解工厂按设备而定、经常缺席），VP8 是它唯一稳定的基线。p2p-screen 的 Chromium 宿主 offer 里带 VP8，WebView answer 选 VP8 → 能解；Pixie 宿主 offer 只有 H264 → WebView 拿不出能匹配的编解码 → video m-line 实际失效 → 配对/输入全通但画面空。这解释了「同一部手机连 Node 宿主能看、连 Pixie 宿主全黑」。
+
+**修复（本提交）**：宿主改发 VP8（macOS）——
+- `webrtc.rs`：MediaEngine 在 H264（PT 102）之外注册 VP8（PT 96，90kHz，同 RTCP 反馈集）；宿主发送轨 capability 定为 `video/VP8`（`HOST_VIDEO_MIME`，按平台 cfg 切换，非 macOS 保持 H264）。offer 的同一条 video m-line 同时列出 H264+VP8，answer 只保留交集；实际发包编码在 bind 时按 capability 定死为 VP8，不依赖 per-peer SDP 解析。
+- `vpx.rs`（新增，macOS 独占）：libvpx FFI 的 VP8 软编码器（CBR 1.5Mbps、零 lag、每 30 帧一个关键帧、realtime 档、关 alt-ref/降噪）+ 测试用软解码器；ABI 版本号逐候选探测（绑定常量随 libvpx 小版本漂移，1.15.0=36 / 1.15.2=37，不匹配会干净报错再试下一个）。
+- `encoder.rs`：泵的编码器统一为 `VideoEncoder::{H264, Vp8}`——macOS 默认 VP8（建不出来才退回 H264 并告警），其他平台保持 openh264 H.264。
+- `Cargo.toml`：`libvpx-native-sys = "5"`（macOS target 独占，Linux/Windows 不受影响）+ `rtp = "0.13"`（测试解包用）；release CI 的 macOS 任务加 `brew install libvpx`。
+- **回归测试（「视频帧真的从宿主发出并被客户端解码」）**：`e2e.rs::video_frames_flow_to_view_client`——宿主走生产 `create_peer`，视图端建 recvonly 收流轨，127.0.0.1 真实 ICE/DTLS 直连，泵编 60 帧写轨：断言 offer 带 VP8、收到 ≥20 个 RTP 包/字节量达标/PT=96、SSRC 在位；macOS 上再逐包解包（rtp Vp8Packet）重组 VP8 帧并用 libvpx 解码，断言 320×240、画面非空白、首末两帧不同（方块在动）。另有 `vpx.rs::vp8_encode_depacketize_decode_roundtrip`（编码→打包→解包→解码最小闭环）、`new_encoder_picks_vp8_on_macos`、`vp8_pump_encoder_emits_frames`。**288 条 lib 测试全绿（原 284 + 新 4），clippy `--tests --example view_verify -D warnings` 干净。**
+- **浏览器实测复验（修复后）**：headless Chrome 连修改后宿主（图案模式）`probe-vp8.json`：`codecs: [{mime:"video/VP8", payloadType:96}]`，`framesDecoded 470 / keyFrames 16 / packetsLost 0 / 1280×720 / ~11fps`，网格两帧不同，verdict PASS——桌面端在 VP8 下同样正常。
+
+**诚实清单（本轮）**：
+- 已实测：桌面 Chrome↔修改后 Rust 宿主的 VP8 全链路（SDP 选择 PT 96 → RTP 到达 → 解码出画面且在动）；Rust↔Rust 的 RTP 流动+解包+解码（回归测试）；修复前桌面 Chrome 对 H264-only 宿主的正常解码（证明原链路无误、问题在接收端能力集）。
+- 推断（未实测，Android 环境红线+时间盒限制）：「手机 WebView 无 WebRTC H.264 软解、VP8 可解」来自 Chromium 公开资料 + p2p-screen 宿主侧的行为证据（同一手机连 VP8-capable 宿主有画面）。手机侧最终确认要主人升级 APP 后实测：配对后画面应出现移动方块（图案模式）或桌面内容（真采屏）。
+- 未做：per-peer 编码选择（桌面给 H264、手机给 VP8 的双 m-line 方案——需要页面 ontrack 改动，桌面现状已验证不动它更稳）；VP9/AV1；PLI/FIR 按需关键帧（维持周期 IDR 兜底）。

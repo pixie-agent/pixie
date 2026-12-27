@@ -40,6 +40,10 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
+      - name: Install libvpx (VP8 encoder for the remote-office host)
+        # remote/vpx.rs 链接系统 libvpx（macOS 发 VP8 给 WebView 的 WebRTC）。
+        run: brew install libvpx
+
       - name: Install frontend deps
         run: pnpm install
 

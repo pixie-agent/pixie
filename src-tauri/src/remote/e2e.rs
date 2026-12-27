@@ -403,3 +403,313 @@ async fn host_e2e_body() {
     let _ = host.tx.send(super::host::HostCmd::Stop).await;
     lan_handle.abort();
 }
+
+/// 视频回归（「视频帧真的从宿主发出、真的被客户端收到/解出」）：
+/// 宿主走生产 create_peer（VP8/H264 轨 + input DC），视图端建 recvonly 视频收流轨，
+/// 两端同 global_api 引擎、127.0.0.1 ICE 直连。泵编码 60 帧图案写进轨道，收流端
+/// 收 RTP：断言包数/字节/payload type；macOS 上再把 VP8 payload 解包解码，
+/// 断言尺寸正确、画面非空白、两帧不同（方块在动）。跨平台部分（RTP 到达）
+/// 不依赖 libvpx；解码断言只在 macOS 跑（其他平台发的是 H.264，交给桌面浏览器实测）。
+#[test]
+fn video_frames_flow_to_view_client() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(video_frames_flow_body());
+    rt.shutdown_timeout(Duration::from_secs(15));
+}
+
+async fn video_frames_flow_body() {
+    // 注意 ::webrtc（前置双冒号）指向外部 crate；不带双冒号的 webrtc 是本仓库
+    // 的 remote::webrtc 模块（global_api/create_peer 都来自它）。
+    use ::webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
+    use ::webrtc::peer_connection::configuration::RTCConfiguration;
+    use ::webrtc::peer_connection::sdp::sdp_type::RTCSdpType;
+    use ::webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+    use ::webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
+    use ::webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
+    use ::webrtc::rtp_transceiver::RTCRtpTransceiverInit;
+    use ::webrtc::track::track_remote::TrackRemote;
+    use openh264::formats::YUVSource as _;
+
+    let api = webrtc::global_api().expect("global api");
+
+    // ---- 宿主端：生产 create_peer（真实轨道 + DataChannel）----
+    let (ev_tx, mut ev_rx) = mpsc::channel(512);
+    let mut host = webrtc::create_peer(&api, Vec::new(), ev_tx)
+        .await
+        .expect("host peer");
+    let offer = host.make_offer().await.expect("make offer");
+    // offer 里必须有视频 m-line 且列出平台编码（macOS: H264+VP8，其他: H264）
+    assert!(offer.contains("m=video"), "offer missing video m-line");
+    #[cfg(target_os = "macos")]
+    assert!(
+        offer.contains("VP8/90000"),
+        "macOS offer should advertise VP8"
+    );
+
+    // ---- 视图端：recvonly 视频收流轨 + on_track 捕获 TrackRemote ----
+    let viewer = Arc::new(
+        api.new_peer_connection(RTCConfiguration {
+            ice_servers: Vec::new(),
+            ..Default::default()
+        })
+        .await
+        .expect("viewer pc"),
+    );
+    viewer
+        .add_transceiver_from_kind(
+            RTPCodecType::Video,
+            Some(RTCRtpTransceiverInit {
+                direction: RTCRtpTransceiverDirection::Recvonly,
+                send_encodings: Vec::new(),
+            }),
+        )
+        .await
+        .expect("viewer transceiver");
+
+    let (track_tx, mut track_rx) = mpsc::channel::<Arc<TrackRemote>>(1);
+    viewer.on_track(Box::new(move |track: Arc<TrackRemote>, _r, _t| {
+        let tx = track_tx.clone();
+        Box::pin(async move {
+            let _ = tx.send(track).await;
+        })
+    }));
+
+    // ---- offer/answer 交换（在把 host 装进互斥锁之前做完 &mut 的事）----
+    let mut offer_desc = RTCSessionDescription::default();
+    offer_desc.sdp_type = RTCSdpType::Offer;
+    offer_desc.sdp = offer.clone();
+    viewer
+        .set_remote_description(offer_desc)
+        .await
+        .expect("viewer set offer");
+    let answer = viewer.create_answer(None).await.expect("viewer answer");
+    let mut local = RTCSessionDescription::default();
+    local.sdp_type = RTCSdpType::Answer;
+    local.sdp = answer.sdp.clone();
+    viewer
+        .set_local_description(local)
+        .await
+        .expect("viewer set answer");
+    host.set_answer(answer.sdp).await.expect("host set answer");
+
+    let host = Arc::new(tokio::sync::Mutex::new(host));
+
+    // 视图端候选 → 宿主
+    {
+        let host = host.clone();
+        viewer.on_ice_candidate(Box::new(move |c| {
+            let host = host.clone();
+            Box::pin(async move {
+                if let Some(c) = c {
+                    if let Ok(init) = c.to_json() {
+                        if let Ok(mut host) = host.try_lock() {
+                            let _ = host
+                                .add_remote_candidate(
+                                    init.candidate,
+                                    init.sdp_mid,
+                                    init.sdp_mline_index,
+                                )
+                                .await;
+                        }
+                    }
+                }
+            })
+        }));
+    }
+
+    // 宿主候选 → 视图端；connected 置位
+    let (connected_tx, mut connected_rx) = mpsc::channel::<()>(1);
+    {
+        let viewer = viewer.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                match ev {
+                    PeerEvent::Candidate {
+                        candidate,
+                        sdp_mid,
+                        sdp_mline_index,
+                    } => {
+                        let _ = viewer
+                            .add_ice_candidate(RTCIceCandidateInit {
+                                candidate,
+                                sdp_mid,
+                                sdp_mline_index,
+                                ..Default::default()
+                            })
+                            .await;
+                    }
+                    PeerEvent::ConnectionState { state } if state == "connected" => {
+                        let _ = connected_tx.send(()).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    // ---- 等 ICE/DTLS 连通 ----
+    tokio::time::timeout(Duration::from_secs(30), connected_rx.recv())
+        .await
+        .expect("timeout waiting ice connected")
+        .expect("connected channel closed");
+    eprintln!("[video-e2e] stage: ice connected");
+
+    // ---- 泵：编码 60 帧图案写进轨道（与 spawn_video_pump 同一条编码路径）----
+    const W: u32 = 320;
+    const H: u32 = 240;
+    let mut encoder = super::encoder::new_encoder(W, H).expect("video encoder");
+    let pattern = super::encoder::PatternSource::new(W, H);
+    let pump_host = host.clone();
+    let pump = tokio::spawn(async move {
+        for i in 0..60u64 {
+            let frame = pattern.frame_at_ms(i * 33);
+            let first = i == 0;
+            let data = match &mut encoder {
+                super::encoder::VideoEncoder::H264(e) => e
+                    .encode(&frame)
+                    .map(|s| s.to_vec())
+                    .map_err(|e| e.to_string()),
+                #[cfg(target_os = "macos")]
+                super::encoder::VideoEncoder::Vp8(e) => {
+                    let planes = super::vpx::YuvPlanes {
+                        y: frame.y(),
+                        u: frame.u(),
+                        v: frame.v(),
+                        width: W as usize,
+                        height: H as usize,
+                    };
+                    e.encode(&planes, first).map(|(b, _)| b)
+                }
+            };
+            if let Ok(data) = data {
+                if !data.is_empty() {
+                    if let Ok(host) = pump_host.try_lock() {
+                        let _ = host.write_video(data, Duration::from_millis(33)).await;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(33)).await;
+        }
+    });
+
+    // ---- 收流：读 RTP 包，聚合 payload ----
+    let track = tokio::time::timeout(Duration::from_secs(10), track_rx.recv())
+        .await
+        .expect("timeout waiting on_track")
+        .expect("track channel closed");
+    eprintln!(
+        "[video-e2e] stage: on_track pt={} ssrc={}",
+        track.payload_type(),
+        track.ssrc()
+    );
+
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; 65535];
+        let mut payloads: Vec<Vec<u8>> = Vec::new();
+        let mut packets = 0usize;
+        let mut total = 0usize;
+        let mut first_pt = track.payload_type();
+        let end = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < end && packets < 200 {
+            let read = tokio::time::timeout(Duration::from_secs(2), track.read(&mut buf)).await;
+            let Ok(Ok((pkt, _attrs))) = read else {
+                break;
+            };
+            first_pt = pkt.header.payload_type;
+            total += pkt.payload.len();
+            payloads.push(pkt.payload.to_vec());
+            packets += 1;
+        }
+        (payloads, packets, total, first_pt)
+    });
+    let _ = pump.await;
+    let (payloads, packets, total, pt) = tokio::time::timeout(Duration::from_secs(10), reader)
+        .await
+        .expect("reader timeout")
+        .expect("reader task panicked");
+    eprintln!("[video-e2e] result: packets={packets} bytes={total} pt={pt}");
+    assert!(
+        packets >= 20,
+        "宿主只发出了 {packets} 个 RTP 包：视频帧没有真正发出去"
+    );
+    // 320x240 的图案大部分是平滑渐变，VP8 delta 帧很小（~150B/帧）；
+    // 阈值只用来排除「连接活着但根本没有媒体流」的空转场景。
+    assert!(total > 5_000, "RTP 字节量过小（{total}）：画面可能是空的");
+    let expected_pt = if cfg!(target_os = "macos") { 96 } else { 102 };
+    assert_eq!(
+        pt, expected_pt,
+        "payload type 不是本平台编码（macos=VP8/96, 其他=H264/102）"
+    );
+
+    // ---- macOS：解包 + 解码，画面必须非空白且在动 ----
+    #[cfg(target_os = "macos")]
+    {
+        use rtp::codecs::vp8::Vp8Packet;
+        use rtp::packetizer::Depacketizer;
+
+        let mut dec = super::vpx::Vp8Decoder::new().expect("vpx decoder");
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        let mut cur: Vec<u8> = Vec::new();
+        let mut dep = Vp8Packet::default();
+        for payload in &payloads {
+            let p = bytes::Bytes::from(payload.clone());
+            let body = match dep.depacketize(&p) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            if (p[0] & 0x10) != 0 && !cur.is_empty() {
+                frames.push(std::mem::take(&mut cur)); // S=1：上一帧结束
+            }
+            cur.extend_from_slice(&body);
+        }
+        if !cur.is_empty() {
+            frames.push(cur);
+        }
+        eprintln!("[video-e2e] vp8 frames reassembled: {}", frames.len());
+        assert!(
+            frames.len() >= 10,
+            "VP8 帧重组只有 {} 帧：分片/关键帧链路可能有问题",
+            frames.len()
+        );
+
+        // a = 首帧，b = 最新帧：相邻两帧图案可能一模一样（方块 1 秒动一格），
+        // 与首帧比要跨至少一秒。
+        let mut a: Option<super::vpx::DecodedFrame> = None;
+        let mut b: Option<super::vpx::DecodedFrame> = None;
+        for f in &frames {
+            if let Some(img) = dec.decode(f).expect("vp8 decode") {
+                if a.is_none() {
+                    a = Some(img.clone());
+                }
+                b = Some(img);
+            }
+        }
+        let decoded = [a, b];
+        let Some(a) = decoded[0].as_ref() else {
+            panic!("VP8 解码器一帧都没解出来：宿主发的帧解不出画面");
+        };
+        assert_eq!(a.width, W, "解码宽度和编码不一致");
+        assert_eq!(a.height, H, "解码高度和编码不一致");
+        let mean = a.y.iter().map(|&b| b as u64).sum::<u64>() as f64 / a.y.len() as f64;
+        assert!(
+            mean > 10.0 && mean < 245.0,
+            "解出的画面像空白（纯黑/纯白）：mean={mean}"
+        );
+        if let Some(b) = decoded[1].as_ref() {
+            let diff =
+                a.y.iter()
+                    .zip(b.y.iter())
+                    .filter(|(x, y)| x.abs_diff(**y) > 8)
+                    .count();
+            assert!(
+                diff > a.y.len() / 100,
+                "解出的两帧一样（diff={diff}）：画面没有动"
+            );
+        }
+        eprintln!("[video-e2e] vp8 decode ok: 画面非空白且在动");
+    }
+}

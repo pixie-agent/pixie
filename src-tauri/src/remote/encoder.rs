@@ -1,4 +1,10 @@
-//! H.264 编码与视频泵。
+//! 视频编码与视频泵。
+//!
+//! 编码器按平台二选一（`new_encoder`）：
+//! - **macOS**：[`super::vpx`] 的 VP8 软编码（libvpx）。Android WebView 的
+//!   WebRTC 没有可靠的 H.264 软解，VP8 是它唯一稳定基线——手机空白画面
+//!   （连上配对但 `<video>` 无帧）的修复就是宿主改发 VP8。
+//! - **其他平台**：openh264 的 H.264 constrained-baseline（保持原路径）。
 //!
 //! 画面源二选一（`use_screen`）：
 //! - **真实采集**（macOS）：[`super::capture`] 的 ScreenCaptureKit 截图轮询，
@@ -15,6 +21,38 @@ use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePe
 use openh264::formats::YUVSource;
 use tokio::sync::mpsc;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
+
+/// 泵用的统一编码器接口：吃 I420 平面，吐完整帧字节。
+pub(crate) enum VideoEncoder {
+    H264(Box<Encoder>),
+    #[cfg(target_os = "macos")]
+    Vp8(Box<crate::remote::vpx::Vp8Encoder>),
+}
+
+impl VideoEncoder {
+    fn encode_frame(&mut self, frame: &PatternFrame, first: bool) -> Result<Vec<u8>, String> {
+        match self {
+            VideoEncoder::H264(e) => e
+                .encode(frame)
+                .map(|s| s.to_vec())
+                .map_err(|e| e.to_string()),
+            #[cfg(target_os = "macos")]
+            VideoEncoder::Vp8(e) => {
+                let planes = crate::remote::vpx::YuvPlanes {
+                    y: frame.y(),
+                    u: frame.u(),
+                    v: frame.v(),
+                    width: frame.dimensions().0,
+                    height: frame.dimensions().1,
+                };
+                // 关键帧策略：第一帧强制，之后交给 kf_max_dist 周期（与
+                // openh264 的 IntraFramePeriod(30) 等效）。
+                let (bytes, _key) = e.encode(&planes, first)?;
+                Ok(bytes)
+            }
+        }
+    }
+}
 
 /// 一帧 YUV420（实现 openh264 的 YUVSource）。图案源与真实采集共用这个载体。
 pub struct PatternFrame {
@@ -150,10 +188,10 @@ pub fn spawn_video_pump(
     let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(4);
     let frame_ms = Duration::from_millis((1000 / fps.max(1) as u64).max(1));
     std::thread::spawn(move || {
-        let mut encoder = match new_encoder() {
+        let mut encoder = match new_encoder(width, height) {
             Ok(e) => Some(e),
             Err(e) => {
-                log::error!("[remote] H.264 编码器初始化失败，无视频：{e}");
+                log::error!("[remote] 视频编码器初始化失败，无视频：{e}");
                 None
             }
         };
@@ -182,6 +220,7 @@ pub fn spawn_video_pump(
         };
         let pattern = PatternSource::new(width, height);
         let started = Instant::now();
+        let mut first_frame = true;
         loop {
             std::thread::sleep(frame_ms);
             let Some(enc) = encoder.as_mut() else {
@@ -196,10 +235,13 @@ pub fn spawn_video_pump(
                 Some(_) => unreachable!(),
                 None => pattern.frame_at_ms(started.elapsed().as_millis() as u64),
             };
-            let data = match enc.encode(&yuv) {
-                Ok(stream) => stream.to_vec(),
+            let data = match enc.encode_frame(&yuv, first_frame) {
+                Ok(data) => {
+                    first_frame = false;
+                    data
+                }
                 Err(_) => {
-                    log::warn!("[remote] H.264 编码一帧失败");
+                    log::warn!("[remote] 视频编码一帧失败");
                     continue;
                 }
             };
@@ -235,7 +277,26 @@ pub fn spawn_video_pump(
     })
 }
 
-fn new_encoder() -> Result<Encoder, String> {
+pub(crate) fn new_encoder(width: u32, height: u32) -> Result<VideoEncoder, String> {
+    // macOS 发 VP8（WebView 的 WebRTC 无可靠 H.264 软解），其他平台 H.264。
+    // VP8 建不出来（理论上只有 libvpx 缺失/尺寸非法）才退回 H.264。
+    #[cfg(target_os = "macos")]
+    {
+        crate::remote::vpx::Vp8Encoder::new(width, height)
+            .map(|e| VideoEncoder::Vp8(Box::new(e)))
+            .or_else(|e| {
+                log::warn!("[remote] VP8 编码器初始化失败，退回 H.264（桌面可看、Android WebView 看不了）：{e}");
+                new_h264_encoder().map(|enc| VideoEncoder::H264(Box::new(enc)))
+            })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (width, height);
+        new_h264_encoder().map(|e| VideoEncoder::H264(Box::new(e)))
+    }
+}
+
+fn new_h264_encoder() -> Result<Encoder, String> {
     let config = EncoderConfig::new()
         .bitrate(BitRate::from_bps(1_500_000))
         .max_frame_rate(FrameRate::from_hz(15.0))
@@ -265,7 +326,8 @@ mod tests {
 
     #[test]
     fn encoder_produces_annexb() {
-        let mut enc = new_encoder().expect("encoder");
+        // 直接走 H.264 编码器（macOS 上 new_encoder 默认是 VP8）。
+        let mut enc = new_h264_encoder().expect("encoder");
         let yuv = PatternSource::new(320, 240).frame_at_ms(0);
         let stream = enc.encode(&yuv).expect("encode");
         let data = stream.to_vec();
@@ -275,5 +337,33 @@ mod tests {
             "start code missing: {:x?}",
             &data[0..4]
         );
+    }
+
+    /// 泵选择的编码器必须与 webrtc 轨的 capability 一致：macOS = VP8。
+    /// （webrtc.rs 侧 HOST_VIDEO_MIME 与这里由同一份结论驱动；这个测试钉住
+    /// 「编码出的字节是 VP8 且能被解出画面」这条真链路，转完整闭环见
+    /// vpx.rs::vp8_encode_depacketize_decode_roundtrip。）
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn new_encoder_picks_vp8_on_macos() {
+        let enc = new_encoder(320, 240).expect("encoder");
+        assert!(
+            matches!(enc, VideoEncoder::Vp8(_)),
+            "macOS 泵应当默认用 VP8 编码器"
+        );
+    }
+
+    /// VP8 泵路径真的能出非空帧（第一帧强制关键帧）。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vp8_pump_encoder_emits_frames() {
+        let mut enc = new_encoder(320, 240).expect("encoder");
+        let yuv = PatternSource::new(320, 240).frame_at_ms(0);
+        let first = enc.encode_frame(&yuv, true).expect("encode first");
+        assert!(!first.is_empty(), "第一帧（强制关键帧）不该是空的");
+        let second = enc
+            .encode_frame(&PatternSource::new(320, 240).frame_at_ms(500), false)
+            .expect("encode second");
+        assert!(!second.is_empty(), "第二帧不该是空的");
     }
 }

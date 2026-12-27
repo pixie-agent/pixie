@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264};
+use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_VP8};
 use webrtc::api::{APIBuilder, API};
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
@@ -132,6 +132,14 @@ async fn resolve_mdns_candidate(candidate: &str) -> String {
     candidate.to_string()
 }
 
+/// 宿主发送轨道用的编码 capability：macOS 上发 VP8（Android WebView 没有
+/// 可靠的 WebRTC H.264 软解，VP8 是它唯一稳定基线；桌面浏览器也全支持），
+/// 其他平台保持 H.264（openh264 路径不变）。
+#[cfg(target_os = "macos")]
+pub const HOST_VIDEO_MIME: &str = MIME_TYPE_VP8;
+#[cfg(not(target_os = "macos"))]
+pub const HOST_VIDEO_MIME: &str = MIME_TYPE_H264;
+
 /// 全局 API（共享 MediaEngine + 默认拦截器）。
 pub fn global_api() -> Result<API, String> {
     let mut m = MediaEngine::default();
@@ -171,6 +179,39 @@ pub fn global_api() -> Result<API, String> {
                 ],
             },
             payload_type: 102,
+            ..Default::default()
+        },
+        RTPCodecType::Video,
+    )
+    .map_err(|e| e.to_string())?;
+    // macOS 额外注册 VP8：offer 的同一条 video m-line 里同时列出 H264 和 VP8，
+    // 浏览器的 answer 只保留双方都支持的子集。宿主实际发送的编码由轨道
+    // capability（VP8）在 bind 时定死——answer 里一定带着 VP8（WebView/
+    // Chrome/Firefox/Safari 全支持），payload type 96。
+    #[cfg(target_os = "macos")]
+    m.register_codec(
+        RTCRtpCodecParameters {
+            capability: RTCRtpCodecCapability {
+                mime_type: MIME_TYPE_VP8.to_owned(),
+                clock_rate: 90000,
+                channels: 0,
+                sdp_fmtp_line: "".to_owned(),
+                rtcp_feedback: vec![
+                    RTCPFeedback {
+                        typ: "goog-remb".to_owned(),
+                        parameter: "".to_owned(),
+                    },
+                    RTCPFeedback {
+                        typ: "nack".to_owned(),
+                        parameter: "".to_owned(),
+                    },
+                    RTCPFeedback {
+                        typ: "nack".to_owned(),
+                        parameter: "pli".to_owned(),
+                    },
+                ],
+            },
+            payload_type: 96,
             ..Default::default()
         },
         RTPCodecType::Video,
@@ -302,10 +343,10 @@ pub async fn create_peer(
         })
     }));
 
-    // 视频轨（H264）
+    // 视频轨。capability 决定 bind 时选的打包器和 payload type（见 HOST_VIDEO_MIME）。
     let video = Arc::new(TrackLocalStaticSample::new(
         RTCRtpCodecCapability {
-            mime_type: MIME_TYPE_H264.to_owned(),
+            mime_type: HOST_VIDEO_MIME.to_owned(),
             ..Default::default()
         },
         "video".to_owned(),
@@ -408,7 +449,7 @@ pub async fn create_peer_answerer(
     // 收流轨占位（不 add_track：answer 的方向由远端 offer 决定）
     let video = Arc::new(TrackLocalStaticSample::new(
         RTCRtpCodecCapability {
-            mime_type: MIME_TYPE_H264.to_owned(),
+            mime_type: HOST_VIDEO_MIME.to_owned(),
             ..Default::default()
         },
         "video".to_owned(),
@@ -551,7 +592,7 @@ impl PeerWorker {
         Ok(())
     }
 
-    /// 写一帧 H264（Annex-B）样本。
+    /// 写一帧视频样本（H264 Annex-B 或 VP8 帧字节，与 HOST_VIDEO_MIME 对应）。
     pub async fn write_video(&self, data: Vec<u8>, duration: Duration) -> Result<(), String> {
         let sample = webrtc::media::Sample {
             data: data.into(),
