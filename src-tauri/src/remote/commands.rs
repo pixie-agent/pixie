@@ -329,11 +329,84 @@ fn display_geom(app: &AppHandle) -> crate::remote::protocol::DisplayGeom {
     }
 }
 
-/// 本机的局域网 IP（不发包：UDP connect 只选路由）。
+/// 虚拟接口前缀：VPN/隧道/无线辅助口。手机扫码访问的是局域网物理网卡，
+/// 这些口的地址（如 WARP 全局模式的 utun4 → 172.16.x.x）对端不可达。
+fn is_virtual_iface(name: &str) -> bool {
+    const VIRTUAL_PREFIXES: [&str; 6] = ["utun", "ppp", "awdl", "llw", "bridge", "lo"];
+    VIRTUAL_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// 纯逻辑（不碰系统，便于单测）：从接口地址表里挑局域网 IPv4。
+/// 先看默认路由的源地址是否落在物理网卡上（最符合「对端可达」的那张），
+/// 否则退回第一个 UP 状态物理网卡的 IPv4。
+fn pick_lan_ip(
+    ifaces: &[(String, Vec<std::net::IpAddr>)],
+    default_ip: Option<std::net::IpAddr>,
+) -> Option<std::net::IpAddr> {
+    if let Some(ip) = default_ip {
+        if ip.is_ipv4()
+            && ifaces
+                .iter()
+                .any(|(name, ips)| !is_virtual_iface(name) && ips.contains(&ip))
+        {
+            return Some(ip);
+        }
+    }
+    ifaces
+        .iter()
+        .filter(|(name, _)| !is_virtual_iface(name))
+        .flat_map(|(_, ips)| ips.iter())
+        .find(|ip| ip.is_ipv4() && !ip.is_loopback())
+        .copied()
+}
+
+/// 本机的局域网 IP。UDP connect 只选路由不发包；但全局 VPN（如 WARP 的
+/// utun）会抢走默认路由、源地址变成隧道地址，所以 macOS 上改从接口表里
+/// 挑物理网卡的地址（见 pick_lan_ip 的优先级）。
+#[cfg(target_os = "macos")]
 fn lan_ip() -> Option<String> {
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("223.5.5.5:80").ok()?; // 阿里 DNS：国内路由普遍可达；仅用于选源地址
+    let default_ip = sock.local_addr().ok()?.ip();
+    pick_lan_ip(&local_ifaces(), Some(default_ip)).map(|ip| ip.to_string())
+}
+
+/// 非 macOS 保持原实现：UDP connect 的源地址即默认路由地址。
+#[cfg(not(target_os = "macos"))]
+fn lan_ip() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("223.5.5.5:80").ok()?;
     Some(sock.local_addr().ok()?.ip().to_string())
+}
+
+/// 枚举本机 UP 状态接口的 IPv4 地址（getifaddrs；只读，不改网络配置）。
+#[cfg(target_os = "macos")]
+fn local_ifaces() -> Vec<(String, Vec<std::net::IpAddr>)> {
+    let mut out: Vec<(String, Vec<std::net::IpAddr>)> = Vec::new();
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return out;
+        }
+        let mut cur = ifap;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
+            let addr = ifa.ifa_addr;
+            let up = (ifa.ifa_flags & libc::IFF_UP as libc::c_uint) != 0;
+            if up && !addr.is_null() && (*addr).sa_family as i32 == libc::AF_INET {
+                let sa = addr as *const libc::sockaddr_in;
+                let ip = std::net::Ipv4Addr::from(u32::from_be((*sa).sin_addr.s_addr));
+                match out.iter_mut().find(|(n, _)| *n == name) {
+                    Some((_, ips)) => ips.push(std::net::IpAddr::V4(ip)),
+                    None => out.push((name, vec![std::net::IpAddr::V4(ip)])),
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+    }
+    out
 }
 
 #[tauri::command]
@@ -675,4 +748,66 @@ fn urlencode(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod lan_ip_tests {
+    use super::{is_virtual_iface, pick_lan_ip};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn v4(s: &str) -> IpAddr {
+        IpAddr::V4(s.parse::<Ipv4Addr>().expect("valid ipv4"))
+    }
+
+    fn ips(list: &[(&str, &str)]) -> Vec<(String, Vec<IpAddr>)> {
+        list.iter()
+            .map(|(name, ip)| (name.to_string(), vec![v4(ip)]))
+            .collect()
+    }
+
+    #[test]
+    fn warp_default_route_on_utun_falls_back_to_physical_iface() {
+        // WARP 全局模式：默认路由源地址是 utun4 的 172.16.0.2，
+        // 手机要访问的是 en1 的 192.168.1.3。
+        let ifaces = ips(&[("lo0", "127.0.0.1"), ("utun4", "172.16.0.2"), ("en1", "192.168.1.3")]);
+        let picked = pick_lan_ip(&ifaces, Some(v4("172.16.0.2")));
+        assert_eq!(picked, Some(v4("192.168.1.3")));
+    }
+
+    #[test]
+    fn default_route_on_physical_iface_wins() {
+        // 多网卡：默认路由在 en1，就用 en1 的地址，不退到别的口。
+        let ifaces = ips(&[("en0", "10.0.0.5"), ("en1", "192.168.1.3")]);
+        assert_eq!(pick_lan_ip(&ifaces, Some(v4("192.168.1.3"))), Some(v4("192.168.1.3")));
+    }
+
+    #[test]
+    fn no_default_ip_picks_first_physical_ipv4() {
+        let ifaces = ips(&[("utun4", "172.16.0.2"), ("en0", "192.168.1.3"), ("en1", "10.0.0.5")]);
+        assert_eq!(pick_lan_ip(&ifaces, None), Some(v4("192.168.1.3")));
+    }
+
+    #[test]
+    fn only_virtual_ifaces_yields_none() {
+        let ifaces = ips(&[("lo0", "127.0.0.1"), ("utun4", "172.16.0.2"), ("awdl0", "169.254.7.7")]);
+        assert_eq!(pick_lan_ip(&ifaces, Some(v4("172.16.0.2"))), None);
+    }
+
+    #[test]
+    fn virtual_names_are_classified() {
+        for name in ["utun4", "ppp0", "awdl0", "llw0", "bridge100", "lo0"] {
+            assert!(is_virtual_iface(name), "{name} 应判为虚拟接口");
+        }
+        for name in ["en0", "en1", "eth3"] {
+            assert!(!is_virtual_iface(name), "{name} 应判为物理接口");
+        }
+    }
+
+    #[test]
+    fn ipv6_default_route_does_not_shadow_physical() {
+        // 默认路由源是 IPv6（比如隧道给了 v6 地址）→ 仍退回物理网卡 IPv4。
+        let ifaces = ips(&[("en0", "192.168.1.3")]);
+        let v6 = "fd00::1".parse::<IpAddr>().expect("valid ipv6");
+        assert_eq!(pick_lan_ip(&ifaces, Some(v6)), Some(v4("192.168.1.3")));
+    }
 }
