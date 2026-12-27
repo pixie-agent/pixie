@@ -213,7 +213,9 @@ pub fn spawn_video_pump(
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = use_screen;
-                None
+                // 非 macOS 永远走图案源：给 None 一个具体类型，否则两个分支
+                // 都是 None 时推导不出 Option<_>（E0282），Linux/Windows 编译不过。
+                None::<std::convert::Infallible>
             }
         } else {
             None
