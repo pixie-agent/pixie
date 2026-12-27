@@ -13,6 +13,11 @@
 # x86_64 的汇编需要 nasm（brew install nasm；release.yml 已带这一步）——缺失时
 # 明确报错，不做静默降级。
 set -euo pipefail
+# 固定 C locale：Apple bash 3.2 在 UTF-8 locale 下会把「$var」后面紧邻的多字节
+# 字符（如全角括号）当作变量名的一部分，set -u 直接报 "arch（: unbound variable"
+# 杀死脚本（GitHub runner 是 UTF-8 locale，本机无 locale 时复现不了）。
+# 同时子进程（configure/make/clang）只输出 ASCII 日志，行为不受影响。
+export LC_ALL=C
 cd "$(dirname "$0")/.."
 
 if [ "$(uname -s)" != "Darwin" ]; then
@@ -63,12 +68,14 @@ for _ in $(seq 1 120); do
   sleep 2
 done
 if [ -z "$acquired" ]; then
-  echo "错误：拿不到构建锁 $LOCK（另一个构建在跑？确认卡死可 rm -rf $LOCK）" >&2
+  echo "错误：拿不到构建锁 $LOCK —— 另一个构建在跑？确认卡死可 rm -rf $LOCK" >&2
   exit 1
 fi
 
 WORK=$(mktemp -d "$OUT_DIR/build.XXXXXX")
-trap 'rm -rf "$WORK"; rmdir "$LOCK" 2>/dev/null' EXIT
+# EXIT trap 首行先取回退出码再清理：若清理命令本身成功，否则它会把脚本的
+# 失败退出码覆盖成 0（v1.1.19 CI 上就因这个让 tauri 误以为脚本成功了）。
+trap 'rc=$?; rm -rf "$WORK" 2>/dev/null; rmdir "$LOCK" 2>/dev/null; exit $rc' EXIT
 
 echo "下载 libvpx $LIBVPX_VERSION ..."
 curl -fSL --retry 3 -o "$WORK/src.tar.gz" "$LIBVPX_URL"
@@ -85,7 +92,7 @@ tar -C "$WORK" -xzf "$WORK/src.tar.gz"
 MINVER="-mmacosx-version-min=10.15"
 build_arch() {
   local arch=$1 vpx_target=$2
-  echo "构建 $arch（--target=$vpx_target）..."
+  echo "构建 $arch: --target=$vpx_target ..."
   mkdir -p "$WORK/b-$arch"
   (
     cd "$WORK/b-$arch"
@@ -117,4 +124,4 @@ echo "$LIBVPX_VERSION" > "$STAGE/VERSION"
 rm -rf "$OUT_DIR/include" "$OUT_DIR/lib" "$OUT_DIR/VERSION"
 mv "$STAGE/include" "$STAGE/lib" "$STAGE/VERSION" "$OUT_DIR/"
 rmdir "$STAGE"
-echo "已构建 $STATIC_A（$(du -h "$STATIC_A" | cut -f1)，universal arm64+x86_64）"
+echo "已构建 $STATIC_A ($(du -h "$STATIC_A" | cut -f1)), universal arm64+x86_64"
