@@ -18,6 +18,7 @@ use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
 use webrtc::peer_connection::sdp::sdp_type::RTCSdpType;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
@@ -244,6 +245,18 @@ pub fn global_api() -> Result<API, String> {
         .build())
 }
 
+/// 默认关闭的测试开关：`PIXIE_REMOTE_ICE_RELAY_ONLY=1` 时 ICE 只收集中继候选
+/// （等价于浏览器侧 `iceTransportPolicy: "relay"`），用于只走 TURN 的连通性验证。
+/// 注意：只对 UDP TURN 生效——webrtc-rs 0.13 的 gather_candidates_relay 只实现
+/// 了 UDP（TCP 分支在 webrtc-ice 的 TODO 里），TCP/443/5349 无候选。
+fn ice_transport_policy() -> RTCIceTransportPolicy {
+    if std::env::var("PIXIE_REMOTE_ICE_RELAY_ONLY").as_deref() == Ok("1") {
+        RTCIceTransportPolicy::Relay
+    } else {
+        RTCIceTransportPolicy::All
+    }
+}
+
 /// 建一条 PeerConnection：DataChannel "input" + H264 视频轨；事件经 events 发出。
 pub async fn create_peer(
     api: &API,
@@ -252,6 +265,7 @@ pub async fn create_peer(
 ) -> Result<PeerWorker, String> {
     let config = RTCConfiguration {
         ice_servers,
+        ice_transport_policy: ice_transport_policy(),
         ..Default::default()
     };
     let pc = Arc::new(
@@ -373,6 +387,7 @@ pub async fn create_peer_answerer(
 ) -> Result<(PeerWorker, AnswererDc), String> {
     let config = RTCConfiguration {
         ice_servers,
+        ice_transport_policy: ice_transport_policy(),
         ..Default::default()
     };
     let pc = Arc::new(

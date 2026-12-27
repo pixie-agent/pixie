@@ -613,6 +613,39 @@ pub async fn remote_host_start(app: AppHandle) -> Result<HostStatus, String> {
         turn_active,
     };
     let status = runtime.handle.status.borrow().clone();
+    // 测试钩子（默认关）：PIXIE_REMOTE_PAIR_DUMP=1 时把本会话的配对链接写入
+    // 数据目录的 pair-dump.json，供 E2E 观看端取用（先例：host.rs 的
+    // PIXIE_REMOTE_SDP_DUMP）。凭据只落本地盘，绝不进日志。
+    if std::env::var("PIXIE_REMOTE_PAIR_DUMP").as_deref() == Ok("1") {
+        let token = status.token.clone();
+        let ip = lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
+        let lan_pair_url = format!(
+            "http://{}:{}/pair?r={}&k={}&n={}",
+            ip,
+            runtime.lan_port,
+            runtime.room,
+            token,
+            urlencode(&runtime.name),
+        );
+        let cloud_pair_url = runtime.cloud.as_ref().map(|c| c.pair_url(&token));
+        let dump = serde_json::json!({
+            "room": runtime.room,
+            "lanPort": runtime.lan_port,
+            "lanPairUrl": lan_pair_url,
+            "cloudPairUrl": cloud_pair_url,
+        });
+        match crate::data_dir() {
+            Ok(dir) => {
+                let path = dir.join("pair-dump.json");
+                if let Err(e) = std::fs::write(&path, dump.to_string()) {
+                    log::warn!("[remote] pair-dump 写入失败：{e}");
+                } else {
+                    log::info!("[remote] pair-dump 已写入（路径见数据目录，内容不进日志）");
+                }
+            }
+            Err(e) => log::warn!("[remote] pair-dump 数据目录解析失败：{e}"),
+        }
+    }
     *guard = Some(runtime);
     Ok(status)
 }

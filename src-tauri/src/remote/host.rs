@@ -331,6 +331,11 @@ fn unix_ms() -> u64 {
 }
 
 /// 容量裁决（协议 6 节）：返回拒绝原因；空串 = 放行。
+/// E2E 证据锚点：本进程内首个到达宿主的输入事件记一条 INFO（mousemove 每秒
+/// 上百条，逐条打日志会淹掉 pixie.log；只记首条）。
+static FIRST_INPUT_ARRIVED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn admit_refusal(devices: &HashMap<String, Device>, ticketed: bool) -> &'static str {
     let paired = devices
         .values()
@@ -1290,6 +1295,17 @@ impl HostSession {
             | DcMessage::Key { .. }
             | DcMessage::Text { .. }
             | DcMessage::Modifier { .. } => {
+                if !FIRST_INPUT_ARRIVED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    log::info!(
+                        "[remote] 首个输入事件已到达宿主（{}；DEV_SAFE 下注入为 dry-run）",
+                        match &msg {
+                            DcMessage::Button { .. } => "button",
+                            DcMessage::Key { .. } => "key",
+                            DcMessage::Wheel { .. } => "wheel",
+                            _ => "move",
+                        }
+                    );
+                }
                 for reply in self.router.handle(id, msg).await {
                     self.send_to(id, reply).await;
                 }

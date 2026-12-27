@@ -43,6 +43,14 @@ pub fn open_remote_view(app: &AppHandle, url: &str) -> Result<(), String> {
         // 查看页要能进全屏（viewer-security.js 只保留 F11 / ⌃⌘F 给自己用）
         .fullscreen(false)
         .initialization_script(init_script(m0));
+    // 测试开关（默认关）：PIXIE_REMOTE_ICE_RELAY_ONLY=1 时强制查看端 ICE 只走
+    // 中继候选（等价 iceTransportPolicy:"relay"）。放在 init_script 之后注入 =
+    // 包装在最外层，任何构造路径的配置都会被改写。
+    let builder = if relay_only_enabled() {
+        builder.initialization_script(relay_only_script())
+    } else {
+        builder
+    };
     builder
         .build()
         .map_err(|e| format!("failed to open remote view window: {e}"))?;
@@ -61,6 +69,32 @@ fn m0_enabled() -> bool {
     cfg!(debug_assertions)
         && (std::env::var("PIXIE_REMOTE_VIEW_URL").is_ok()
             || std::env::var("PIXIE_REMOTE_HOST_AUTOSTART").is_ok())
+}
+
+/// 测试开关（默认关）：`PIXIE_REMOTE_ICE_RELAY_ONLY=1`。宿主侧见 webrtc.rs
+/// 的 ice_transport_policy()；这里负责查看窗口（页面里的 WebRTC 在 JS 侧）。
+pub fn relay_only_enabled() -> bool {
+    std::env::var("PIXIE_REMOTE_ICE_RELAY_ONLY").as_deref() == Ok("1")
+}
+
+/// 强制查看端 ICE 只收集中继候选的注入脚本：包一层 RTCPeerConnection，
+/// 构造时改写 iceTransportPolicy。页面零改动。
+fn relay_only_script() -> String {
+    r#"
+(() => {
+  if (window.__p2psRelayOnly) return;
+  window.__p2psRelayOnly = true;
+  const Native = window.RTCPeerConnection;
+  if (!Native) return;
+  const Forced = function(config, ...rest) {
+    const c = Object.assign({}, config || {}, { iceTransportPolicy: 'relay' });
+    return new Native(c, ...rest);
+  };
+  Forced.prototype = Native.prototype;
+  window.RTCPeerConnection = Forced;
+})();
+"#
+    .to_string()
 }
 
 /// 注入页面的桥与（可选的）M0 证据上报。桥的形状与 p2p-screen
