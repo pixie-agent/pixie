@@ -9,6 +9,10 @@ on:
       - "white1or1black/*"
   workflow_dispatch:
 
+# 只读检查：不给任何写权限（复核建议硬化）
+permissions:
+  contents: read
+
 jobs:
   check:
     strategy:
