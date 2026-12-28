@@ -14,8 +14,12 @@ SUMMARY="$TMPDIR_/cargo-check.summary.log"
 rc=$?
 # 去掉终端颜色码（保险：CI 上实测命令行 --color never 之外仍有残留来源）
 sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$LOG" | tr -d '\r' > "$PLAIN"
-# 每个错误（和未使用告警）带 12 行上下文：文件、行号、代码片段、help
-grep -n -E "^(error|warning: unused)" -A12 "$PLAIN" | head -150 > "$SUMMARY"
+# 错误在前（每个带 12 行上下文：文件、行号、代码片段、help），未使用的告警在后、只带 4 行：
+# 摘要有长度上限，告警多了会把真正的错误挤出去。
+{
+  grep -n -E "^error" -A12 "$PLAIN" | head -100
+  grep -n -E "^warning: unused" -A4 "$PLAIN" | head -40
+} > "$SUMMARY"
 
 {
   echo "## cargo check failure (${LABEL}), rerun rc=${rc}"
