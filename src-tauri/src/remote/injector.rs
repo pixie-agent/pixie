@@ -46,10 +46,15 @@ pub fn accessibility_trusted() -> bool {
 
 /// 会话的可操作状态（进 HostStatus.accessibility，前端按它显示）：
 /// - "ok"：能操作（有辅助进程、宿主被信任）或 DEV_SAFE 的 dry-run（视为可用）；
-/// - "missing"：只看可以，操作不行——缺辅助进程，或缺辅助功能权限。
+/// - "missing"：只看可以，操作不行——有辅助进程但缺「辅助功能」授权（可引导
+///   去授权）；
+/// - "not-installed"：辅助进程根本没找到（sidecar 缺失 = 程序安装不完整）——
+///   不是授权问题，「去授权」按钮无意义，前端给不同的卡片。
 pub fn accessibility_state(dry_run: bool, has_injector: bool, ax_trusted: bool) -> &'static str {
     if dry_run || (has_injector && ax_trusted) {
         "ok"
+    } else if !has_injector {
+        "not-installed"
     } else {
         "missing"
     }
@@ -59,7 +64,9 @@ pub fn accessibility_state(dry_run: bool, has_injector: bool, ax_trusted: bool) 
 mod ax_tests {
     use super::accessibility_state;
 
-    /// 三种判定：dry-run 视为可用；有辅助进程且被信任 → ok；缺任何一个 → missing。
+    /// 四种判定：dry-run 视为可用；有辅助进程且被信任 → ok；有辅助进程但
+    /// 没被信任 → missing（授权问题）；没有辅助进程 → not-installed（安装
+    /// 问题，复核第 5 组：不能误导用户去点「去授权」）。
     #[test]
     fn accessibility_state_mapping() {
         assert_eq!(accessibility_state(true, false, false), "ok");
@@ -70,8 +77,12 @@ mod ax_tests {
             "missing",
             "有辅助进程但宿主没被信任：只能看，操作要明确提示"
         );
-        assert_eq!(accessibility_state(false, false, true), "missing");
-        assert_eq!(accessibility_state(false, false, false), "missing");
+        assert_eq!(
+            accessibility_state(false, false, true),
+            "not-installed",
+            "辅助进程没找到是安装问题，不是授权问题"
+        );
+        assert_eq!(accessibility_state(false, false, false), "not-installed");
     }
 
     /// 本机 FFI 查询本身可用且不弹窗（结果两种都合法，只验证不 panic / 不挂起）。

@@ -771,7 +771,8 @@ fn host_cloud_invalid_shows_failed_with_reason() {
 ///   也绝不触发采集——字段仍然必须从泵的 watch 如实上报，不许可造什么
 ///   「看起来正常」的值（缺权限 ≠ 图案的语义由 video_source_plan 与
 ///   capture.rs 的诚实预检测试覆盖）。
-/// - accessibility：没配辅助进程 → "missing"（只看可用，操作要提示）。
+/// - accessibility：没配辅助进程 → "not-installed"（安装不完整，不是授权
+///   问题——不能显示成「还没授权」误导用户去点「去授权」，复核第 5 组）。
 ///
 /// 红线：cargo test 路径只做预检（查询），绝不触发系统授权弹窗；宿主指向
 /// 未监听端口，不碰 18990、不写真实数据目录。
@@ -810,18 +811,18 @@ fn host_status_carries_permission_states() {
         .expect("spawn host");
         let st = handle.status.borrow().clone();
         // use_screen=false → off（不依赖本机权限，全平台都成立）；非 macOS
-        // 没有采集实现，初始恒为图案源（历史行为）。
+        // 没有采集实现且非 DEV_SAFE → unavailable（不再谎报图案，复核第 5 组）。
         #[cfg(target_os = "macos")]
         let expected_screen = "off";
         #[cfg(not(target_os = "macos"))]
-        let expected_screen = "pattern";
+        let expected_screen = "unavailable";
         assert_eq!(
             st.screen, expected_screen,
             "宿主状态必须如实反映画面源（不许伪造一个「看起来正常」的值）"
         );
         assert_eq!(
-            st.accessibility, "missing",
-            "没配辅助进程时必须是 missing（只看可用、操作不行）"
+            st.accessibility, "not-installed",
+            "没配辅助进程是安装问题，必须是 not-installed（不能误导去授权，复核第 5 组）"
         );
         let _ = handle.tx.send(HostCmd::Stop).await;
     });

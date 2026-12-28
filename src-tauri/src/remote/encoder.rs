@@ -16,7 +16,8 @@
 //!   **只在 DEV_SAFE 下出现**（DEV_SAFE=1 默认图案；`PIXIE_REMOTE_USE_SCREEN=1`
 //!   且已授权时 DEV_SAFE 也走真采屏）——查看端看到方块在动就说明编码、RTP
 //!   打包和解码都通了。
-//! - **非 macOS**：没有采集实现，维持图案源（历史行为）。
+//! - **非 macOS**：没有采集实现——DEV_SAFE 下维持图案源（验收码流通路），
+//!   生产是 unavailable（「系统暂不支持共享画面」，不再谎报图案）。
 //!
 //! 画面状态用 [`tokio::sync::watch`] 报给宿主：`video_source_plan`（纯函数）
 //! 决定初始状态，泵运行中按上面规则在状态间转移；宿主把它放进 HostStatus.screen
@@ -347,7 +348,14 @@ pub fn spawn_video_pump(
         crate::remote::capture::preflight_screen_capture(),
     );
     #[cfg(not(target_os = "macos"))]
-    let initial = SCREEN_PATTERN;
+    // 非 macOS 没有采集实现：DEV_SAFE 下维持测试图案（验收要看码流通路）；
+    // 生产不再谎报图案——unavailable，配对时发「这台电脑的系统暂不支持共享
+    // 画面」（复核第 5 组）。
+    let initial = if dev_safe {
+        SCREEN_PATTERN
+    } else {
+        SCREEN_UNAVAILABLE
+    };
     #[cfg(not(target_os = "macos"))]
     let _ = (use_screen, dev_safe);
     let (state_tx, state_rx) = tokio::sync::watch::channel(initial);
