@@ -237,7 +237,7 @@ async fn handle_unix_connection(app: AppHandle, stream: tokio::net::UnixStream) 
 // ── 协议（读一行 / 处理 / 回一行）─────────────────────────────────────────
 
 /// 行读取（上限 [`MAX_LINE_BYTES`]，防撑内存）。EOF 且无内容 = 错误。
-async fn read_line_async<S: tokio::io::AsyncRead + Unpin>(
+pub(crate) async fn read_line_async<S: tokio::io::AsyncRead + Unpin>(
     stream: &mut S,
     cap: usize,
 ) -> std::io::Result<String> {
