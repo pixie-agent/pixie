@@ -239,3 +239,11 @@ fn mean_abs_luma_diff(a: &PatternFrame, b: &PatternFrame) -> f64 {
     }
     sum / ((w * h) as f64).max(1.0)
 }
+
+/// 非 macOS 没有真采屏可验：占位 main（没有它，example target 在没有 main
+/// 的情况下编不过——Windows CI 的 exit 1 就是它）。
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("sck_verify is macOS-only in this tree");
+    std::process::exit(2);
+}

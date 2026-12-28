@@ -25,6 +25,20 @@ pub fn dispatch(args: std::env::ArgsOs) -> bool {
         Some(a) => a.to_string_lossy().into_owned(),
         None => return false,
     };
+    // CLI 是往 stdout 打字的短命进程：输出被 head/closure 截断时应当安静地
+    // 死（SIGPIPE 默认行为），而不是 Rust 默认忽略 SIGPIPE 后 println! 在
+    // EPIPE 上 panic。只影响 CLI 路径——同一二进制接着走 GUI 时不会执行到
+    // 这里（协调者复核）。进程刚起、没别的东西碰过信号，SetFailure 不会失败。
+    #[cfg(unix)]
+    if matches!(
+        first.as_str(),
+        "task" | "remote" | "install-cli" | "--version" | "-V" | "--help" | "-h" | "help"
+    ) {
+        // SAFETY: sigpipe=SIG_DFL 是恢复进程默认语义的单值调用。
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
     match first.as_str() {
         "task" => cli_task(it),
         "remote" => cli_remote(it),

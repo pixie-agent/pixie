@@ -96,10 +96,26 @@ pub fn socket_path() -> Result<PathBuf, String> {
 
 /// 绑定前的 stale 探测：socket 文件还在但没人接（上次进程没退干净）→
 /// 死的，可以删；有人接（另一份 Pixie 正在跑）→ 活的，本进程让路。
-/// （单测直接喂路径：真 listener = 活，普通文件/不存在 = 死。）
+/// 只认三种「死」信号：连接被拒（ECONNREFUSED——文件在、没人 listen）、
+/// 文件不存在（ENOENT）、路径不是 socket（ENOTSOCK——实测 macOS connect
+/// 到普通文件给 38 而非 refused；这不是任何活进程的 socket，是垃圾文件，
+/// 不清就永远占着路）。其它错误（句柄耗尽、权限等临时故障）当成活的让路
+/// 不删——宁可自己不接管，绝不误删一份正在运行的 Pixie 的 socket（协调者
+/// 复核）。（单测直接喂路径：真 listener = 活，普通文件/不存在 = 死。）
 #[cfg(unix)]
 fn stale_socket(path: &std::path::Path) -> bool {
-    std::os::unix::net::UnixStream::connect(path).is_err()
+    match std::os::unix::net::UnixStream::connect(path) {
+        // 有人接：活的
+        Ok(_) => false,
+        // 没人 listen：死的
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => true,
+        // 文件没了：死的
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        // 不是 socket（普通文件/损坏残留）：死文件
+        Err(e) if e.raw_os_error() == Some(libc::ENOTSOCK) => true,
+        // 其它（EMFILE、EACCES 等临时/环境故障）：当活的，让路不删
+        Err(_) => false,
+    }
 }
 
 // ── 对端账号校验 ──────────────────────────────────────────────────────────
@@ -289,8 +305,12 @@ fn err_reply(id: &Value, code: &str, message: &str) -> String {
 }
 
 /// 日志行（纯函数便于单测锁定红线）：只含命令名与结果，绝不带 args/回复。
+/// 命令名只在白名单内才原样记录——`cmd` 来自请求方，未过滤的原样入日志
+/// 等于给同账号的任何本地进程开了往应用日志写任意行的口子（协调者复核）；
+/// 白名单外的（含空/非字符串）一律记 `cmd=<unknown>`。
 fn log_line_for(cmd: &str, ok: bool) -> String {
-    format!("[cli] cmd={cmd} ok={ok}")
+    let logged = if known(cmd) { cmd } else { "<unknown>" };
+    format!("[cli] cmd={logged} ok={ok}")
 }
 
 /// 白名单：命令行用得到、且不搬数据的 7 个远程办公命令（协调者定的）。
@@ -352,10 +372,8 @@ where
     let (reply, ok) = if cmd.is_empty() {
         (err_reply(&id, "bad-request", "missing cmd"), false)
     } else if !known(cmd) {
-        (
-            err_reply(&id, "unknown-cmd", &format!("未知或未开放的命令 '{cmd}'")),
-            false,
-        )
+        // 错误回包也不回显请求方的 cmd 原文（不往回喂原始字符串）。
+        (err_reply(&id, "unknown-cmd", "未知或未开放的命令"), false)
     } else {
         match dispatch(&app, cmd, &args).await {
             Ok(data) => (ok_reply(&id, data), true),
@@ -422,8 +440,8 @@ async fn dispatch(app: &AppHandle, cmd: &str, args: &Value) -> Result<Value, (St
                 .map(|_| Value::Null)
                 .map_err(cmd_err)
         }
-        // known() 已经拦住，这里只是让 match 穷尽
-        _ => Err(("unknown-cmd".into(), format!("未知或未开放的命令 '{cmd}'"))),
+        // known() 已经拦住，这里只是让 match 穷尽；不回显请求方的 cmd 原文
+        _ => Err(("unknown-cmd".into(), "未知或未开放的命令".into())),
     }
 }
 
@@ -623,6 +641,13 @@ mod tests {
             log_line_for("remote_host_start", false),
             "[cli] cmd=remote_host_start ok=false"
         );
+        // 请求方给的未知 cmd 原样入日志 = 任意行写入应用日志的口子：
+        // 白名单外一律 <unknown>（协调者复核）。
+        assert_eq!(
+            log_line_for("evil\nline", true),
+            "[cli] cmd=<unknown> ok=true"
+        );
+        assert_eq!(log_line_for("", true), "[cli] cmd=<unknown> ok=true");
     }
 
     #[test]
