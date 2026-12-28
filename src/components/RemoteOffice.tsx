@@ -25,7 +25,9 @@ interface HostStatus {
   /** 画面状态：real / pattern（DEV_SAFE 或非 macOS）/ no-permission（缺屏幕
    *  录制权限，跳帧 + 宿主每 5 秒重查）/ unavailable / off */
   screen: string;
-  /** 可操作状态：ok / missing（缺辅助功能权限或辅助进程——只能看，不能操作） */
+  /** 可操作状态：ok / missing（缺「辅助功能」授权——只能看，不能操作，给
+   *  「去授权」入口）/ not-installed（辅助进程缺失 = 安装不完整，只提示
+   *  重装，没有「去授权」按钮） */
   accessibility: string;
   peers: HostPeer[];
 }
@@ -343,6 +345,13 @@ export default function RemoteOffice() {
           {running && status.screen === "unavailable" && (
             <p className="text-xs text-amber-500 mt-1">
               {t("remoteOffice.screenUnavailable")}
+            </p>
+          )}
+          {/* 辅助进程缺失 = 安装不完整：不是授权问题，不给「去授权」按钮
+              （复核第 5 组——之前 misleading 地显示成「还没授予辅助功能」）。 */}
+          {running && status.accessibility === "not-installed" && (
+            <p className="text-xs text-amber-500 mt-1">
+              {t("remoteOffice.axNotInstalled")}
             </p>
           )}
           {running && status.accessibility === "missing" && (

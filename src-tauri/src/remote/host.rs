@@ -61,8 +61,9 @@ pub struct HostStatus {
     /// 录制权限，跳帧 + 重查）/"unavailable"/"off"。UI 据此显示醒目的
     /// 「缺权限，去授权」状态并触发授权入口。
     pub screen: String,
-    /// 可操作状态："ok" / "missing"（缺辅助进程或缺辅助功能权限——只看可以，
-    /// 操作不行）。UI 据此显示「去授权」入口。
+    /// 可操作状态："ok" / "missing"（有辅助进程但缺「辅助功能」授权——只看
+    /// 可以，操作不行，UI 给「去授权」入口）/ "not-installed"（辅助进程没找到
+    /// = 安装不完整，UI 给重装提示，没有「去授权」按钮）。
     pub accessibility: String,
     pub peers: Vec<PeerStatus>,
 }
@@ -516,10 +517,18 @@ fn closed_state(src: &'static str, code: u16, prior_cloud: &str) -> String {
 /// 也不会断开。
 const NOTICE_NO_SCREEN: &str =
     "电脑端缺少「屏幕录制」权限，暂时看不到屏幕画面。请在电脑端的远程办公页面点「去授权」";
+/// macOS 的 unavailable 是采集问题（系统过旧 / 显示器瞬断，后者会自动重试
+/// 恢复）；非 macOS 没有采集实现，是永久性的系统不支持——文案分开说清楚
+/// （复核第 5 组）。
+#[cfg(target_os = "macos")]
 const NOTICE_SCREEN_UNAVAILABLE: &str =
     "电脑端屏幕采集不可用（系统过旧或采集失败），暂时看不到屏幕画面";
+#[cfg(not(target_os = "macos"))]
+const NOTICE_SCREEN_UNAVAILABLE: &str = "这台电脑的系统暂不支持共享画面";
 const NOTICE_SCREEN_RESTORED: &str = "电脑端屏幕画面已恢复";
 const NOTICE_NO_AX: &str = "电脑端缺少「辅助功能」权限：能看到画面，但鼠标键盘不会生效。请在电脑端的远程办公页面点「去授权」";
+const NOTICE_AX_NOT_INSTALLED: &str =
+    "电脑端的远程操作辅助进程缺失（程序安装不完整）：能看到画面，但鼠标键盘不会生效。请重新安装 Pixie";
 const NOTICE_AX_RESTORED: &str = "电脑端已获得「辅助功能」权限，现在可以远程操作了";
 
 /// 通知 code → 文案（纯函数，单测锁定）。
@@ -689,7 +698,8 @@ struct HostSession {
     pump_control: super::encoder::PumpControl,
     /// 泵线程句柄：shutdown 时 join，保证停了再启不会叠两条泵。
     pump_thread: Option<std::thread::JoinHandle<()>>,
-    /// 可操作状态（"ok" / "missing"）；辅助功能授权后由 accessibility_tick 翻转。
+    /// 可操作状态（"ok" / "missing" / "not-installed"）；辅助功能授权后由
+    /// accessibility_tick 翻转（只对 "missing" 生效）。
     accessibility: &'static str,
 }
 
@@ -1755,8 +1765,16 @@ impl HostSession {
                             .await;
                     }
                 }
-                if self.accessibility == "missing" {
-                    self.send_to(id, HostMessage::error("no-accessibility", NOTICE_NO_AX))
+                if self.accessibility != "ok" {
+                    // 授权问题（可引导去授权）和安装问题（去授权没有意义）
+                    // 文案分开（复核第 5 组）；wire code 相同，手机端按
+                    // message 展示。
+                    let msg = if self.accessibility == "not-installed" {
+                        NOTICE_AX_NOT_INSTALLED
+                    } else {
+                        NOTICE_NO_AX
+                    };
+                    self.send_to(id, HostMessage::error("no-accessibility", msg))
                         .await;
                 }
                 let tail = if attempts > 0 {
