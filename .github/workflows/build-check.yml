@@ -68,30 +68,13 @@ jobs:
         run: cargo check --all-targets --locked
         working-directory: src-tauri
 
-      # 失败时把编译错误尾部写成 ::error annotations + step summary：
-      # 匿名 API 读不到作业日志，但 annotations 匿名可读（每行一条，最多
-      # 10 条）；summary 在 run 页面直接可读。pipefail 下 grep 无匹配 /
-      # cargo 失败都会带炸管道，各处 || true 兜住——本步骤只负责报告，
-      # 不得反过来决定作业成败。
+      # 失败时把编译错误写进 step summary（网页可见）和注解（匿名 API 读得到：
+      # GET /repos/<owner>/<repo>/check-runs/<job id>/annotations；匿名读不到 Actions 日志）。
+      # 脚本永远以 0 退出：报告步骤自己失败（pipefail 下 grep 无匹配也会）会盖掉真正的原因。
       - name: Report cargo check failure
         if: failure()
         shell: bash
-        run: |
-          cd src-tauri
-          cargo check --all-targets --locked 2>&1 |
-            grep -E "^error" -A8 | head -120 > /tmp/check-errors.txt || true
-          {
-            echo "## cargo check failure (${{ matrix.platform }})"
-            echo '```'
-            cat /tmp/check-errors.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          head -10 /tmp/check-errors.txt | while IFS= read -r line; do
-            clean=$(printf '%s' "$line" | sed 's/::/／/g')
-            if [ -n "$clean" ]; then
-              echo "::error title=cargo%20check%20error::$clean"
-            fi
-          done || true
+        run: bash scripts/ci/report-cargo-check.sh src-tauri "$RUNNER_TEMP" '${{ matrix.platform }}'
 
       - name: Frontend typecheck + lint + pure-function tests
         shell: bash
