@@ -51,9 +51,35 @@ jobs:
       - name: Install frontend deps
         run: pnpm install
 
+      # tauri-build 在 macOS 校验 externalBin（tauri.macos.conf.json overlay）的
+      # 存在性；真产物由打包路径的 beforeBuildCommand 生成，gitignore 不入库。
+      # 这里放占位空文件让裸 cargo check 过配置校验（三平台统一放，免得将来
+      # overlay 挪平台再踩一次）。
+      - name: Placeholder sidecar binaries
+        shell: bash
+        run: |
+          mkdir -p src-tauri/binaries
+          touch src-tauri/binaries/p2ps-injector-aarch64-apple-darwin \
+                src-tauri/binaries/p2ps-injector-x86_64-apple-darwin \
+                src-tauri/binaries/p2ps-injector-x86_64-pc-windows-msvc.exe \
+                src-tauri/binaries/p2ps-injector-x86_64-unknown-linux-gnu
+
       - name: Cargo check (lib + tests + examples)
         run: cargo check --all-targets --locked
         working-directory: src-tauri
+
+      # 失败时把编译错误尾部吐进 step summary（匿名 API 读不到日志，
+      # summary 在 run 页面对公开仓库可见）。
+      - name: Report cargo check failure
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## cargo check failure (${{ matrix.platform }})"
+            echo '```'
+            cd src-tauri && cargo check --all-targets --locked 2>&1 | grep -E "^(error|warning: unused)" -A8 | head -120
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Frontend typecheck + lint + pure-function tests
         shell: bash
