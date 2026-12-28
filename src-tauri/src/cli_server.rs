@@ -208,8 +208,11 @@ mod peer {
     }
 }
 
-/// 其它 unix（不在三平台编译范围）：没有实现 = 一律拒。
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// 其它 unix（Linux/macOS 之外，如 Android）：没有实现 = 一律拒。必须再
+/// 限定 unix——Windows 满足 not(any(macos, linux))，而 std::os::fd 在
+/// Windows 上不存在（协调者诊断：Windows CI 的 "could not find `fd` in
+/// `os`" 就是它）；其唯一调用方 handle_unix_connection 本身就是 cfg(unix)。
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 mod peer {
     use std::os::fd::RawFd;
 
