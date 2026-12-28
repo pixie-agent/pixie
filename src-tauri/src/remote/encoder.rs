@@ -366,8 +366,9 @@ pub fn spawn_video_pump(
                 None
             }
         };
-        // 真采屏句柄：初始状态是 real 就立刻建；no-permission 状态下为 None，
-        // 由维护段（每 5 秒重查）补建（授权后自动恢复）。
+        // 真采屏句柄：初始状态是 real 就立刻建；no-permission / unavailable
+        // 状态下为 None（或残留旧句柄），由维护段重查补建（授权后 / 显示器
+        // 回来后自动恢复）。
         #[cfg(target_os = "macos")]
         let mut screen: Option<crate::remote::capture::ScreenCapture> = if initial == SCREEN_REAL {
             match crate::remote::capture::ScreenCapture::new(width, height) {
@@ -375,7 +376,8 @@ pub fn spawn_video_pump(
                     log::info!("[remote] ScreenCaptureKit 真采屏就绪（{width}x{height}）");
                     Some(sc)
                 }
-                // 预检通过但枚举失败（显示器瞬断等）：unavailable，跳帧不重试。
+                // 预检通过但枚举失败（显示器瞬断等）：unavailable，
+                // 维护段每 10 秒重试，恢复后自动转回 real。
                 Err(e) => {
                     log::warn!("[remote] 真采屏初始化失败（{e}）：跳帧不发画面");
                     let _ = state_tx.send(SCREEN_UNAVAILABLE);
@@ -400,10 +402,11 @@ pub fn spawn_video_pump(
         // 重查节流：进入 no-permission 时重置，之后每 5 秒一次（维护段读它）。
         #[cfg(target_os = "macos")]
         let mut retry_at = Instant::now();
-        // real 状态下连续丢帧计数：连到阈值 = 中途采集失败（权限被收回 /
-        // 显示器断开），转移状态而不是一直冻结（约 2 秒 @15fps）。
+        // real 状态下连续失败起点：按时间判定（复核：截图一次最多超时 1 秒，
+        // 按帧数连丢 30 帧最坏 32 秒才转移；约 3 秒 = 中途采集失败（权限被
+        // 收回 / 显示器断开），转移状态而不是一直冻结。
         #[cfg(target_os = "macos")]
-        let mut none_streak = 0usize;
+        let mut failed_since: Option<Instant> = None;
         // 上一次看到的观看端数：0 → 正的那一拍要发关键帧。
         let mut last_viewers: usize = 0;
         loop {
@@ -414,26 +417,53 @@ pub fn spawn_video_pump(
             }
             std::thread::sleep(frame_ms);
             // 状态维护（与有没有观看端无关，放观看端判断之前）：缺权限的
-            // 5 秒重查要继续——电脑端的「去授权」卡片靠它更新。
+            // 5 秒重查要继续——电脑端的「去授权」卡片靠它更新；unavailable
+            // 每 10 秒重试一次枚举——显示器重新插上 / 瞬断恢复就自动转回
+            // real 并发 restored 通知（复核）。
             #[cfg(target_os = "macos")]
             {
-                if state == SCREEN_NO_PERMISSION && retry_at.elapsed() >= Duration::from_secs(5) {
+                let due = match state {
+                    SCREEN_NO_PERMISSION => retry_at.elapsed() >= Duration::from_secs(5),
+                    SCREEN_UNAVAILABLE => retry_at.elapsed() >= Duration::from_secs(10),
+                    _ => false,
+                };
+                if due {
                     retry_at = Instant::now();
-                    if crate::remote::capture::preflight_screen_capture() {
+                    if !crate::remote::capture::preflight_screen_capture() {
+                        // 根因是权限（unavailable 也可能伴随权限被收回）：
+                        // 转 no-permission，宿主发明确的文案，继续 5 秒重查。
+                        if state != SCREEN_NO_PERMISSION {
+                            transition(
+                                &state_tx,
+                                &mut state,
+                                &mut first_frame,
+                                SCREEN_NO_PERMISSION,
+                            );
+                        }
+                    } else {
                         match crate::remote::capture::ScreenCapture::new(width, height) {
                             Ok(sc) => {
-                                log::info!("[remote] 屏幕录制权限已授予，真采屏恢复");
+                                log::info!(
+                                    "[remote] 采集恢复：{}",
+                                    if state == SCREEN_NO_PERMISSION {
+                                        "屏幕录制权限已授予"
+                                    } else {
+                                        "屏幕重新可用"
+                                    }
+                                );
                                 screen = Some(sc);
                                 transition(&state_tx, &mut state, &mut first_frame, SCREEN_REAL);
                             }
                             Err(e) => {
-                                log::warn!("[remote] 授权后真采屏仍初始化失败（{e}）");
-                                transition(
-                                    &state_tx,
-                                    &mut state,
-                                    &mut first_frame,
-                                    SCREEN_UNAVAILABLE,
-                                );
+                                log::warn!("[remote] 屏幕仍不可用（{e}）：稍后再试");
+                                if state != SCREEN_UNAVAILABLE {
+                                    transition(
+                                        &state_tx,
+                                        &mut state,
+                                        &mut first_frame,
+                                        SCREEN_UNAVAILABLE,
+                                    );
+                                }
                             }
                         }
                     }
@@ -485,7 +515,7 @@ pub fn spawn_video_pump(
                             if let Some(c) = &hooks.draw_ticks {
                                 c.fetch_add(1, Ordering::SeqCst);
                             }
-                            none_streak = 0;
+                            failed_since = None;
                             let data = match enc.encode_frame(&yuv, first_frame) {
                                 Ok(d) => {
                                     first_frame = false;
@@ -504,19 +534,21 @@ pub fn spawn_video_pump(
                             }
                         }
                         None => {
-                            // 单帧 None 是暂时性的（显示器休眠等）：生产跳帧
-                            // （画面短暂冻结）；连丢约 2 秒 = 中途失败，转移
-                            // 状态让宿主通知控制端，而不是永远冻住。
-                            none_streak += 1;
-                            if none_streak < 30 {
+                            // 单帧 None 是暂时性的（显示器休眠等）：先跳帧
+                            // （画面短暂冻结）。连败按时间判——截图一次最多
+                            // 超时 1 秒，按帧数最坏 32 秒才转移；约 3 秒 =
+                            // 中途失败，转移状态让宿主通知控制端，而不是
+                            // 永远冻住。
+                            let since = *failed_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() < Duration::from_secs(3) {
                                 continue;
                             }
+                            failed_since = None;
                             if crate::remote::capture::preflight_screen_capture() {
                                 match crate::remote::capture::ScreenCapture::new(width, height) {
                                     Ok(sc2) => {
                                         log::info!("[remote] 真采屏重新枚举成功，画面恢复");
                                         screen = Some(sc2);
-                                        none_streak = 0;
                                         first_frame = true; // 状态没变也要发关键帧
                                     }
                                     Err(e) => {
@@ -545,8 +577,8 @@ pub fn spawn_video_pump(
                     // 不该发生（real 必有句柄）；防御性跳帧。
                     None => continue,
                 },
-                // no-permission 的重查在维护段（没有观看端也要重查）；
-                // unavailable / off：跳帧，不重试（重试只对「授权会变」有意义）。
+                // no-permission / unavailable 的重查都在维护段（没有观看端
+                // 也要重查：授权与显示器状态和有没有人看无关）；off：跳帧。
                 _ => {}
             }
         }
