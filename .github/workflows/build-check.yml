@@ -76,9 +76,35 @@ jobs:
         shell: bash
         run: bash scripts/ci/report-cargo-check.sh src-tauri "$RUNNER_TEMP" '${{ matrix.platform }}'
 
+      # 三条命令分别跑、分别记退出码，输出落 $RUNNER_TEMP 再原样打印到日志。
+      # 本步永远成功；失败时下一步把各失败命令的日志末尾写成 ::error 注解
+      # （匿名 API 读得到，Actions 日志匿名读不到），最后一步以真实退出码收尾。
       - name: Frontend typecheck + lint + pure-function tests
+        id: frontend
         shell: bash
         run: |
-          pnpm exec tsc -b
-          pnpm lint
-          node scripts/tests/run.mjs
+          set +e  # GitHub 的 bash 默认 -e：三条都要跑完、分别记退出码，不能第一条失败就中断
+          pnpm exec tsc -b > "$RUNNER_TEMP/fe-tsc.log" 2>&1; echo $? > "$RUNNER_TEMP/fe-tsc.rc"
+          pnpm lint > "$RUNNER_TEMP/fe-lint.log" 2>&1; echo $? > "$RUNNER_TEMP/fe-lint.rc"
+          node scripts/tests/run.mjs > "$RUNNER_TEMP/fe-test.log" 2>&1; echo $? > "$RUNNER_TEMP/fe-test.rc"
+          awk '{ if ($1 + 0 != 0) bad = 1 } END { print bad ? 1 : 0 }' \
+            "$RUNNER_TEMP/fe-tsc.rc" "$RUNNER_TEMP/fe-lint.rc" "$RUNNER_TEMP/fe-test.rc" > "$RUNNER_TEMP/fe-rc"
+          echo "fe_rc=$(cat "$RUNNER_TEMP/fe-rc")" >> "$GITHUB_OUTPUT"
+          echo "── tsc rc=$(cat "$RUNNER_TEMP/fe-tsc.rc") ──";  cat "$RUNNER_TEMP/fe-tsc.log"
+          echo "── lint rc=$(cat "$RUNNER_TEMP/fe-lint.rc") ──"; cat "$RUNNER_TEMP/fe-lint.log"
+          echo "── tests rc=$(cat "$RUNNER_TEMP/fe-test.rc") ──"; cat "$RUNNER_TEMP/fe-test.log"
+
+      - name: Report frontend failure
+        if: steps.frontend.outputs.fe_rc == '1'
+        shell: bash
+        run: |
+          for name in tsc lint test; do
+            rc="$(cat "$RUNNER_TEMP/fe-$name.rc")"
+            [ "$rc" = "0" ] || bash scripts/ci/report-cargo-check.sh --from-log \
+              "$RUNNER_TEMP/fe-$name.log" "$RUNNER_TEMP" "frontend-$name ${{ matrix.platform }} rc=$rc" 60
+          done
+
+      - name: Frontend result
+        if: steps.frontend.outputs.fe_rc == '1'
+        shell: bash
+        run: exit "$(cat "$RUNNER_TEMP/fe-rc")"
