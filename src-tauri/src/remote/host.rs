@@ -570,15 +570,22 @@ pub fn spawn_host(cfg: HostConfig) -> Result<HostHandle, String> {
     let tracks: super::encoder::TrackTable = Arc::new(Mutex::new(HashMap::new()));
     // 画面状态在泵里决策（纯函数 + 预检）：生产缺权限不再静默退图案，泵跳帧
     // 并把状态经 watch 报上来；DEV_SAFE 行为不变（测试图案）。
+    // 观看端数由 sync_viewer_count 随设备状态报给泵：没人看时不截图不编码
+    // （复核 P6），宿主停止时 stop + join 收净（见 shutdown）。
     let dev_safe = crate::remote::commands::dev_safe();
-    let (_pump, screen_rx) = super::encoder::spawn_video_pump(
+    let pump = super::encoder::spawn_video_pump(
         tracks.clone(),
         cfg.display.width.clamp(320, 1920),
         cfg.display.height.clamp(240, 1080),
         15,
         cfg.use_screen,
         dev_safe,
+        super::encoder::PumpControl::new(),
+        super::encoder::PumpHooks::default(),
     );
+    let screen_rx = pump.screen;
+    let pump_control = pump.control;
+    let pump_thread = pump.thread;
     // 可操作状态：DEV_SAFE 的 dry-run 视为可用；生产要有辅助进程且宿主被信任。
     let accessibility = super::injector::accessibility_state(
         cfg.injector_dry_run,
@@ -633,6 +640,8 @@ pub fn spawn_host(cfg: HostConfig) -> Result<HostHandle, String> {
         cloud_state,
         screen_rx,
         screen_watch_alive: true,
+        pump_control,
+        pump_thread: Some(pump_thread),
         accessibility,
     };
     session.publish_status();
@@ -676,6 +685,10 @@ struct HostSession {
     screen_rx: tokio::sync::watch::Receiver<&'static str>,
     /// 泵退出（发送端 drop）后置 false，select 臂不再轮询（防忙转）。
     screen_watch_alive: bool,
+    /// 视频泵控制面：观看端数（sync_viewer_count）与停止开关（shutdown）。
+    pump_control: super::encoder::PumpControl,
+    /// 泵线程句柄：shutdown 时 join，保证停了再启不会叠两条泵。
+    pump_thread: Option<std::thread::JoinHandle<()>>,
     /// 可操作状态（"ok" / "missing"）；辅助功能授权后由 accessibility_tick 翻转。
     accessibility: &'static str,
 }
@@ -691,6 +704,18 @@ impl HostSession {
             level: level.into(),
             text: text.into(),
         });
+    }
+
+    /// 观看端 = 已配对设备数，报给视频泵：0 时不截图不编码（复核 P6），
+    /// 0 → 正的跳变让泵发关键帧。设备状态每处转移后都要调一次，漏了就
+    /// 会出现「没人看还在截图」或「有人看没画面」。
+    fn sync_viewer_count(&self) {
+        let n = self
+            .devices
+            .values()
+            .filter(|d| d.state == DeviceState::Paired)
+            .count();
+        self.pump_control.set_viewers(n);
     }
 
     fn publish_status(&self) {
@@ -1256,6 +1281,7 @@ impl HostSession {
                             Some(Instant::now() + Duration::from_millis(CONNECT_TIMEOUT_MS));
                         dev.since_ms = unix_ms();
                         self.devices.insert(id.clone(), dev);
+                        self.sync_viewer_count(); // 若此前已配对，重连即退出观看
                         if let Ok(mut t) = self.tracks.lock() {
                             t.insert(id.clone(), track); // 配对前也给占位画面
                         }
@@ -1326,15 +1352,18 @@ impl HostSession {
                 );
             }
             PeerEvent::DcOpen => {
-                let Some(dev) = self.devices.get_mut(id) else {
-                    return;
+                let name = {
+                    let Some(dev) = self.devices.get_mut(id) else {
+                        return;
+                    };
+                    dev.dc_open = true;
+                    dev.state = DeviceState::Connected;
+                    dev.connect_deadline = None;
+                    dev.unpaired_deadline =
+                        Some(Instant::now() + Duration::from_millis(UNPAIRED_TIMEOUT_MS));
+                    dev.display_name()
                 };
-                dev.dc_open = true;
-                dev.state = DeviceState::Connected;
-                dev.connect_deadline = None;
-                dev.unpaired_deadline =
-                    Some(Instant::now() + Duration::from_millis(UNPAIRED_TIMEOUT_MS));
-                let name = dev.display_name();
+                self.sync_viewer_count(); // 防御：状态变了就报，避免漏计
                 self.note("device", &format!("{name} 的数据通道已打开，等待配对"));
                 self.publish_status();
             }
@@ -1677,6 +1706,7 @@ impl HostSession {
                     }
                     (dev.display_name(), dev.peer.clone(), dev.attempts)
                 };
+                self.sync_viewer_count(); // 新观看端接入（0 → 正的那拍泵发关键帧）
                 let features = self.features();
                 let control = self.cfg.control;
                 let host = self.host_description();
@@ -2020,6 +2050,7 @@ impl HostSession {
         if let Ok(mut t) = self.tracks.lock() {
             t.remove(id);
         }
+        self.sync_viewer_count(); // 观看端离开，人数减一（到 0 泵就停截图）
         if let Some(peer) = &dev.peer {
             peer.close().await;
         }
@@ -2035,6 +2066,13 @@ impl HostSession {
     }
 
     async fn shutdown(&mut self) {
+        // 先停泵：置位后泵线程在下一拍（≤ 一帧周期）退出——采集句柄随线程
+        // 结束释放、帧通道关闭、写轨任务收到 None 收尾；join 保证「停了再启」
+        // 不会叠两条常驻截屏线程（复核 P6 的互等泄漏）。
+        self.pump_control.stop();
+        if let Some(thread) = self.pump_thread.take() {
+            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+        }
         let ids: Vec<String> = self.devices.keys().cloned().collect();
         for id in ids {
             self.end_device(&id, "host-shutdown").await;
