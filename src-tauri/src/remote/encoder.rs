@@ -23,6 +23,7 @@
 //! 供电脑端 UI 显示，并在变化时按协议 error 消息（非致命 code）通知控制端。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -246,12 +247,87 @@ fn transition(
     }
 }
 
+/// 泵的控制面（宿主与测试持有）。`stop()` 置位后泵线程在下一拍退出——
+/// 采集句柄随线程结束释放、帧通道随之关闭，写轨任务收到 None 收尾。没有
+/// 这个开关，泵线程与写轨任务互等对方收尾而都退不掉，宿主每启停一次就
+/// 多一条常驻截屏线程（复核 P6）。`set_viewers` 报当前观看端（已配对设备）
+/// 数：0 时不截图不编码（状态维护照做），从 0 变正的那一拍强制发关键帧。
+#[derive(Clone)]
+pub struct PumpControl {
+    stop: Arc<AtomicBool>,
+    viewers: Arc<AtomicUsize>,
+}
+
+impl PumpControl {
+    pub fn new() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            viewers: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+    pub fn set_viewers(&self, n: usize) {
+        self.viewers.store(n, Ordering::SeqCst);
+    }
+}
+
+impl Default for PumpControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 兜底：宿主会话被丢弃（哪怕没走正常 Stop 流程）也把泵停掉。
+impl Drop for PumpControl {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// 测试钩子：生产传 `PumpHooks::default()`（全 None，零开销）。
+#[derive(Default, Clone)]
+pub struct PumpHooks {
+    /// 每次真正截图/编码出一帧（有观看端才会发生）时 +1。
+    pub draw_ticks: Option<Arc<AtomicUsize>>,
+    /// 泵线程存活数：线程入口 +1、任何退出路径 -1（验证停止后真的退了）。
+    pub thread_lives: Option<Arc<AtomicUsize>>,
+}
+
+/// `thread_lives` 的递减守卫：线程任何一条退出路径都把计数减回来。
+struct LivesGuard(Option<Arc<AtomicUsize>>);
+
+impl Drop for LivesGuard {
+    fn drop(&mut self) {
+        if let Some(c) = &self.0 {
+            c.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// 泵的全部产出：宿主存下整个结构（screen 读状态、control 接观看端数与
+/// 停止），测试可用 thread 验证退出。丢掉整个结构 = 停泵（control 的 Drop）。
+pub struct VideoPump {
+    /// 写轨任务（tokio）句柄：泵线程退出后自然收尾。
+    pub writer: tokio::task::JoinHandle<()>,
+    /// 画面状态 watch 接收端。
+    pub screen: tokio::sync::watch::Receiver<&'static str>,
+    /// 泵线程句柄（stop 后 join 可验证回收）。
+    pub thread: std::thread::JoinHandle<()>,
+    /// 控制面（与泵线程共享同一组原子量）。
+    pub control: PumpControl,
+}
+
 /// 起视频泵：按 fps 生成/编码一帧，写给表里的每条轨。
 /// 生成+编码是阻塞活（openh264 同步压缩，一帧 720p 十几毫秒）：放专用
 /// 阻塞线程，不占 tokio worker——这个 runtime 还跑着 agent IPC 和 WebRTC。
-/// 编码帧经通道交给异步写轨任务；接收端消失（宿主停）时线程退出。
-/// 返回（泵任务句柄, 画面状态 watch 接收端）：宿主把接收端存进会话，
-/// publish_status 读当前值、changed 时广播给控制端。
+/// 编码帧经通道交给异步写轨任务。
+///
+/// 生命周期（复核 P6）：`control.stop()` 置位后线程在下一拍退出；没有观看
+/// 端时不截图不编码，状态维护照做（缺权限重查等），第一个观看端接入的
+/// 那一拍强制发关键帧。
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_video_pump(
     tracks: TrackTable,
     width: u32,
@@ -259,10 +335,9 @@ pub fn spawn_video_pump(
     fps: u32,
     use_screen: bool,
     dev_safe: bool,
-) -> (
-    tokio::task::JoinHandle<()>,
-    tokio::sync::watch::Receiver<&'static str>,
-) {
+    control: PumpControl,
+    hooks: PumpHooks,
+) -> VideoPump {
     let frame_ms = Duration::from_millis((1000 / fps.max(1) as u64).max(1));
     // 初始画面状态：macOS 按纯函数决策；非 macOS 没有采集实现，维持图案。
     #[cfg(target_os = "macos")]
@@ -277,7 +352,13 @@ pub fn spawn_video_pump(
     let _ = (use_screen, dev_safe);
     let (state_tx, state_rx) = tokio::sync::watch::channel(initial);
     let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(4);
-    std::thread::spawn(move || {
+    let control_return = control.clone();
+    let thread = std::thread::spawn(move || {
+        // 线程存活计数（测试钩子）：入口 +1，任何退出路径经 LivesGuard 减回
+        let _lives = LivesGuard(hooks.thread_lives.clone());
+        if let Some(c) = &hooks.thread_lives {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
         let mut encoder = match new_encoder(width, height) {
             Ok(e) => Some(e),
             Err(e) => {
@@ -286,7 +367,7 @@ pub fn spawn_video_pump(
             }
         };
         // 真采屏句柄：初始状态是 real 就立刻建；no-permission 状态下为 None，
-        // 由循环里的 5 秒重查补建（授权后自动恢复）。
+        // 由维护段（每 5 秒重查）补建（授权后自动恢复）。
         #[cfg(target_os = "macos")]
         let mut screen: Option<crate::remote::capture::ScreenCapture> = if initial == SCREEN_REAL {
             match crate::remote::capture::ScreenCapture::new(width, height) {
@@ -316,21 +397,68 @@ pub fn spawn_video_pump(
         let pattern = PatternSource::new(width, height);
         let started = Instant::now();
         let mut first_frame = true;
-        // no-permission 状态下每 5 秒重查一次授权（重查节流）。
+        // 重查节流：进入 no-permission 时重置，之后每 5 秒一次（维护段读它）。
         #[cfg(target_os = "macos")]
         let mut retry_at = Instant::now();
         // real 状态下连续丢帧计数：连到阈值 = 中途采集失败（权限被收回 /
         // 显示器断开），转移状态而不是一直冻结（约 2 秒 @15fps）。
         #[cfg(target_os = "macos")]
         let mut none_streak = 0usize;
+        // 上一次看到的观看端数：0 → 正的那一拍要发关键帧。
+        let mut last_viewers: usize = 0;
         loop {
+            // 停止：下一拍就退（采集句柄随线程结束释放、帧通道关闭、写轨
+            // 任务 recv 到 None 收尾）——宿主停止后绝不残留截屏/编码循环。
+            if control.stop.load(Ordering::SeqCst) {
+                break;
+            }
             std::thread::sleep(frame_ms);
+            // 状态维护（与有没有观看端无关，放观看端判断之前）：缺权限的
+            // 5 秒重查要继续——电脑端的「去授权」卡片靠它更新。
+            #[cfg(target_os = "macos")]
+            {
+                if state == SCREEN_NO_PERMISSION && retry_at.elapsed() >= Duration::from_secs(5) {
+                    retry_at = Instant::now();
+                    if crate::remote::capture::preflight_screen_capture() {
+                        match crate::remote::capture::ScreenCapture::new(width, height) {
+                            Ok(sc) => {
+                                log::info!("[remote] 屏幕录制权限已授予，真采屏恢复");
+                                screen = Some(sc);
+                                transition(&state_tx, &mut state, &mut first_frame, SCREEN_REAL);
+                            }
+                            Err(e) => {
+                                log::warn!("[remote] 授权后真采屏仍初始化失败（{e}）");
+                                transition(
+                                    &state_tx,
+                                    &mut state,
+                                    &mut first_frame,
+                                    SCREEN_UNAVAILABLE,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            let viewers = control.viewers.load(Ordering::SeqCst);
+            if viewers > 0 && last_viewers == 0 {
+                // 第一个观看端接入（或断开后有人回来了）：没有 IDR 解不出
+                // 画面，强制下一帧是关键帧。
+                first_frame = true;
+            }
+            last_viewers = viewers;
+            // 没人看：不截图、不编码（这才是省 CPU 的地方）。
+            if viewers == 0 {
+                continue;
+            }
             let Some(enc) = encoder.as_mut() else {
                 continue;
             };
             match state {
                 // 测试图案：只在 DEV_SAFE / 非 macOS 的状态里出现。
                 SCREEN_PATTERN => {
+                    if let Some(c) = &hooks.draw_ticks {
+                        c.fetch_add(1, Ordering::SeqCst);
+                    }
                     let yuv = pattern.frame_at_ms(started.elapsed().as_millis() as u64);
                     let data = match enc.encode_frame(&yuv, first_frame) {
                         Ok(d) => {
@@ -354,6 +482,9 @@ pub fn spawn_video_pump(
                 SCREEN_REAL => match screen.as_mut() {
                     Some(sc) => match sc.next_frame() {
                         Some(yuv) => {
+                            if let Some(c) = &hooks.draw_ticks {
+                                c.fetch_add(1, Ordering::SeqCst);
+                            }
                             none_streak = 0;
                             let data = match enc.encode_frame(&yuv, first_frame) {
                                 Ok(d) => {
@@ -414,29 +545,7 @@ pub fn spawn_video_pump(
                     // 不该发生（real 必有句柄）；防御性跳帧。
                     None => continue,
                 },
-                // 缺权限：跳帧（生产绝无图案），每 5 秒重查授权，授予即恢复
-                // （系统可能要求退出重开才真正生效，那由用户按提示重启）。
-                #[cfg(target_os = "macos")]
-                SCREEN_NO_PERMISSION => {
-                    if retry_at.elapsed() < Duration::from_secs(5) {
-                        continue;
-                    }
-                    retry_at = Instant::now();
-                    if !crate::remote::capture::preflight_screen_capture() {
-                        continue;
-                    }
-                    match crate::remote::capture::ScreenCapture::new(width, height) {
-                        Ok(sc) => {
-                            log::info!("[remote] 屏幕录制权限已授予，真采屏恢复");
-                            screen = Some(sc);
-                            transition(&state_tx, &mut state, &mut first_frame, SCREEN_REAL);
-                        }
-                        Err(e) => {
-                            log::warn!("[remote] 授权后真采屏仍初始化失败（{e}）");
-                            transition(&state_tx, &mut state, &mut first_frame, SCREEN_UNAVAILABLE);
-                        }
-                    }
-                }
+                // no-permission 的重查在维护段（没有观看端也要重查）；
                 // unavailable / off：跳帧，不重试（重试只对「授权会变」有意义）。
                 _ => {}
             }
@@ -464,7 +573,12 @@ pub fn spawn_video_pump(
             }
         }
     });
-    (handle, state_rx)
+    VideoPump {
+        writer: handle,
+        screen: state_rx,
+        thread,
+        control: control_return,
+    }
 }
 
 pub(crate) fn new_encoder(width: u32, height: u32) -> Result<VideoEncoder, String> {
@@ -602,15 +716,91 @@ mod tests {
     }
 
     /// 泵的初始状态与 watch 通道：DEV_SAFE 下起泵 → pattern 且立即对外可见
-    /// （宿主起完读 status 就有值，不依赖第一次 publish）。真起泵会开线程，
-    /// 用 none 停掉写轨端让线程在第一帧就退出。
+    /// （宿主起完读 status 就有值，不依赖第一次 publish）。测完 stop + join，
+    /// 不留线程。
     #[tokio::test]
     async fn pump_starts_in_pattern_state_under_dev_safe() {
         let tracks: TrackTable = Arc::new(Mutex::new(HashMap::new()));
-        let (_handle, mut state_rx) = spawn_video_pump(tracks, 320, 240, 5, false, true); // use_screen=false + dev_safe
-        assert_eq!(*state_rx.borrow_and_update(), SCREEN_PATTERN);
+        let mut pump = spawn_video_pump(
+            tracks,
+            320,
+            240,
+            5,
+            false,
+            true,
+            PumpControl::new(),
+            PumpHooks::default(),
+        ); // use_screen=false + dev_safe
+        assert_eq!(*pump.screen.borrow_and_update(), SCREEN_PATTERN);
         // 状态通道保持可用（发送端由泵线程持有）
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert_eq!(*state_rx.borrow(), SCREEN_PATTERN);
+        assert_eq!(*pump.screen.borrow(), SCREEN_PATTERN);
+        pump.control.stop();
+        pump.thread.join().expect("泵线程正常退出");
+    }
+
+    /// 复核 P6 之一：没有观看端时**不截图不编码**（正式版开着宿主没人看占
+    /// 18% CPU 的根因）。断言若干拍内 draw_ticks 保持 0；观看端接入后才开始
+    /// 出帧，且第一帧强制关键帧（first_frame 的置位逻辑在码流里，这里验证
+    /// 出帧恢复这一半）。
+    #[tokio::test]
+    async fn pump_does_not_draw_without_viewers() {
+        let tracks: TrackTable = Arc::new(Mutex::new(HashMap::new()));
+        let hooks = PumpHooks {
+            draw_ticks: Some(Arc::new(AtomicUsize::new(0))),
+            thread_lives: None,
+        };
+        let ticks = hooks.draw_ticks.clone().unwrap();
+        let pump = spawn_video_pump(tracks, 320, 240, 10, false, true, PumpControl::new(), hooks);
+        pump.control.set_viewers(0);
+        // fps=10（100ms/拍）：600ms 足够跑若干拍，无人看必须是 0 帧。
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert_eq!(ticks.load(Ordering::SeqCst), 0, "没有观看端时不得截图/编码");
+        // 第一个观看端接入：恢复出帧。
+        pump.control.set_viewers(1);
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert!(ticks.load(Ordering::SeqCst) > 0, "观看端接入后应恢复出帧");
+        pump.control.stop();
+        pump.thread.join().expect("泵线程正常退出");
+    }
+
+    /// 复核 P6 之二：stop 之后泵线程必须退出（thread_lives 回 0），不能和
+    /// 写轨任务互等而常驻。
+    #[tokio::test]
+    async fn pump_thread_exits_after_stop() {
+        let tracks: TrackTable = Arc::new(Mutex::new(HashMap::new()));
+        let hooks = PumpHooks {
+            draw_ticks: None,
+            thread_lives: Some(Arc::new(AtomicUsize::new(0))),
+        };
+        let lives = hooks.thread_lives.clone().unwrap();
+        let pump = spawn_video_pump(tracks, 320, 240, 10, false, true, PumpControl::new(), hooks);
+        // 线程起来了。
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(lives.load(Ordering::SeqCst), 1, "运行中的泵线程恰一条");
+        pump.control.stop();
+        pump.thread.join().expect("泵线程正常退出");
+        assert_eq!(lives.load(Ordering::SeqCst), 0, "停止后泵线程必须退净");
+    }
+
+    /// 复核 P6 之三：启动、停止、再启动之后，同时只有一条泵（每轮退净，
+    /// 不因启停累积常驻线程）。
+    #[tokio::test]
+    async fn two_start_stop_rounds_leave_no_pump_behind() {
+        let lives = Arc::new(AtomicUsize::new(0));
+        for round in 1..=2 {
+            let tracks: TrackTable = Arc::new(Mutex::new(HashMap::new()));
+            let hooks = PumpHooks {
+                draw_ticks: None,
+                thread_lives: Some(lives.clone()),
+            };
+            let pump =
+                spawn_video_pump(tracks, 320, 240, 10, false, true, PumpControl::new(), hooks);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert_eq!(lives.load(Ordering::SeqCst), 1, "第 {round} 轮运行中恰一条");
+            pump.control.stop();
+            pump.thread.join().expect("泵线程正常退出");
+            assert_eq!(lives.load(Ordering::SeqCst), 0, "第 {round} 轮结束后退净");
+        }
     }
 }

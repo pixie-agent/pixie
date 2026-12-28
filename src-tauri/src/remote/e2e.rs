@@ -770,6 +770,7 @@ fn host_cloud_invalid_shows_failed_with_reason() {
 ///   no-screen-permission 通知）；已授权 → "real"（真采屏出帧）。本测试按
 ///   预检结果分支断言（像 capture.rs 的诚实测试一样）。
 /// - accessibility：没配辅助进程 → "missing"（只看可用，操作要提示）。
+///
 /// 红线：cargo test 路径只做预检（查询），绝不触发系统授权弹窗；宿主指向
 /// 未监听端口，不碰 18990、不写真实数据目录。
 #[test]
